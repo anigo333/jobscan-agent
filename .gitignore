@@ -1,0 +1,9 @@
+node_modules/
+dist/
+coverage/
+*.db
+*.db-*
+.env
+.private/
+*.tgz
+.DS_Store

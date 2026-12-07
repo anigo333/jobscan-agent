@@ -1,0 +1,12 @@
+[Unit]
+Description=Jobscan deterministic scan and application queue
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env jobscan run
+Environment=JOBSCAN_HOME=%h/.jobscan
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=%h/.jobscan

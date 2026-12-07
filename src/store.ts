@@ -1,0 +1,278 @@
+import { DatabaseSync } from "node:sqlite";
+import { chmodSync, mkdirSync, existsSync, readFileSync } from "node:fs";
+import * as path from "node:path";
+import type { NormalizedJob } from "./sources.js";
+export type ApplicationStatus =
+  | "queued"
+  | "applying"
+  | "submitted"
+  | "needs_human"
+  | "blocked"
+  | "submission_uncertain";
+export class Store {
+  private db: DatabaseSync;
+  constructor(public file: string) {
+    mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    this.db = new DatabaseSync(file);
+    chmodSync(file, 0o600);
+    this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
+CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,provider TEXT NOT NULL,source_key TEXT NOT NULL,title TEXT NOT NULL,company TEXT NOT NULL,canonical_url TEXT NOT NULL,requisition TEXT,description TEXT NOT NULL,locations_json TEXT NOT NULL,posted_at TEXT,compensation_json TEXT,active INTEGER NOT NULL DEFAULT 1,first_seen TEXT NOT NULL,last_seen TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS evaluations(id INTEGER PRIMARY KEY,job_id TEXT NOT NULL,criteria_version TEXT NOT NULL,decision TEXT NOT NULL,reasons_json TEXT NOT NULL,created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS applications(job_id TEXT PRIMARY KEY,status TEXT NOT NULL,worker TEXT,lease_until TEXT,attempts INTEGER NOT NULL DEFAULT 0,evidence_path TEXT,reason TEXT,updated_at TEXT NOT NULL,submitted_at TEXT);
+CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,job_id TEXT,type TEXT NOT NULL,payload_json TEXT NOT NULL,created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS source_health(source_key TEXT PRIMARY KEY,provider TEXT NOT NULL,status TEXT NOT NULL,row_count INTEGER NOT NULL DEFAULT 0,latency_ms INTEGER NOT NULL DEFAULT 0,warning TEXT,last_success TEXT,updated_at TEXT NOT NULL);
+CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT,'events are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT,'events are immutable'); END;`);
+  }
+  raw() {
+    return this.db;
+  }
+  close() {
+    this.db.close();
+  }
+  private now(d = new Date()) {
+    return d.toISOString();
+  }
+  private event(jobId: string | null, type: string, payload: unknown = {}) {
+    this.db
+      .prepare(
+        "INSERT INTO events(job_id,type,payload_json,created_at) VALUES(?,?,?,?)",
+      )
+      .run(jobId, type, JSON.stringify(payload), this.now());
+  }
+  private assertApplicationTransition(
+    jobId: string,
+    status: ApplicationStatus,
+    worker?: string,
+  ) {
+    const row = this.db
+      .prepare("SELECT status,worker FROM applications WHERE job_id=?")
+      .get(jobId) as
+      { status: ApplicationStatus; worker: string | null } | undefined;
+    if (!row) throw new Error("application not found");
+    const allowed: Record<ApplicationStatus, ApplicationStatus[]> = {
+      queued: ["applying"],
+      applying: ["submitted", "needs_human", "blocked", "submission_uncertain"],
+      submitted: [],
+      needs_human: ["queued"],
+      blocked: ["queued"],
+      submission_uncertain: ["queued"],
+    };
+    if (!allowed[row.status].includes(status))
+      throw new Error(
+        `invalid application transition ${row.status} -> ${status}`,
+      );
+    if (row.status === "applying" && worker && row.worker !== worker)
+      throw new Error("worker does not own active lease");
+  }
+  upsertJob(j: NormalizedJob) {
+    const n = this.now();
+    this.db
+      .prepare(
+        `INSERT INTO jobs(id,provider,source_key,title,company,canonical_url,requisition,description,locations_json,posted_at,compensation_json,active,first_seen,last_seen) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,company=excluded.company,canonical_url=excluded.canonical_url,requisition=excluded.requisition,description=excluded.description,locations_json=excluded.locations_json,posted_at=excluded.posted_at,compensation_json=excluded.compensation_json,active=excluded.active,last_seen=excluded.last_seen`,
+      )
+      .run(
+        j.id,
+        j.provider,
+        j.sourceKey,
+        j.title,
+        j.company,
+        j.canonicalUrl,
+        j.requisition ?? null,
+        j.description,
+        JSON.stringify(j.locations),
+        j.postedAt ?? null,
+        j.compensation ? JSON.stringify(j.compensation) : null,
+        j.active === false ? 0 : 1,
+        n,
+        n,
+      );
+    this.event(j.id, "job.upserted");
+  }
+  getJob(id: string) {
+    const r = this.db.prepare("SELECT * FROM jobs WHERE id=?").get(id) as any;
+    return r
+      ? {
+          ...r,
+          canonicalUrl: r.canonical_url,
+          sourceKey: r.source_key,
+          description: r.description,
+          locations: JSON.parse(r.locations_json),
+          compensation: r.compensation_json
+            ? JSON.parse(r.compensation_json)
+            : undefined,
+        }
+      : undefined;
+  }
+  recordEvaluation(
+    jobId: string,
+    version: string,
+    decision: string,
+    reasons: unknown[],
+  ) {
+    this.db
+      .prepare(
+        "INSERT INTO evaluations(job_id,criteria_version,decision,reasons_json,created_at) VALUES(?,?,?,?,?)",
+      )
+      .run(jobId, version, decision, JSON.stringify(reasons), this.now());
+    this.event(jobId, "job.evaluated", { decision, version, reasons });
+  }
+  queue(jobId: string) {
+    const n = this.now();
+    this.db
+      .prepare(
+        `INSERT INTO applications(job_id,status,updated_at) VALUES(?,'queued',?) ON CONFLICT(job_id) DO NOTHING`,
+      )
+      .run(jobId, n);
+    this.event(jobId, "application.queued");
+  }
+  claim(worker: string, leaseSeconds: number, now = new Date()) {
+    const until = new Date(now.getTime() + leaseSeconds * 1000).toISOString();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const row = this.db
+        .prepare(
+          "SELECT job_id FROM applications WHERE status='queued' ORDER BY updated_at LIMIT 1",
+        )
+        .get() as any;
+      if (!row) {
+        this.db.exec("COMMIT");
+        return undefined;
+      }
+      const x = this.db
+        .prepare(
+          "UPDATE applications SET status='applying',worker=?,lease_until=?,attempts=attempts+1,updated_at=? WHERE job_id=? AND status='queued'",
+        )
+        .run(worker, until, this.now(now), row.job_id);
+      this.db.exec("COMMIT");
+      if (!x.changes) return undefined;
+      this.event(row.job_id, "application.claimed", { worker, until });
+      return { jobId: String(row.job_id), worker, leaseUntil: until };
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+  }
+  heartbeat(jobId: string, worker: string, leaseSeconds = 300) {
+    const until = new Date(Date.now() + leaseSeconds * 1000).toISOString();
+    const x = this.db
+      .prepare(
+        "UPDATE applications SET lease_until=?,updated_at=? WHERE job_id=? AND worker=? AND status='applying'",
+      )
+      .run(until, this.now(), jobId, worker);
+    if (!x.changes) throw new Error("active lease not found");
+    this.event(jobId, "application.heartbeat", { worker });
+  }
+  finish(
+    jobId: string,
+    status: ApplicationStatus,
+    o: { evidencePath?: string; reason?: string; worker?: string },
+  ) {
+    this.assertApplicationTransition(jobId, status, o.worker);
+    if (status === "submitted") {
+      if (!o.evidencePath || !existsSync(o.evidencePath))
+        throw new Error("submitted requires receipt evidence");
+      const data = JSON.parse(readFileSync(o.evidencePath, "utf8"));
+      if (!data.confirmation && !data.portalStatus)
+        throw new Error("receipt evidence lacks authoritative confirmation");
+    }
+    const n = this.now();
+    const x = this.db
+      .prepare(
+        "UPDATE applications SET status=?,evidence_path=?,reason=?,lease_until=NULL,worker=NULL,updated_at=?,submitted_at=? WHERE job_id=?",
+      )
+      .run(
+        status,
+        o.evidencePath ?? null,
+        o.reason ?? null,
+        n,
+        status === "submitted" ? n : null,
+        jobId,
+      );
+    if (!x.changes) throw new Error("application not found");
+    this.event(jobId, `application.${status}`, o);
+  }
+  recoverExpired(now = new Date()) {
+    const rows = this.db
+      .prepare(
+        "SELECT job_id FROM applications WHERE status='applying' AND lease_until<?",
+      )
+      .all(now.toISOString()) as any[];
+    for (const r of rows)
+      this.finish(r.job_id, "submission_uncertain", {
+        reason: "worker lease expired without terminal callback",
+      });
+    return rows.length;
+  }
+  retry(jobId: string) {
+    this.assertApplicationTransition(jobId, "queued");
+    const result = this.db
+      .prepare(
+        "UPDATE applications SET status='queued',worker=NULL,lease_until=NULL,reason=NULL,updated_at=? WHERE job_id=? AND status IN ('blocked','needs_human','submission_uncertain')",
+      )
+      .run(this.now(), jobId);
+    if (!result.changes) throw new Error("application was not retryable");
+    this.event(jobId, "application.retried");
+  }
+  listApplications() {
+    return this.db
+      .prepare(
+        "SELECT job_id as jobId,status,worker,lease_until as leaseUntil,attempts,evidence_path as evidencePath,reason,updated_at as updatedAt FROM applications ORDER BY updated_at",
+      )
+      .all() as any[];
+  }
+  events(jobId: string) {
+    return this.db
+      .prepare("SELECT * FROM events WHERE job_id=? ORDER BY id")
+      .all(jobId) as any[];
+  }
+  countSubmittedOn(day: string) {
+    return Number(
+      (
+        this.db
+          .prepare(
+            "SELECT count(*) n FROM applications WHERE status='submitted' AND substr(submitted_at,1,10)=?",
+          )
+          .get(day) as any
+      ).n,
+    );
+  }
+  health(
+    sourceKey: string,
+    provider: string,
+    status: "ok" | "failed" | "quarantined",
+    rowCount: number,
+    latencyMs: number,
+    warning?: string,
+  ) {
+    const n = this.now();
+    this.db
+      .prepare(
+        `INSERT INTO source_health VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(source_key) DO UPDATE SET status=excluded.status,row_count=excluded.row_count,latency_ms=excluded.latency_ms,warning=excluded.warning,last_success=CASE WHEN excluded.status='ok' THEN excluded.updated_at ELSE source_health.last_success END,updated_at=excluded.updated_at`,
+      )
+      .run(
+        sourceKey,
+        provider,
+        status,
+        rowCount,
+        latencyMs,
+        warning ?? null,
+        status === "ok" ? n : null,
+        n,
+      );
+  }
+  summary() {
+    const jobs = (this.db.prepare("SELECT count(*) n FROM jobs").get() as any)
+      .n;
+    const decisions = this.db
+      .prepare("SELECT decision,count(*) n FROM evaluations GROUP BY decision")
+      .all();
+    const applications = this.db
+      .prepare("SELECT status,count(*) n FROM applications GROUP BY status")
+      .all();
+    const sources = this.db
+      .prepare("SELECT * FROM source_health ORDER BY source_key")
+      .all();
+    return { jobs, decisions, applications, sources };
+  }
+}
