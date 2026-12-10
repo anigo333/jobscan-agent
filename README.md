@@ -36,7 +36,7 @@ Use `JOBSCAN_HOME` or `--home` to select the private state directory.
 
 The registry declares Greenhouse, Ashby, Lever, Workday, Oracle HCM, Google Careers, Amazon Jobs, Apple Jobs, Netflix Careers, Shopify Careers, YC Jobs, Hacker News Who Is Hiring, and BuiltIn. API/HTML adapters accept a configured `options.url`. DOM-dependent sources intentionally quarantine with `BROWSER_WORKER_REQUIRED` until connected to a separately tested browser worker; they never report a false empty success.
 
-A live canary is intentionally opt-in: configure real public source URLs, set `JOBSCAN_LIVE_CANARY=1`, then run `jobscan scan`. Normal tests never call the internet.
+A live canary is intentionally opt-in: configure real public source URLs, then run `jobscan scan`. Normal tests never call the internet. See the [source-adapter readiness matrix](docs/SOURCE-ADAPTERS.md#v01-readiness-matrix); declared coverage is not the same as production-ready acquisition.
 
 ## Safety contract
 
@@ -47,4 +47,4 @@ A live canary is intentionally opt-in: configure real public source URLs, set `J
 - A worker exit without a lifecycle callback becomes `submission_uncertain`.
 - Resume tailoring must be truthful and exact-role-bound.
 
-See [architecture](docs/ARCHITECTURE.md), [privacy](docs/PRIVACY.md), [source adapters](docs/SOURCE-ADAPTERS.md), and [application adapters](docs/APPLICATION-ADAPTERS.md).
+See [architecture](docs/ARCHITECTURE.md), [privacy](docs/PRIVACY.md), [source adapters and readiness](docs/SOURCE-ADAPTERS.md), and [application adapters](docs/APPLICATION-ADAPTERS.md).

@@ -2,6 +2,22 @@
   "name": "jobscan-agent",
   "version": "0.1.0",
   "description": "Privacy-first deterministic job scanner and receipt-backed Hermes application queue",
+  "keywords": [
+    "jobs",
+    "job-search",
+    "automation",
+    "hermes-agent",
+    "sqlite",
+    "self-hosted"
+  ],
+  "homepage": "https://github.com/anigo333/jobscan-agent#readme",
+  "bugs": {
+    "url": "https://github.com/anigo333/jobscan-agent/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/anigo333/jobscan-agent.git"
+  },
   "type": "module",
   "bin": {
     "jobscan": "dist/cli.js"
