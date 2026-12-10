@@ -155,6 +155,69 @@ test("prompt binds exact resume and treats job description as untrusted data", a
   assert.match(prompt, /Never invent/);
 });
 
+test("submitted requires an active unexpired matching attempt and role-bound receipt", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "jobscan-receipt-"));
+  const db = new Store(path.join(root, "db.sqlite"));
+  const job = (await ok.fetch(config.sources[0]!, { fetch }))[0]!;
+  db.upsertJob(job);
+  db.queue(job.id);
+
+  const receipt = path.join(root, "receipt.json");
+  await writeFile(
+    receipt,
+    JSON.stringify({
+      jobId: job.id,
+      company: job.company,
+      requisition: job.requisition,
+      canonicalUrl: job.canonicalUrl,
+      attemptId: "wrong",
+      confirmation: "CONFIRMED-1",
+    }),
+  );
+  assert.throws(
+    () =>
+      db.finish(job.id, "submitted", {
+        worker: "worker",
+        attemptId: "wrong",
+        evidencePath: receipt,
+      }),
+    /invalid application transition/,
+  );
+
+  const claim = db.claim("worker", 60)!;
+  assert.throws(
+    () =>
+      db.finish(job.id, "submitted", {
+        worker: "other",
+        attemptId: claim.attemptId,
+        evidencePath: receipt,
+      }),
+    /active lease|worker/i,
+  );
+  await writeFile(
+    receipt,
+    JSON.stringify({
+      jobId: job.id,
+      company: "Unrelated Corp",
+      requisition: job.requisition,
+      canonicalUrl: job.canonicalUrl,
+      attemptId: claim.attemptId,
+      confirmation: "CONFIRMED-1",
+    }),
+  );
+  assert.throws(
+    () =>
+      db.finish(job.id, "submitted", {
+        worker: claim.worker,
+        attemptId: claim.attemptId,
+        evidencePath: receipt,
+      }),
+    /does not match/i,
+  );
+  assert.equal(db.listApplications()[0]?.status, "applying");
+  db.close();
+});
+
 test("human checkpoints fail closed and missing terminal callback becomes uncertain", async () => {
   for (const text of [
     "captcha",
@@ -178,6 +241,38 @@ test("human checkpoints fail closed and missing terminal callback becomes uncert
   db.close();
 });
 
+test("TERM-ignoring workers are escalated and become uncertain", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "jobscan-run-timeout-"));
+  const db = new Store(path.join(root, "db.sqlite"));
+  db.upsertJob((await ok.fetch(config.sources[0]!, { fetch }))[0]!);
+  db.queue("ok:1");
+  const claim = db.claim("worker", 60)!;
+  const started = Date.now();
+  await runClaim(db, claim, {
+    command: process.execPath,
+    args: ["-e", "process.on('SIGTERM',()=>{});setInterval(()=>{},1000)"],
+    timeoutMs: 50,
+    killGraceMs: 50,
+  });
+  assert.ok(Date.now() - started < 2000);
+  assert.equal(db.listApplications()[0]?.status, "submission_uncertain");
+  assert.match(db.listApplications()[0]?.reason ?? "", /timed out/i);
+  db.close();
+});
+test("runner resolves an already-expired claim to uncertain without throwing", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "jobscan-run-expired-"));
+  const db = new Store(path.join(root, "db.sqlite"));
+  db.upsertJob((await ok.fetch(config.sources[0]!, { fetch }))[0]!);
+  db.queue("ok:1");
+  const claim = db.claim("worker", 1, new Date("2020-01-01T00:00:00Z"))!;
+  await runClaim(db, claim, {
+    command: process.execPath,
+    args: ["-e", "process.exit(0)"],
+    timeoutMs: 1000,
+  });
+  assert.equal(db.listApplications()[0]?.status, "submission_uncertain");
+  db.close();
+});
 test("worker launch errors become uncertain instead of hanging", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "jobscan-run-error-"));
   const db = new Store(path.join(root, "db.sqlite"));

@@ -55,8 +55,13 @@ export function buildHermesPrompt(x: {
 }
 export async function runClaim(
   store: Store,
-  claim: { jobId: string; worker: string },
-  run: { command: string; args: string[]; timeoutMs: number },
+  claim: { jobId: string; worker: string; attemptId: string },
+  run: {
+    command: string;
+    args: string[];
+    timeoutMs: number;
+    killGraceMs?: number;
+  },
 ) {
   return await new Promise<void>((resolve) => {
     const child = spawn(run.command, run.args, {
@@ -65,32 +70,56 @@ export async function runClaim(
     });
     let output = "";
     let settled = false;
+    let timedOut = false;
+    let killTimer: NodeJS.Timeout | undefined;
     const finishIfStillApplying = (reason: string) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
       const current = store
         .listApplications()
         .find((x) => x.jobId === claim.jobId);
       if (current?.status === "applying") {
         const checkpoint = classifyHumanCheckpoint(output);
-        store.finish(
-          claim.jobId,
-          checkpoint?.status ?? "submission_uncertain",
-          { reason: checkpoint?.reason ?? reason, worker: claim.worker },
-        );
+        try {
+          store.finish(
+            claim.jobId,
+            checkpoint?.status ?? "submission_uncertain",
+            {
+              reason: checkpoint?.reason ?? reason,
+              worker: claim.worker,
+              attemptId: claim.attemptId,
+            },
+          );
+        } catch (error) {
+          if (
+            error instanceof Error &&
+            /lease (has expired|changed)/i.test(error.message)
+          )
+            store.recoverExpired();
+          else throw error;
+        }
       }
       resolve();
     };
     child.stdout.on("data", (d) => (output += d));
     child.stderr.on("data", (d) => (output += d));
-    const timer = setTimeout(() => child.kill("SIGTERM"), run.timeoutMs);
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGTERM");
+      killTimer = setTimeout(() => {
+        child.kill("SIGKILL");
+      }, run.killGraceMs ?? 5_000);
+    }, run.timeoutMs);
     child.on("error", (error) =>
       finishIfStillApplying(`worker launch failed: ${error.message}`),
     );
     child.on("close", () =>
       finishIfStillApplying(
-        "worker exited without terminal lifecycle callback",
+        timedOut
+          ? "worker timed out without terminal lifecycle callback"
+          : "worker exited without terminal lifecycle callback",
       ),
     );
   });

@@ -2,7 +2,7 @@
 import * as path from "node:path";
 import { homedir } from "node:os";
 import { initHome, loadCandidate, loadConfig } from "./config.js";
-import { Store, type ApplicationStatus } from "./store.js";
+import { Store, ApplicationStatusSchema } from "./store.js";
 import { scan } from "./scanner.js";
 import { backupDatabase, doctor, restoreDatabase } from "./ops.js";
 import { buildHermesPrompt, runClaim } from "./runner.js";
@@ -50,7 +50,9 @@ async function main() {
     );
     return;
   }
-  const db = new Store(path.join(home, "jobscan.db"));
+  const databaseFile = path.join(home, "jobscan.db");
+  const readOnlyRun = command === "run" && rest.includes("--dry-run");
+  const db = new Store(databaseFile, { readOnly: readOnlyRun });
   try {
     if (command === "status") {
       output(db.summary());
@@ -71,6 +73,10 @@ async function main() {
     }
     if (command === "scan" || command === "run") {
       const config = await loadConfig(home);
+      if (command === "run" && rest.includes("--dry-run")) {
+        await apply(home, config, db, true);
+        return;
+      }
       const candidate = await loadCandidate(
         home,
         config.application.candidateProfile,
@@ -100,15 +106,24 @@ async function main() {
         return;
       }
       if (action === "heartbeat") {
-        db.heartbeat(id!, option(rest, "--worker")!);
+        db.heartbeat(
+          id!,
+          option(rest, "--worker")!,
+          option(rest, "--attempt")!,
+        );
         return;
       }
       if (action === "finish") {
-        db.finish(id!, option(rest, "--status") as ApplicationStatus, {
-          evidencePath: option(rest, "--evidence"),
-          reason: option(rest, "--reason"),
-          worker: option(rest, "--worker"),
-        });
+        db.finish(
+          id!,
+          ApplicationStatusSchema.parse(option(rest, "--status")),
+          {
+            evidencePath: option(rest, "--evidence"),
+            reason: option(rest, "--reason"),
+            worker: option(rest, "--worker"),
+            attemptId: option(rest, "--attempt"),
+          },
+        );
         return;
       }
     }
@@ -125,11 +140,18 @@ async function apply(
 ) {
   if (!config.application.enabled && !dry)
     throw new Error("applications are disabled");
+  if (dry) {
+    output({
+      dryRun: true,
+      queued: db.listQueued(config.maxApplicationsPerDay),
+    });
+    return;
+  }
   db.recoverExpired();
   const today = new Date().toISOString().slice(0, 10);
   let launched = 0;
   while (db.countSubmittedOn(today) + launched < config.maxApplicationsPerDay) {
-    const claim = db.claim(`worker-${process.pid}`, 600);
+    const claim = db.claim(`worker-${process.pid}`, 35 * 60);
     if (!claim) break;
     const job = db.getJob(claim.jobId);
     if (!job) throw new Error("claimed job missing");
@@ -152,29 +174,25 @@ async function apply(
         claim.jobId,
         "--worker",
         claim.worker,
+        "--attempt",
+        claim.attemptId,
       ],
       autoSubmit: config.application.autoSubmit,
     });
-    if (dry) {
-      console.log(prompt);
-      db.finish(claim.jobId, "submission_uncertain", {
-        reason: "dry run did not submit",
-      });
-    } else
-      await runClaim(db, claim, {
-        command: config.application.hermesCommand,
-        args: [
-          "chat",
-          "--skills",
-          "resume-tailoring,job-applications",
-          "--query",
-          prompt,
-          "--quiet",
-          "--source",
-          "tool",
-        ],
-        timeoutMs: 30 * 60_000,
-      });
+    await runClaim(db, claim, {
+      command: config.application.hermesCommand,
+      args: [
+        "chat",
+        "--skills",
+        "resume-tailoring,job-applications",
+        "--query",
+        prompt,
+        "--quiet",
+        "--source",
+        "tool",
+      ],
+      timeoutMs: 30 * 60_000,
+    });
     launched++;
   }
 }

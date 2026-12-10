@@ -1,6 +1,9 @@
 import { DatabaseSync } from "node:sqlite";
 import { chmodSync, mkdirSync, existsSync, readFileSync } from "node:fs";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
+import { randomUUID } from "node:crypto";
+import { z } from "zod";
 import type { NormalizedJob } from "./sources.js";
 export type ApplicationStatus =
   | "queued"
@@ -9,20 +12,59 @@ export type ApplicationStatus =
   | "needs_human"
   | "blocked"
   | "submission_uncertain";
+export const ApplicationStatusSchema = z.enum([
+  "queued",
+  "applying",
+  "submitted",
+  "needs_human",
+  "blocked",
+  "submission_uncertain",
+]);
+const ReceiptSchema = z
+  .object({
+    jobId: z.string().min(1),
+    company: z.string().min(1),
+    requisition: z.string().optional(),
+    canonicalUrl: z.url(),
+    attemptId: z.string().uuid(),
+    confirmation: z.string().min(1).optional(),
+    portalStatus: z.string().min(1).optional(),
+  })
+  .refine((value) => value.confirmation || value.portalStatus, {
+    message: "receipt evidence lacks authoritative confirmation",
+  });
 export class Store {
   private db: DatabaseSync;
-  constructor(public file: string) {
+  constructor(
+    public file: string,
+    options: { readOnly?: boolean } = {},
+  ) {
+    if (options.readOnly) {
+      const immutable = pathToFileURL(file);
+      immutable.searchParams.set("immutable", "1");
+      this.db = new DatabaseSync(immutable, { readOnly: true });
+      this.db.exec("PRAGMA foreign_keys=ON");
+      return;
+    }
     mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(file);
     chmodSync(file, 0o600);
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
 CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,provider TEXT NOT NULL,source_key TEXT NOT NULL,title TEXT NOT NULL,company TEXT NOT NULL,canonical_url TEXT NOT NULL,requisition TEXT,description TEXT NOT NULL,locations_json TEXT NOT NULL,posted_at TEXT,compensation_json TEXT,active INTEGER NOT NULL DEFAULT 1,first_seen TEXT NOT NULL,last_seen TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS evaluations(id INTEGER PRIMARY KEY,job_id TEXT NOT NULL,criteria_version TEXT NOT NULL,decision TEXT NOT NULL,reasons_json TEXT NOT NULL,created_at TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS applications(job_id TEXT PRIMARY KEY,status TEXT NOT NULL,worker TEXT,lease_until TEXT,attempts INTEGER NOT NULL DEFAULT 0,evidence_path TEXT,reason TEXT,updated_at TEXT NOT NULL,submitted_at TEXT);
+CREATE TABLE IF NOT EXISTS applications(job_id TEXT PRIMARY KEY,status TEXT NOT NULL,worker TEXT,lease_until TEXT,attempt_id TEXT,attempts INTEGER NOT NULL DEFAULT 0,evidence_path TEXT,reason TEXT,updated_at TEXT NOT NULL,submitted_at TEXT);
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,job_id TEXT,type TEXT NOT NULL,payload_json TEXT NOT NULL,created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS source_health(source_key TEXT PRIMARY KEY,provider TEXT NOT NULL,status TEXT NOT NULL,row_count INTEGER NOT NULL DEFAULT 0,latency_ms INTEGER NOT NULL DEFAULT 0,warning TEXT,last_success TEXT,updated_at TEXT NOT NULL);
 CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT,'events are immutable'); END;
 CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT,'events are immutable'); END;`);
+    this.ensureSchema();
+  }
+  private ensureSchema() {
+    const columns = this.db
+      .prepare("PRAGMA table_info(applications)")
+      .all() as Array<{ name: string }>;
+    if (!columns.some((column) => column.name === "attempt_id"))
+      this.db.exec("ALTER TABLE applications ADD COLUMN attempt_id TEXT");
   }
   raw() {
     return this.db;
@@ -33,22 +75,37 @@ CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events BEGIN SELE
   private now(d = new Date()) {
     return d.toISOString();
   }
-  private event(jobId: string | null, type: string, payload: unknown = {}) {
+  private event(
+    jobId: string | null,
+    type: string,
+    payload: unknown = {},
+    createdAt = new Date(),
+  ) {
     this.db
       .prepare(
         "INSERT INTO events(job_id,type,payload_json,created_at) VALUES(?,?,?,?)",
       )
-      .run(jobId, type, JSON.stringify(payload), this.now());
+      .run(jobId, type, JSON.stringify(payload), this.now(createdAt));
   }
   private assertApplicationTransition(
     jobId: string,
     status: ApplicationStatus,
     worker?: string,
+    attemptId?: string,
+    now = new Date(),
   ) {
     const row = this.db
-      .prepare("SELECT status,worker FROM applications WHERE job_id=?")
+      .prepare(
+        "SELECT status,worker,lease_until,attempt_id FROM applications WHERE job_id=?",
+      )
       .get(jobId) as
-      { status: ApplicationStatus; worker: string | null } | undefined;
+      | {
+          status: ApplicationStatus;
+          worker: string | null;
+          lease_until: string | null;
+          attempt_id: string | null;
+        }
+      | undefined;
     if (!row) throw new Error("application not found");
     const allowed: Record<ApplicationStatus, ApplicationStatus[]> = {
       queued: ["applying"],
@@ -62,8 +119,14 @@ CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events BEGIN SELE
       throw new Error(
         `invalid application transition ${row.status} -> ${status}`,
       );
-    if (row.status === "applying" && worker && row.worker !== worker)
-      throw new Error("worker does not own active lease");
+    if (row.status === "applying") {
+      if (!worker || row.worker !== worker)
+        throw new Error("worker does not own active lease");
+      if (!attemptId || row.attempt_id !== attemptId)
+        throw new Error("attempt does not own active lease");
+      if (!row.lease_until || row.lease_until <= now.toISOString())
+        throw new Error("active lease has expired");
+    }
   }
   upsertJob(j: NormalizedJob) {
     const n = this.now();
@@ -119,15 +182,24 @@ CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events BEGIN SELE
   }
   queue(jobId: string) {
     const n = this.now();
-    this.db
-      .prepare(
-        `INSERT INTO applications(job_id,status,updated_at) VALUES(?,'queued',?) ON CONFLICT(job_id) DO NOTHING`,
-      )
-      .run(jobId, n);
-    this.event(jobId, "application.queued");
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = this.db
+        .prepare(
+          `INSERT INTO applications(job_id,status,updated_at) VALUES(?,'queued',?) ON CONFLICT(job_id) DO NOTHING`,
+        )
+        .run(jobId, n);
+      if (result.changes) this.event(jobId, "application.queued");
+      this.db.exec("COMMIT");
+      return result.changes === 1;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
   claim(worker: string, leaseSeconds: number, now = new Date()) {
     const until = new Date(now.getTime() + leaseSeconds * 1000).toISOString();
+    const attemptId = randomUUID();
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const row = this.db
@@ -141,67 +213,148 @@ CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events BEGIN SELE
       }
       const x = this.db
         .prepare(
-          "UPDATE applications SET status='applying',worker=?,lease_until=?,attempts=attempts+1,updated_at=? WHERE job_id=? AND status='queued'",
+          "UPDATE applications SET status='applying',worker=?,lease_until=?,attempt_id=?,attempts=attempts+1,updated_at=? WHERE job_id=? AND status='queued'",
         )
-        .run(worker, until, this.now(now), row.job_id);
+        .run(worker, until, attemptId, this.now(now), row.job_id);
+      if (!x.changes) {
+        this.db.exec("ROLLBACK");
+        return undefined;
+      }
+      this.event(row.job_id, "application.claimed", {
+        worker,
+        until,
+        attemptId,
+      });
       this.db.exec("COMMIT");
-      if (!x.changes) return undefined;
-      this.event(row.job_id, "application.claimed", { worker, until });
-      return { jobId: String(row.job_id), worker, leaseUntil: until };
+      return {
+        jobId: String(row.job_id),
+        worker,
+        leaseUntil: until,
+        attemptId,
+      };
     } catch (e) {
       this.db.exec("ROLLBACK");
       throw e;
     }
   }
-  heartbeat(jobId: string, worker: string, leaseSeconds = 300) {
-    const until = new Date(Date.now() + leaseSeconds * 1000).toISOString();
+  heartbeat(
+    jobId: string,
+    worker: string,
+    attemptId: string,
+    leaseSeconds = 300,
+  ) {
+    const now = new Date();
+    const until = new Date(now.getTime() + leaseSeconds * 1000).toISOString();
     const x = this.db
       .prepare(
-        "UPDATE applications SET lease_until=?,updated_at=? WHERE job_id=? AND worker=? AND status='applying'",
+        "UPDATE applications SET lease_until=?,updated_at=? WHERE job_id=? AND worker=? AND attempt_id=? AND status='applying' AND lease_until>?",
       )
-      .run(until, this.now(), jobId, worker);
+      .run(until, this.now(now), jobId, worker, attemptId, this.now(now));
     if (!x.changes) throw new Error("active lease not found");
-    this.event(jobId, "application.heartbeat", { worker });
+    this.event(jobId, "application.heartbeat", { worker, attemptId });
   }
   finish(
     jobId: string,
     status: ApplicationStatus,
-    o: { evidencePath?: string; reason?: string; worker?: string },
+    o: {
+      evidencePath?: string;
+      reason?: string;
+      worker?: string;
+      attemptId?: string;
+    },
+    now = new Date(),
   ) {
-    this.assertApplicationTransition(jobId, status, o.worker);
+    ApplicationStatusSchema.parse(status);
+    if (status === "queued" || status === "applying")
+      throw new Error("terminal callback status required");
+    this.assertApplicationTransition(jobId, status, o.worker, o.attemptId, now);
     if (status === "submitted") {
       if (!o.evidencePath || !existsSync(o.evidencePath))
         throw new Error("submitted requires receipt evidence");
-      const data = JSON.parse(readFileSync(o.evidencePath, "utf8"));
-      if (!data.confirmation && !data.portalStatus)
-        throw new Error("receipt evidence lacks authoritative confirmation");
-    }
-    const n = this.now();
-    const x = this.db
-      .prepare(
-        "UPDATE applications SET status=?,evidence_path=?,reason=?,lease_until=NULL,worker=NULL,updated_at=?,submitted_at=? WHERE job_id=?",
-      )
-      .run(
-        status,
-        o.evidencePath ?? null,
-        o.reason ?? null,
-        n,
-        status === "submitted" ? n : null,
-        jobId,
+      const data = ReceiptSchema.parse(
+        JSON.parse(readFileSync(o.evidencePath, "utf8")),
       );
-    if (!x.changes) throw new Error("application not found");
-    this.event(jobId, `application.${status}`, o);
+      const job = this.getJob(jobId);
+      if (
+        !job ||
+        data.jobId !== jobId ||
+        data.company !== job.company ||
+        data.canonicalUrl !== job.canonicalUrl ||
+        data.requisition !== job.requisition ||
+        data.attemptId !== o.attemptId
+      )
+        throw new Error(
+          "receipt evidence does not match claimed job and attempt",
+        );
+    }
+    const n = this.now(now);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const x = this.db
+        .prepare(
+          "UPDATE applications SET status=?,evidence_path=?,reason=?,lease_until=NULL,worker=NULL,attempt_id=NULL,updated_at=?,submitted_at=? WHERE job_id=? AND status='applying' AND worker=? AND attempt_id=? AND lease_until>?",
+        )
+        .run(
+          status,
+          o.evidencePath ?? null,
+          o.reason ?? null,
+          n,
+          status === "submitted" ? n : null,
+          jobId,
+          o.worker!,
+          o.attemptId!,
+          n,
+        );
+      if (!x.changes) throw new Error("active application lease changed");
+      this.event(jobId, `application.${status}`, {
+        evidencePath: o.evidencePath,
+        reason: o.reason,
+        worker: o.worker,
+        attemptId: o.attemptId,
+      });
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
   recoverExpired(now = new Date()) {
     const rows = this.db
       .prepare(
-        "SELECT job_id FROM applications WHERE status='applying' AND lease_until<?",
+        "SELECT job_id,worker,attempt_id FROM applications WHERE status='applying' AND lease_until<?",
       )
       .all(now.toISOString()) as any[];
-    for (const r of rows)
-      this.finish(r.job_id, "submission_uncertain", {
-        reason: "worker lease expired without terminal callback",
-      });
+    for (const row of rows) {
+      const recoveryTime = new Date(now.getTime() - 1);
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        const result = this.db
+          .prepare(
+            "UPDATE applications SET status='submission_uncertain',reason=?,lease_until=NULL,worker=NULL,attempt_id=NULL,updated_at=? WHERE job_id=? AND status='applying' AND worker=? AND attempt_id=? AND lease_until<?",
+          )
+          .run(
+            "worker lease expired without terminal callback",
+            this.now(recoveryTime),
+            row.job_id,
+            row.worker,
+            row.attempt_id,
+            now.toISOString(),
+          );
+        if (result.changes)
+          this.event(
+            row.job_id,
+            "application.submission_uncertain",
+            {
+              reason: "worker lease expired without terminal callback",
+            },
+            recoveryTime,
+          );
+        this.db.exec("COMMIT");
+      } catch (error) {
+        this.db.exec("ROLLBACK");
+        throw error;
+      }
+    }
     return rows.length;
   }
   retry(jobId: string) {
@@ -213,6 +366,13 @@ CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events BEGIN SELE
       .run(this.now(), jobId);
     if (!result.changes) throw new Error("application was not retryable");
     this.event(jobId, "application.retried");
+  }
+  listQueued(limit = 100) {
+    return this.db
+      .prepare(
+        "SELECT a.job_id as jobId,j.title,j.company,j.canonical_url as canonicalUrl FROM applications a JOIN jobs j ON j.id=a.job_id WHERE a.status='queued' ORDER BY a.updated_at LIMIT ?",
+      )
+      .all(limit) as any[];
   }
   listApplications() {
     return this.db

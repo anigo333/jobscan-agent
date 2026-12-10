@@ -53,30 +53,57 @@ test("atomic claim prevents duplicate workers and expired lease becomes uncertai
   db.close();
 });
 
+test("heartbeat cannot revive an expired lease", async () => {
+  const { db } = await store();
+  db.upsertJob(job);
+  db.queue(job.id);
+  const claim = db.claim("worker", 1, new Date("2020-01-01T00:00:00Z"))!;
+  assert.throws(
+    () => db.heartbeat(job.id, claim.worker, claim.attemptId, 60),
+    /active lease not found/,
+  );
+  db.close();
+});
+
 test("submitted requires nonempty receipt and daily quota is enforced", async () => {
   const { root, db } = await store();
   db.upsertJob(job);
   db.recordEvaluation(job.id, "v1", "eligible", []);
   db.queue(job.id);
-  db.claim("worker", 60);
+  const claim = db.claim("worker", 60)!;
   assert.throws(
-    () => db.finish(job.id, "submitted", { worker: "worker" }),
+    () =>
+      db.finish(job.id, "submitted", {
+        worker: claim.worker,
+        attemptId: claim.attemptId,
+      }),
     /receipt/i,
   );
   const receipt = path.join(root, "receipt.json");
   await writeFile(
     receipt,
     JSON.stringify({
-      employer: "Example Corp",
-      requisition: "REQ-1",
+      jobId: job.id,
+      company: job.company,
+      requisition: job.requisition,
+      canonicalUrl: job.canonicalUrl,
+      attemptId: claim.attemptId,
       confirmation: "ABC-123",
     }),
   );
-  db.finish(job.id, "submitted", { evidencePath: receipt, worker: "worker" });
+  db.finish(job.id, "submitted", {
+    evidencePath: receipt,
+    worker: claim.worker,
+    attemptId: claim.attemptId,
+  });
   assert.ok(db.countSubmittedOn(new Date().toISOString().slice(0, 10)) >= 1);
   assert.equal(db.listApplications()[0]?.status, "submitted");
   assert.throws(
-    () => db.finish(job.id, "blocked", { worker: "worker" }),
+    () =>
+      db.finish(job.id, "blocked", {
+        worker: claim.worker,
+        attemptId: claim.attemptId,
+      }),
     /invalid application transition/,
   );
   assert.throws(() => db.retry(job.id), /invalid application transition/);
