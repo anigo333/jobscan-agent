@@ -111,6 +111,30 @@ test("partial scan commits good source, records failed source, and queues eligib
   db.close();
 });
 
+test("rescanning an unchanged job does not duplicate its frozen evaluation", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "jobscan-rescan-"));
+  const db = new Store(path.join(root, "db.sqlite"));
+  const registry = new Map([["ok", ok]]);
+  const oneSourceConfig: Config = { ...config, sources: [config.sources[0]!] };
+
+  await scan(oneSourceConfig, candidate, db, registry);
+  await scan(oneSourceConfig, candidate, db, registry);
+
+  const evaluations = db
+    .raw()
+    .prepare("SELECT job_id, criteria_version, decision FROM evaluations")
+    .all() as Array<{
+    job_id: string;
+    criteria_version: string;
+    decision: string;
+  }>;
+  assert.equal(evaluations.length, 1);
+  assert.equal(evaluations[0]?.job_id, "ok:1");
+  assert.equal(evaluations[0]?.decision, "eligible");
+  assert.equal(db.listApplications().length, 1);
+  db.close();
+});
+
 test("application registry declares all supported ATS families", () => {
   assert.deepEqual(
     [...applicationAdapters.keys()].sort(),

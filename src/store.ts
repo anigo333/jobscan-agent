@@ -65,6 +65,14 @@ CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events BEGIN SELE
       .all() as Array<{ name: string }>;
     if (!columns.some((column) => column.name === "attempt_id"))
       this.db.exec("ALTER TABLE applications ADD COLUMN attempt_id TEXT");
+    this.db.exec(`
+DELETE FROM evaluations
+WHERE id NOT IN (
+  SELECT MIN(id) FROM evaluations GROUP BY job_id, criteria_version
+);
+CREATE UNIQUE INDEX IF NOT EXISTS evaluations_job_criteria_unique
+ON evaluations(job_id, criteria_version);
+`);
   }
   raw() {
     return this.db;
@@ -173,12 +181,14 @@ CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events BEGIN SELE
     decision: string,
     reasons: unknown[],
   ) {
-    this.db
+    const result = this.db
       .prepare(
-        "INSERT INTO evaluations(job_id,criteria_version,decision,reasons_json,created_at) VALUES(?,?,?,?,?)",
+        "INSERT INTO evaluations(job_id,criteria_version,decision,reasons_json,created_at) VALUES(?,?,?,?,?) ON CONFLICT(job_id,criteria_version) DO NOTHING",
       )
       .run(jobId, version, decision, JSON.stringify(reasons), this.now());
-    this.event(jobId, "job.evaluated", { decision, version, reasons });
+    if (result.changes)
+      this.event(jobId, "job.evaluated", { decision, version, reasons });
+    return result.changes === 1;
   }
   queue(jobId: string) {
     const n = this.now();
