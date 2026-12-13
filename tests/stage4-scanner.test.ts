@@ -253,7 +253,12 @@ test("overridden application lineages have independent lease and retry lifecycle
   const firstB = store.claim("worker-b", 1, new Date("2020-01-01T00:00:00Z"))!;
   assert.equal(firstB.applicationId, profileB!.id);
   assert.equal(store.recoverExpired(new Date("2020-01-01T00:00:02Z")), 1);
-  store.retry(firstB.applicationId);
+  assert.throws(() => store.retry(firstB.applicationId), /reconcil/i);
+  assert.equal(
+    store.listApplications().find((application) => application.id === profileB!.id)
+      ?.status,
+    "submission_uncertain",
+  );
 
   const secondA = store.claim("worker-a-2", 60)!;
   assert.equal(secondA.applicationId, profileA!.id);
@@ -262,17 +267,9 @@ test("overridden application lineages have independent lease and retry lifecycle
     worker: secondA.worker,
     attemptId: secondA.attemptId,
   });
-  const secondB = store.claim("worker-b-2", 60)!;
-  assert.equal(secondB.applicationId, profileB!.id);
-  store.finish(secondB.applicationId, "needs_human", {
-    reason: "synthetic profile B checkpoint",
-    worker: secondB.worker,
-    attemptId: secondB.attemptId,
-  });
-
   assert.deepEqual(
     store.listApplications().map((application) => application.status),
-    ["blocked", "needs_human"],
+    ["blocked", "submission_uncertain"],
   );
   store.close();
 });

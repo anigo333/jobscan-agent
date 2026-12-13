@@ -50,6 +50,8 @@ const ReceiptSchema = z
   });
 export class Store {
   private db: DatabaseSync;
+  private reconciliationWriteAuthorized = false;
+  private receiptWriteAuthorized = false;
   constructor(
     public file: string,
     options: { readOnly?: boolean } = {},
@@ -63,6 +65,13 @@ export class Store {
     }
     mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(file);
+    this.db.function(
+      "jobscan_reconciliation_write_authorized",
+      () => (this.reconciliationWriteAuthorized ? 1 : 0),
+    );
+    this.db.function("jobscan_receipt_write_authorized", () =>
+      this.receiptWriteAuthorized ? 1 : 0,
+    );
     chmodSync(file, 0o600);
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
 CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,provider TEXT NOT NULL,source_key TEXT NOT NULL,title TEXT NOT NULL,company TEXT NOT NULL,canonical_url TEXT NOT NULL,requisition TEXT,description TEXT NOT NULL,locations_json TEXT NOT NULL,posted_at TEXT,compensation_json TEXT,active INTEGER NOT NULL DEFAULT 1,first_seen TEXT NOT NULL,last_seen TEXT NOT NULL);
@@ -152,6 +161,10 @@ WHEN NOT (
   (OLD.status='submission_uncertain' AND NEW.status='submitted')
 )
 BEGIN SELECT RAISE(ABORT,'invalid application transition'); END;
+DROP TRIGGER IF EXISTS applications_uncertain_retry_requires_reconciliation;
+CREATE TRIGGER applications_uncertain_retry_requires_reconciliation BEFORE UPDATE OF status ON applications
+WHEN OLD.status='submission_uncertain' AND NEW.status='queued' AND jobscan_reconciliation_write_authorized()<>1
+BEGIN SELECT RAISE(ABORT,'submission uncertain requires reconciliation before retry'); END;
 DROP TRIGGER IF EXISTS applications_submitted_requires_receipt;
 CREATE TRIGGER applications_submitted_requires_receipt BEFORE UPDATE OF status ON applications WHEN NEW.status='submitted' AND NOT EXISTS(SELECT 1 FROM application_receipts r WHERE r.application_id=NEW.id AND r.attempt_id=(SELECT attempt_id FROM applications WHERE id=NEW.id)) BEGIN SELECT RAISE(ABORT,'submitted requires validated receipt'); END;
 DROP TRIGGER IF EXISTS attempts_legal_transition;
@@ -164,6 +177,8 @@ WHEN NOT (
 BEGIN SELECT RAISE(ABORT,'invalid application attempt transition'); END;
 DROP TRIGGER IF EXISTS attempts_submitted_requires_receipt;
 CREATE TRIGGER attempts_submitted_requires_receipt BEFORE UPDATE OF status ON application_attempts WHEN NEW.status='submitted' AND NOT EXISTS(SELECT 1 FROM application_receipts r WHERE r.application_id=NEW.application_id AND r.attempt_id=NEW.attempt_id) BEGIN SELECT RAISE(ABORT,'submitted attempt requires validated receipt'); END;
+DROP TRIGGER IF EXISTS receipts_insert_requires_validated_writer;
+CREATE TRIGGER receipts_insert_requires_validated_writer BEFORE INSERT ON application_receipts WHEN jobscan_receipt_write_authorized()<>1 BEGIN SELECT RAISE(ABORT,'receipt insert requires validated receipt writer'); END;
 CREATE TRIGGER IF NOT EXISTS attempts_no_delete BEFORE DELETE ON application_attempts BEGIN SELECT RAISE(ABORT,'application attempts are immutable history'); END;
 CREATE TRIGGER IF NOT EXISTS receipts_no_update BEFORE UPDATE ON application_receipts BEGIN SELECT RAISE(ABORT,'application receipts are immutable'); END;
 CREATE TRIGGER IF NOT EXISTS receipts_no_delete BEFORE DELETE ON application_receipts BEGIN SELECT RAISE(ABORT,'application receipts are immutable'); END;
@@ -973,17 +988,22 @@ DROP TABLE applications_v01;`);
         input.attemptId,
         now,
       );
-      this.db
-        .prepare(
-          "INSERT INTO application_receipts(attempt_id,application_id,receipt_hash,receipt_json,created_at) VALUES(?,?,?,?,?)",
-        )
-        .run(
-          input.attemptId,
-          input.applicationId,
-          validated.receiptHash,
-          JSON.stringify(validated.receipt),
-          this.now(now),
-        );
+      this.receiptWriteAuthorized = true;
+      try {
+        this.db
+          .prepare(
+            "INSERT INTO application_receipts(attempt_id,application_id,receipt_hash,receipt_json,created_at) VALUES(?,?,?,?,?)",
+          )
+          .run(
+            input.attemptId,
+            input.applicationId,
+            validated.receiptHash,
+            JSON.stringify(validated.receipt),
+            this.now(now),
+          );
+      } finally {
+        this.receiptWriteAuthorized = false;
+      }
       const updated = this.db
         .prepare(
           "UPDATE applications SET status='submitted',lease_until=NULL,worker=NULL,updated_at=?,submitted_at=? WHERE id=? AND status='applying' AND worker=? AND attempt_id=? AND lease_until>?",
@@ -1039,17 +1059,22 @@ DROP TABLE applications_v01;`);
         attempt?.status !== "submission_uncertain"
       )
         throw new Error("receipt is not for an uncertain attempt");
-      this.db
-        .prepare(
-          "INSERT INTO application_receipts(attempt_id,application_id,receipt_hash,receipt_json,created_at) VALUES(?,?,?,?,?)",
-        )
-        .run(
-          input.attemptId,
-          input.applicationId,
-          validated.receiptHash,
-          JSON.stringify(validated.receipt),
-          this.now(now),
-        );
+      this.receiptWriteAuthorized = true;
+      try {
+        this.db
+          .prepare(
+            "INSERT INTO application_receipts(attempt_id,application_id,receipt_hash,receipt_json,created_at) VALUES(?,?,?,?,?)",
+          )
+          .run(
+            input.attemptId,
+            input.applicationId,
+            validated.receiptHash,
+            JSON.stringify(validated.receipt),
+            this.now(now),
+          );
+      } finally {
+        this.receiptWriteAuthorized = false;
+      }
       this.db
         .prepare(
           "UPDATE applications SET status='submitted',reason=NULL,updated_at=?,submitted_at=? WHERE id=? AND status='submission_uncertain'",
@@ -1118,11 +1143,16 @@ DROP TABLE applications_v01;`);
       )
         throw new Error("application is not awaiting reconciliation");
       const now = this.now();
-      this.db
-        .prepare(
-          "UPDATE applications SET status='queued',attempt_id=NULL,reason=NULL,updated_at=? WHERE id=? AND status='submission_uncertain' AND attempt_id=?",
-        )
-        .run(now, applicationId, attemptId);
+      this.reconciliationWriteAuthorized = true;
+      try {
+        this.db
+          .prepare(
+            "UPDATE applications SET status='queued',attempt_id=NULL,reason=NULL,updated_at=? WHERE id=? AND status='submission_uncertain' AND attempt_id=?",
+          )
+          .run(now, applicationId, attemptId);
+      } finally {
+        this.reconciliationWriteAuthorized = false;
+      }
       this.db
         .prepare(
           "UPDATE application_attempts SET status='failed_retryable',reason=?,finished_at=? WHERE application_id=? AND attempt_id=? AND status='submission_uncertain'",
