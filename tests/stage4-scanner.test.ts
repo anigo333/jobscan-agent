@@ -97,6 +97,41 @@ const profile = (profileId: string, profileVersion: number) => ({
   profileVersion,
   candidate,
 });
+const applicationsEnabled = {
+  ...config,
+  application: { ...config.application, enabled: true },
+};
+
+test("scan records frozen eligibility without enqueueing while applications are disabled", async () => {
+  const { store } = await freshStore("jobscan-stage4-disabled-");
+  await scan(
+    config,
+    profile("profile-a", 1),
+    store,
+    new Map([["fixture", adapter(() => baseJob)]]),
+  );
+
+  assert.equal(store.listEvaluations()[0]?.decision, "eligible");
+  assert.deepEqual(store.listApplications(), []);
+  store.close();
+});
+
+test("criteria version is stable when set-like criteria are reordered", () => {
+  const reordered = {
+    ...config.criteria,
+    includeTitles: ["Director", "Engineering"],
+    countries: ["CA", "US"],
+    excludedCompanies: ["Other Corp", "Synthetic Corp"],
+  };
+  const equivalent = {
+    ...config.criteria,
+    includeTitles: ["Engineering", "Director"],
+    countries: ["US", "CA"],
+    excludedCompanies: ["Synthetic Corp", "Other Corp"],
+  };
+
+  assert.equal(criteriaVersion(reordered), criteriaVersion(equivalent));
+});
 
 // One end-to-end Stage 4 tracer: identity binding, idempotency, and frozen history.
 test("scanner freezes profile, criteria, and job identities without mutating prior decisions", async () => {
@@ -173,8 +208,8 @@ test("fixed-cohort preview is deterministic and cannot enqueue or mutate frozen 
 test("application lineage is cross-profile unique unless an explicit audited override is supplied", async () => {
   const { store } = await freshStore("jobscan-stage4-lineage-");
   const registry = new Map([["fixture", adapter(() => baseJob)]]);
-  await scan(config, profile("profile-a", 1), store, registry);
-  await scan(config, profile("profile-b", 1), store, registry);
+  await scan(applicationsEnabled, profile("profile-a", 1), store, registry);
+  await scan(applicationsEnabled, profile("profile-b", 1), store, registry);
   const evaluations = store.listEvaluations();
   assert.equal(store.listApplications().length, 1);
   assert.equal(store.queueEvaluation(evaluations[1]!.id), false);
@@ -196,8 +231,8 @@ test("application lineage is cross-profile unique unless an explicit audited ove
 test("overridden application lineages have independent lease and retry lifecycles", async () => {
   const { store } = await freshStore("jobscan-stage4-lifecycle-");
   const registry = new Map([["fixture", adapter(() => baseJob)]]);
-  await scan(config, profile("profile-a", 1), store, registry);
-  await scan(config, profile("profile-b", 1), store, registry);
+  await scan(applicationsEnabled, profile("profile-a", 1), store, registry);
+  await scan(applicationsEnabled, profile("profile-b", 1), store, registry);
   const evaluations = store.listEvaluations();
   store.queueEvaluation(evaluations[1]!.id, {
     allowCrossProfileDuplicate: true,

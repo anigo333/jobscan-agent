@@ -17,7 +17,15 @@ function stable(value: unknown): string {
 function hash(value: unknown) {
   return createHash("sha256").update(stable(value)).digest("hex");
 }
-export const criteriaVersion = (criteria: Criteria) => hash(criteria);
+export const criteriaVersion = (criteria: Criteria) =>
+  hash(
+    Object.fromEntries(
+      Object.entries(criteria).map(([key, value]) => [
+        key,
+        Array.isArray(value) ? [...new Set(value)].sort() : value,
+      ]),
+    ),
+  );
 export const jobContentHash = (job: NormalizedJob) =>
   hash({
     provider: job.provider,
@@ -94,7 +102,7 @@ export async function scan(
         });
         out.jobs++;
         out[evaluation.decision]++;
-        if (evaluation.decision === "eligible")
+        if (config.application.enabled && evaluation.decision === "eligible")
           store.queueEvaluation(frozen.id);
       }
       store.health(
