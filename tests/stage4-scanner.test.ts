@@ -250,16 +250,9 @@ test("overridden application lineages have independent lease and retry lifecycle
   });
   store.retry(firstA.applicationId);
 
-  const firstB = store.claim(
-    "worker-b",
-    1,
-    new Date("2020-01-01T00:00:00Z"),
-  )!;
+  const firstB = store.claim("worker-b", 1, new Date("2020-01-01T00:00:00Z"))!;
   assert.equal(firstB.applicationId, profileB!.id);
-  assert.equal(
-    store.recoverExpired(new Date("2020-01-01T00:00:02Z")),
-    1,
-  );
+  assert.equal(store.recoverExpired(new Date("2020-01-01T00:00:02Z")), 1);
   store.retry(firstB.applicationId);
 
   const secondA = store.claim("worker-a-2", 60)!;

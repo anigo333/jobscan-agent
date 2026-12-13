@@ -660,7 +660,10 @@ DROP TABLE applications_v01;`);
     return rows.length;
   }
   retry(applicationId: number) {
-    const application = this.assertApplicationTransition(applicationId, "queued");
+    const application = this.assertApplicationTransition(
+      applicationId,
+      "queued",
+    );
     const result = this.db
       .prepare(
         "UPDATE applications SET status='queued',worker=NULL,lease_until=NULL,reason=NULL,updated_at=? WHERE id=? AND status IN ('blocked','needs_human','submission_uncertain')",
