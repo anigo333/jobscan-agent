@@ -59,7 +59,7 @@ test("heartbeat cannot revive an expired lease", async () => {
   db.queue(job.id);
   const claim = db.claim("worker", 1, new Date("2020-01-01T00:00:00Z"))!;
   assert.throws(
-    () => db.heartbeat(job.id, claim.worker, claim.attemptId, 60),
+    () => db.heartbeat(claim.applicationId, claim.worker, claim.attemptId, 60),
     /active lease not found/,
   );
   db.close();
@@ -73,7 +73,7 @@ test("submitted requires nonempty receipt and daily quota is enforced", async ()
   const claim = db.claim("worker", 60)!;
   assert.throws(
     () =>
-      db.finish(job.id, "submitted", {
+      db.finish(claim.applicationId, "submitted", {
         worker: claim.worker,
         attemptId: claim.attemptId,
       }),
@@ -91,7 +91,7 @@ test("submitted requires nonempty receipt and daily quota is enforced", async ()
       confirmation: "ABC-123",
     }),
   );
-  db.finish(job.id, "submitted", {
+  db.finish(claim.applicationId, "submitted", {
     evidencePath: receipt,
     worker: claim.worker,
     attemptId: claim.attemptId,
@@ -100,12 +100,15 @@ test("submitted requires nonempty receipt and daily quota is enforced", async ()
   assert.equal(db.listApplications()[0]?.status, "submitted");
   assert.throws(
     () =>
-      db.finish(job.id, "blocked", {
+      db.finish(claim.applicationId, "blocked", {
         worker: claim.worker,
         attemptId: claim.attemptId,
       }),
     /invalid application transition/,
   );
-  assert.throws(() => db.retry(job.id), /invalid application transition/);
+  assert.throws(
+    () => db.retry(claim.applicationId),
+    /invalid application transition/,
+  );
   db.close();
 });

@@ -55,7 +55,12 @@ export function buildHermesPrompt(x: {
 }
 export async function runClaim(
   store: Store,
-  claim: { jobId: string; worker: string; attemptId: string },
+  claim: {
+    applicationId: number;
+    jobId: string;
+    worker: string;
+    attemptId: string;
+  },
   run: {
     command: string;
     args: string[];
@@ -79,12 +84,12 @@ export async function runClaim(
       if (killTimer) clearTimeout(killTimer);
       const current = store
         .listApplications()
-        .find((x) => x.jobId === claim.jobId);
+        .find((x) => x.id === claim.applicationId);
       if (current?.status === "applying") {
         const checkpoint = classifyHumanCheckpoint(output);
         try {
           store.finish(
-            claim.jobId,
+            claim.applicationId,
             checkpoint?.status ?? "submission_uncertain",
             {
               reason: checkpoint?.reason ?? reason,

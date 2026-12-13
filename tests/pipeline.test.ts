@@ -214,7 +214,7 @@ test("submitted requires an active unexpired matching attempt and role-bound rec
   );
   assert.throws(
     () =>
-      db.finish(job.id, "submitted", {
+      db.finish(db.listApplications()[0]!.id, "submitted", {
         worker: "worker",
         attemptId: "wrong",
         evidencePath: receipt,
@@ -225,7 +225,7 @@ test("submitted requires an active unexpired matching attempt and role-bound rec
   const claim = db.claim("worker", 60)!;
   assert.throws(
     () =>
-      db.finish(job.id, "submitted", {
+      db.finish(claim.applicationId, "submitted", {
         worker: "other",
         attemptId: claim.attemptId,
         evidencePath: receipt,
@@ -245,7 +245,7 @@ test("submitted requires an active unexpired matching attempt and role-bound rec
   );
   assert.throws(
     () =>
-      db.finish(job.id, "submitted", {
+      db.finish(claim.applicationId, "submitted", {
         worker: claim.worker,
         attemptId: claim.attemptId,
         evidencePath: receipt,

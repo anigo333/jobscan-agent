@@ -193,6 +193,62 @@ test("application lineage is cross-profile unique unless an explicit audited ove
   store.close();
 });
 
+test("overridden application lineages have independent lease and retry lifecycles", async () => {
+  const { store } = await freshStore("jobscan-stage4-lifecycle-");
+  const registry = new Map([["fixture", adapter(() => baseJob)]]);
+  await scan(config, profile("profile-a", 1), store, registry);
+  await scan(config, profile("profile-b", 1), store, registry);
+  const evaluations = store.listEvaluations();
+  store.queueEvaluation(evaluations[1]!.id, {
+    allowCrossProfileDuplicate: true,
+    reason: "synthetic operator-approved second lineage",
+  });
+  const [profileA, profileB] = store.listApplications();
+
+  const firstA = store.claim("worker-a", 60)!;
+  assert.equal(firstA.applicationId, profileA!.id);
+  store.heartbeat(firstA.applicationId, firstA.worker, firstA.attemptId, 60);
+  store.finish(firstA.applicationId, "blocked", {
+    reason: "synthetic profile A block",
+    worker: firstA.worker,
+    attemptId: firstA.attemptId,
+  });
+  store.retry(firstA.applicationId);
+
+  const firstB = store.claim(
+    "worker-b",
+    1,
+    new Date("2020-01-01T00:00:00Z"),
+  )!;
+  assert.equal(firstB.applicationId, profileB!.id);
+  assert.equal(
+    store.recoverExpired(new Date("2020-01-01T00:00:02Z")),
+    1,
+  );
+  store.retry(firstB.applicationId);
+
+  const secondA = store.claim("worker-a-2", 60)!;
+  assert.equal(secondA.applicationId, profileA!.id);
+  store.finish(secondA.applicationId, "blocked", {
+    reason: "synthetic profile A terminal state",
+    worker: secondA.worker,
+    attemptId: secondA.attemptId,
+  });
+  const secondB = store.claim("worker-b-2", 60)!;
+  assert.equal(secondB.applicationId, profileB!.id);
+  store.finish(secondB.applicationId, "needs_human", {
+    reason: "synthetic profile B checkpoint",
+    worker: secondB.worker,
+    attemptId: secondB.attemptId,
+  });
+
+  assert.deepEqual(
+    store.listApplications().map((application) => application.status),
+    ["blocked", "needs_human"],
+  );
+  store.close();
+});
+
 test("v0.1 evaluations and applications migrate transactionally with bound synthetic legacy identity", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "jobscan-stage4-migrate-"));
   const file = path.join(root, "jobscan.db");

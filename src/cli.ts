@@ -183,7 +183,7 @@ async function main() {
       return;
     }
     if (command === "retry") {
-      db.retry(rest[0]!);
+      db.retry(Number(rest[0]));
       return;
     }
     if (command === "application") {
@@ -199,7 +199,7 @@ async function main() {
       }
       if (action === "heartbeat") {
         db.heartbeat(
-          id!,
+          Number(id),
           option(rest, "--worker")!,
           option(rest, "--attempt")!,
         );
@@ -207,7 +207,7 @@ async function main() {
       }
       if (action === "finish") {
         db.finish(
-          id!,
+          Number(id),
           ApplicationStatusSchema.parse(option(rest, "--status")),
           {
             evidencePath: option(rest, "--evidence"),

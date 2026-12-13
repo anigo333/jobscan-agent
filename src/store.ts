@@ -215,7 +215,7 @@ DROP TABLE applications_v01; COMMIT;`);
       .run(jobId, type, JSON.stringify(payload), this.now(createdAt));
   }
   private assertApplicationTransition(
-    jobId: string,
+    applicationId: number,
     status: ApplicationStatus,
     worker?: string,
     attemptId?: string,
@@ -223,10 +223,11 @@ DROP TABLE applications_v01; COMMIT;`);
   ) {
     const row = this.db
       .prepare(
-        "SELECT status,worker,lease_until,attempt_id FROM applications WHERE job_id=?",
+        "SELECT job_id,status,worker,lease_until,attempt_id FROM applications WHERE id=?",
       )
-      .get(jobId) as
+      .get(applicationId) as
       | {
+          job_id: string;
           status: ApplicationStatus;
           worker: string | null;
           lease_until: string | null;
@@ -254,6 +255,7 @@ DROP TABLE applications_v01; COMMIT;`);
       if (!row.lease_until || row.lease_until <= now.toISOString())
         throw new Error("active lease has expired");
     }
+    return row;
   }
   upsertJob(j: NormalizedJob) {
     const n = this.now();
@@ -497,6 +499,7 @@ DROP TABLE applications_v01; COMMIT;`);
       });
       this.db.exec("COMMIT");
       return {
+        applicationId: Number(row.id),
         jobId: String(row.job_id),
         worker,
         leaseUntil: until,
@@ -508,7 +511,7 @@ DROP TABLE applications_v01; COMMIT;`);
     }
   }
   heartbeat(
-    jobId: string,
+    applicationId: number,
     worker: string,
     attemptId: string,
     leaseSeconds = 300,
@@ -517,14 +520,28 @@ DROP TABLE applications_v01; COMMIT;`);
     const until = new Date(now.getTime() + leaseSeconds * 1000).toISOString();
     const x = this.db
       .prepare(
-        "UPDATE applications SET lease_until=?,updated_at=? WHERE job_id=? AND worker=? AND attempt_id=? AND status='applying' AND lease_until>?",
+        "UPDATE applications SET lease_until=?,updated_at=? WHERE id=? AND worker=? AND attempt_id=? AND status='applying' AND lease_until>?",
       )
-      .run(until, this.now(now), jobId, worker, attemptId, this.now(now));
+      .run(
+        until,
+        this.now(now),
+        applicationId,
+        worker,
+        attemptId,
+        this.now(now),
+      );
     if (!x.changes) throw new Error("active lease not found");
-    this.event(jobId, "application.heartbeat", { worker, attemptId });
+    const application = this.db
+      .prepare("SELECT job_id FROM applications WHERE id=?")
+      .get(applicationId) as { job_id: string };
+    this.event(application.job_id, "application.heartbeat", {
+      applicationId,
+      worker,
+      attemptId,
+    });
   }
   finish(
-    jobId: string,
+    applicationId: number,
     status: ApplicationStatus,
     o: {
       evidencePath?: string;
@@ -537,7 +554,14 @@ DROP TABLE applications_v01; COMMIT;`);
     ApplicationStatusSchema.parse(status);
     if (status === "queued" || status === "applying")
       throw new Error("terminal callback status required");
-    this.assertApplicationTransition(jobId, status, o.worker, o.attemptId, now);
+    const application = this.assertApplicationTransition(
+      applicationId,
+      status,
+      o.worker,
+      o.attemptId,
+      now,
+    );
+    const jobId = application.job_id;
     if (status === "submitted") {
       if (!o.evidencePath || !existsSync(o.evidencePath))
         throw new Error("submitted requires receipt evidence");
@@ -562,7 +586,7 @@ DROP TABLE applications_v01; COMMIT;`);
     try {
       const x = this.db
         .prepare(
-          "UPDATE applications SET status=?,evidence_path=?,reason=?,lease_until=NULL,worker=NULL,attempt_id=NULL,updated_at=?,submitted_at=? WHERE job_id=? AND status='applying' AND worker=? AND attempt_id=? AND lease_until>?",
+          "UPDATE applications SET status=?,evidence_path=?,reason=?,lease_until=NULL,worker=NULL,attempt_id=NULL,updated_at=?,submitted_at=? WHERE id=? AND status='applying' AND worker=? AND attempt_id=? AND lease_until>?",
         )
         .run(
           status,
@@ -570,13 +594,14 @@ DROP TABLE applications_v01; COMMIT;`);
           o.reason ?? null,
           n,
           status === "submitted" ? n : null,
-          jobId,
+          applicationId,
           o.worker!,
           o.attemptId!,
           n,
         );
       if (!x.changes) throw new Error("active application lease changed");
       this.event(jobId, `application.${status}`, {
+        applicationId,
         evidencePath: o.evidencePath,
         reason: o.reason,
         worker: o.worker,
@@ -591,7 +616,7 @@ DROP TABLE applications_v01; COMMIT;`);
   recoverExpired(now = new Date()) {
     const rows = this.db
       .prepare(
-        "SELECT job_id,worker,attempt_id FROM applications WHERE status='applying' AND lease_until<?",
+        "SELECT id,job_id,worker,attempt_id FROM applications WHERE status='applying' AND lease_until<?",
       )
       .all(now.toISOString()) as any[];
     for (const row of rows) {
@@ -600,12 +625,12 @@ DROP TABLE applications_v01; COMMIT;`);
       try {
         const result = this.db
           .prepare(
-            "UPDATE applications SET status='submission_uncertain',reason=?,lease_until=NULL,worker=NULL,attempt_id=NULL,updated_at=? WHERE job_id=? AND status='applying' AND worker=? AND attempt_id=? AND lease_until<?",
+            "UPDATE applications SET status='submission_uncertain',reason=?,lease_until=NULL,worker=NULL,attempt_id=NULL,updated_at=? WHERE id=? AND status='applying' AND worker=? AND attempt_id=? AND lease_until<?",
           )
           .run(
             "worker lease expired without terminal callback",
             this.now(recoveryTime),
-            row.job_id,
+            row.id,
             row.worker,
             row.attempt_id,
             now.toISOString(),
@@ -615,6 +640,7 @@ DROP TABLE applications_v01; COMMIT;`);
             row.job_id,
             "application.submission_uncertain",
             {
+              applicationId: row.id,
               reason: "worker lease expired without terminal callback",
             },
             recoveryTime,
@@ -627,15 +653,15 @@ DROP TABLE applications_v01; COMMIT;`);
     }
     return rows.length;
   }
-  retry(jobId: string) {
-    this.assertApplicationTransition(jobId, "queued");
+  retry(applicationId: number) {
+    const application = this.assertApplicationTransition(applicationId, "queued");
     const result = this.db
       .prepare(
-        "UPDATE applications SET status='queued',worker=NULL,lease_until=NULL,reason=NULL,updated_at=? WHERE job_id=? AND status IN ('blocked','needs_human','submission_uncertain')",
+        "UPDATE applications SET status='queued',worker=NULL,lease_until=NULL,reason=NULL,updated_at=? WHERE id=? AND status IN ('blocked','needs_human','submission_uncertain')",
       )
-      .run(this.now(), jobId);
+      .run(this.now(), applicationId);
     if (!result.changes) throw new Error("application was not retryable");
-    this.event(jobId, "application.retried");
+    this.event(application.job_id, "application.retried", { applicationId });
   }
   listQueued(limit = 100) {
     return this.db
