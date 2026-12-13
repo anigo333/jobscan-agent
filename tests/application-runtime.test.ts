@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import {
   AuthoritativeAnswers,
   MissingAuthoritativeFactError,
@@ -106,6 +107,47 @@ async function queuedStore(ids = ["one"]) {
 
 const hashes = { resumeHash: "a".repeat(64), auditHash: "b".repeat(64) };
 
+test("v5 attempt storage migrates heartbeat metadata without losing rows", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "jobscan-attempt-migration-"));
+  const file = path.join(root, "jobscan.db");
+  const legacy = new DatabaseSync(file);
+  legacy.exec(`
+    CREATE TABLE application_attempts(
+      attempt_id TEXT PRIMARY KEY, application_id INTEGER NOT NULL,
+      job_id TEXT NOT NULL, profile_id TEXT NOT NULL,
+      profile_version INTEGER NOT NULL, evaluation_id INTEGER NOT NULL,
+      resume_hash TEXT NOT NULL, audit_hash TEXT NOT NULL,
+      status TEXT NOT NULL, worker TEXT NOT NULL, lease_until TEXT NOT NULL,
+      started_at TEXT NOT NULL, finished_at TEXT, reason TEXT
+    );
+    INSERT INTO application_attempts VALUES(
+      '00000000-0000-4000-8000-000000000001', 1, 'synthetic-job',
+      'synthetic-profile', 1, 1, '${"a".repeat(64)}', '${"b".repeat(64)}',
+      'applying', 'worker-a', '2026-12-13T20:01:00.000Z',
+      '2026-12-13T20:00:00.000Z', NULL, NULL
+    );
+    PRAGMA user_version=5;
+  `);
+  legacy.close();
+
+  const migrated = new Store(file);
+  const columns = migrated
+    .raw()
+    .prepare("PRAGMA table_info(application_attempts)")
+    .all() as Array<{ name: string }>;
+  assert.ok(columns.some((column) => column.name === "heartbeat_at"));
+  assert.equal(
+    migrated.listAttempts()[0]?.heartbeatAt,
+    "2026-12-13T20:00:00.000Z",
+  );
+  assert.equal(
+    (migrated.raw().prepare("PRAGMA user_version").get() as { user_version: number })
+      .user_version,
+    6,
+  );
+  migrated.close();
+});
+
 test("attempts persist exact bindings and only validated workflow receipts can submit", async () => {
   const { store } = await queuedStore(["one", "two"]);
   const coordinator = new ApplicationCoordinator(store, {
@@ -162,6 +204,36 @@ test("legacy claims cannot bypass the receipt gate with a raw submitted update",
     /submitted.*receipt/i,
   );
   assert.equal(store.listApplications()[0]?.status, "applying");
+  store.close();
+});
+
+test("database boundary rejects illegal application and attempt lifecycle writes", async () => {
+  const { store } = await queuedStore();
+  const application = store.listApplications()[0]!;
+  assert.throws(
+    () =>
+      store
+        .raw()
+        .prepare("UPDATE applications SET status='failed_terminal' WHERE id=?")
+        .run(application.id),
+    /invalid application transition/i,
+  );
+
+  const claim = store.claimAttempt({
+    worker: "worker-a",
+    leaseSeconds: 300,
+    ...hashes,
+  })!;
+  assert.throws(
+    () =>
+      store
+        .raw()
+        .prepare(
+          "UPDATE application_attempts SET status='submitted' WHERE attempt_id=?",
+        )
+        .run(claim.attemptId),
+    /submitted.*receipt/i,
+  );
   store.close();
 });
 
@@ -270,5 +342,59 @@ test("stale leases become uncertain and require reconciliation before retry", as
   });
   assert.equal(await coordinator.reconcile(claim.applicationId), "queued");
   assert.equal(store.listApplications()[0]?.status, "queued");
+  store.close();
+});
+
+test("lease is stale at its exact expiry boundary and preserves attempt identity", async () => {
+  const { store } = await queuedStore();
+  const claim = store.claimAttempt({
+    worker: "worker",
+    leaseSeconds: 60,
+    now: new Date("2026-12-13T20:00:00.000Z"),
+    ...hashes,
+  })!;
+
+  assert.equal(
+    store.recoverExpired(new Date("2026-12-13T20:01:00.000Z")),
+    1,
+  );
+  assert.equal(store.listApplications()[0]?.status, "submission_uncertain");
+  assert.equal(store.listAttempts()[0]?.attemptId, claim.attemptId);
+  store.close();
+});
+
+test("heartbeat deterministically renews the owned application attempt lease", async () => {
+  const { store } = await queuedStore();
+  const claimedAt = new Date("2026-12-13T20:00:00.000Z");
+  const heartbeatAt = new Date("2026-12-13T20:00:30.000Z");
+  const claim = store.claimAttempt({
+    worker: "worker-a",
+    leaseSeconds: 60,
+    now: claimedAt,
+    ...hashes,
+  })!;
+
+  const leaseUntil = store.heartbeatAttempt({
+    applicationId: claim.applicationId,
+    worker: claim.worker,
+    attemptId: claim.attemptId,
+    leaseSeconds: 90,
+    now: heartbeatAt,
+  });
+
+  assert.equal(leaseUntil, "2026-12-13T20:02:00.000Z");
+  assert.equal(store.listApplications()[0]?.leaseUntil, leaseUntil);
+  assert.equal(store.listAttempts()[0]?.leaseUntil, leaseUntil);
+  assert.throws(
+    () =>
+      store.heartbeatAttempt({
+        applicationId: claim.applicationId,
+        worker: "worker-b",
+        attemptId: claim.attemptId,
+        leaseSeconds: 90,
+        now: heartbeatAt,
+      }),
+    /active lease not found/i,
+  );
   store.close();
 });
