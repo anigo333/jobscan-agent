@@ -313,3 +313,66 @@ test("v0.1 evaluations and applications migrate transactionally with bound synth
   );
   reopened.close();
 });
+
+test("failed v0.1 identity migration rolls back the complete legacy database", async () => {
+  const root = await mkdtemp(
+    path.join(tmpdir(), "jobscan-stage4-migrate-rollback-"),
+  );
+  const file = path.join(root, "jobscan.db");
+  const legacy = new DatabaseSync(file);
+  legacy.exec(`
+    CREATE TABLE jobs(id TEXT PRIMARY KEY,provider TEXT NOT NULL,source_key TEXT NOT NULL,title TEXT NOT NULL,company TEXT NOT NULL,canonical_url TEXT NOT NULL,requisition TEXT,description TEXT NOT NULL,locations_json TEXT NOT NULL,posted_at TEXT,compensation_json TEXT,active INTEGER NOT NULL DEFAULT 1,first_seen TEXT NOT NULL,last_seen TEXT NOT NULL);
+    CREATE TABLE evaluations(id INTEGER PRIMARY KEY,job_id TEXT NOT NULL,criteria_version TEXT NOT NULL,decision TEXT NOT NULL,reasons_json TEXT NOT NULL,created_at TEXT NOT NULL);
+    CREATE TABLE applications(job_id TEXT PRIMARY KEY,status TEXT NOT NULL,worker TEXT,lease_until TEXT,attempt_id TEXT,attempts INTEGER NOT NULL DEFAULT 0,evidence_path TEXT,reason TEXT,updated_at TEXT NOT NULL,submitted_at TEXT);
+    CREATE TABLE events(id INTEGER PRIMARY KEY,job_id TEXT,type TEXT NOT NULL,payload_json TEXT NOT NULL,created_at TEXT NOT NULL);
+    CREATE TABLE source_health(source_key TEXT PRIMARY KEY,provider TEXT NOT NULL,status TEXT NOT NULL,row_count INTEGER NOT NULL DEFAULT 0,latency_ms INTEGER NOT NULL DEFAULT 0,warning TEXT,last_success TEXT,updated_at TEXT NOT NULL);
+    INSERT INTO evaluations VALUES(41,'missing:synthetic','criteria-v1','rejected','["missing synthetic job"]','2026-12-01T00:00:00.000Z');
+    INSERT INTO applications(job_id,status,attempts,reason,updated_at) VALUES('missing:synthetic','blocked',3,'synthetic blocker','2026-12-02T00:00:00.000Z');
+    INSERT INTO source_health VALUES('synthetic-source','fixture','failed',0,17,'synthetic partial failure',NULL,'2026-12-03T00:00:00.000Z');
+  `);
+  legacy.close();
+
+  assert.throws(() => new Store(file));
+
+  const original = new DatabaseSync(file);
+  assert.deepEqual(
+    original
+      .prepare("PRAGMA table_info(evaluations)")
+      .all()
+      .map((column: any) => column.name),
+    [
+      "id",
+      "job_id",
+      "criteria_version",
+      "decision",
+      "reasons_json",
+      "created_at",
+    ],
+  );
+  assert.deepEqual(
+    original
+      .prepare("SELECT * FROM evaluations")
+      .all()
+      .map((row) => ({ ...row })),
+    [
+      {
+        id: 41,
+        job_id: "missing:synthetic",
+        criteria_version: "criteria-v1",
+        decision: "rejected",
+        reasons_json: '["missing synthetic job"]',
+        created_at: "2026-12-01T00:00:00.000Z",
+      },
+    ],
+  );
+  assert.equal(
+    (original.prepare("SELECT count(*) AS n FROM applications").get() as any).n,
+    1,
+  );
+  assert.equal(
+    (original.prepare("SELECT warning FROM source_health").get() as any)
+      .warning,
+    "synthetic partial failure",
+  );
+  original.close();
+});

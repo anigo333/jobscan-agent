@@ -66,16 +66,25 @@ CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events BEGIN SELE
           name: string;
         }>
       ).map((column) => column.name);
-    if (!columns("evaluations").includes("profile_id"))
-      this.migrateLegacyEvaluations();
-    if (!columns("applications").includes("id"))
-      this.migrateLegacyApplications();
+    const legacyEvaluations = !columns("evaluations").includes("profile_id");
+    const legacyApplications = !columns("applications").includes("id");
+    if (legacyEvaluations || legacyApplications) {
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        if (legacyEvaluations) this.migrateLegacyEvaluations();
+        if (legacyApplications) this.migrateLegacyApplications();
+        this.finalizeSchema();
+        this.db.exec("COMMIT");
+      } catch (error) {
+        this.db.exec("ROLLBACK");
+        throw error;
+      }
+      return;
+    }
+    this.finalizeSchema();
+  }
+  private finalizeSchema() {
     this.db.exec(`
-DELETE FROM evaluations
-WHERE id NOT IN (
-  SELECT MIN(id) FROM evaluations
-  GROUP BY job_id,profile_id,profile_version,criteria_version,job_content_hash
-);
 DROP INDEX IF EXISTS evaluations_job_criteria_unique;
 CREATE UNIQUE INDEX IF NOT EXISTS evaluations_frozen_identity_unique
 ON evaluations(job_id,profile_id,profile_version,criteria_version,job_content_hash);
@@ -87,65 +96,62 @@ PRAGMA user_version=4;
 `);
   }
   private migrateLegacyEvaluations() {
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      const rows = this.db
-        .prepare(
-          "SELECT e.id AS evaluation_id,e.job_id,e.criteria_version,e.decision,e.reasons_json,e.created_at AS evaluation_created_at,j.* FROM evaluations e JOIN jobs j ON j.id=e.job_id ORDER BY e.id",
-        )
-        .all() as any[];
-      this.db.exec(`ALTER TABLE evaluations RENAME TO evaluations_v01;
-CREATE TABLE evaluations(id INTEGER PRIMARY KEY,job_id TEXT NOT NULL,profile_id TEXT NOT NULL,profile_version INTEGER NOT NULL,criteria_version TEXT NOT NULL,job_content_hash TEXT NOT NULL,job_snapshot_json TEXT NOT NULL,decision TEXT NOT NULL,reasons_json TEXT NOT NULL,created_at TEXT NOT NULL);`);
-      const insert = this.db.prepare(
-        "INSERT INTO evaluations VALUES(?,?,?,?,?,?,?,?,?,?)",
+    const orphan = this.db
+      .prepare(
+        "SELECT e.id FROM evaluations e LEFT JOIN jobs j ON j.id=e.job_id WHERE j.id IS NULL LIMIT 1",
+      )
+      .get() as { id: number } | undefined;
+    if (orphan)
+      throw new Error(
+        `cannot migrate legacy evaluation ${orphan.id}: job record is missing`,
       );
-      for (const row of rows) {
-        const job = this.jobFromRow(row);
-        const snapshot = this.jobSnapshot(job);
-        insert.run(
-          row.evaluation_id,
-          row.job_id,
-          "legacy-v0.1",
-          1,
-          row.criteria_version,
-          this.contentHash({
-            provider: job.provider,
-            sourceKey: job.sourceKey,
-            title: job.title,
-            company: job.company,
-            canonicalUrl: job.canonicalUrl,
-            requisition: job.requisition ?? null,
-            description: job.description,
-            locations: job.locations,
-            postedAt: job.postedAt ?? null,
-            compensation: job.compensation ?? null,
-            active: job.active !== false,
-          }),
-          JSON.stringify(snapshot),
-          row.decision,
-          row.reasons_json,
-          row.evaluation_created_at,
-        );
-      }
-      this.db.exec("DROP TABLE evaluations_v01; COMMIT");
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
+    const rows = this.db
+      .prepare(
+        "SELECT e.id AS evaluation_id,e.job_id,e.criteria_version,e.decision,e.reasons_json,e.created_at AS evaluation_created_at,j.* FROM evaluations e JOIN jobs j ON j.id=e.job_id ORDER BY e.id",
+      )
+      .all() as any[];
+    this.db.exec(`ALTER TABLE evaluations RENAME TO evaluations_v01;
+CREATE TABLE evaluations(id INTEGER PRIMARY KEY,job_id TEXT NOT NULL,profile_id TEXT NOT NULL,profile_version INTEGER NOT NULL,criteria_version TEXT NOT NULL,job_content_hash TEXT NOT NULL,job_snapshot_json TEXT NOT NULL,decision TEXT NOT NULL,reasons_json TEXT NOT NULL,created_at TEXT NOT NULL);`);
+    const insert = this.db.prepare(
+      "INSERT INTO evaluations VALUES(?,?,?,?,?,?,?,?,?,?)",
+    );
+    for (const row of rows) {
+      const job = this.jobFromRow(row);
+      const snapshot = this.jobSnapshot(job);
+      insert.run(
+        row.evaluation_id,
+        row.job_id,
+        "legacy-v0.1",
+        1,
+        row.criteria_version,
+        this.contentHash({
+          provider: job.provider,
+          sourceKey: job.sourceKey,
+          title: job.title,
+          company: job.company,
+          canonicalUrl: job.canonicalUrl,
+          requisition: job.requisition ?? null,
+          description: job.description,
+          locations: job.locations,
+          postedAt: job.postedAt ?? null,
+          compensation: job.compensation ?? null,
+          active: job.active !== false,
+        }),
+        JSON.stringify(snapshot),
+        row.decision,
+        row.reasons_json,
+        row.evaluation_created_at,
+      );
     }
+    this.db.exec("DROP TABLE evaluations_v01");
   }
   private migrateLegacyApplications() {
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      this.db.exec(`ALTER TABLE applications RENAME TO applications_v01;
+    this.db.exec(`ALTER TABLE applications RENAME TO applications_v01;
 CREATE TABLE applications(id INTEGER PRIMARY KEY,job_id TEXT NOT NULL,evaluation_id INTEGER,profile_id TEXT NOT NULL,profile_version INTEGER NOT NULL,status TEXT NOT NULL,worker TEXT,lease_until TEXT,attempt_id TEXT,attempts INTEGER NOT NULL DEFAULT 0,evidence_path TEXT,reason TEXT,override_reason TEXT,updated_at TEXT NOT NULL,submitted_at TEXT);
 INSERT INTO applications(job_id,evaluation_id,profile_id,profile_version,status,worker,lease_until,attempt_id,attempts,evidence_path,reason,updated_at,submitted_at)
 SELECT a.job_id,e.id,COALESCE(e.profile_id,'legacy-v0.1'),COALESCE(e.profile_version,1),a.status,a.worker,a.lease_until,a.attempt_id,a.attempts,a.evidence_path,a.reason,a.updated_at,a.submitted_at
 FROM applications_v01 a LEFT JOIN evaluations e ON e.id=(SELECT MIN(id) FROM evaluations WHERE job_id=a.job_id);
-DROP TABLE applications_v01; COMMIT;`);
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
+DROP TABLE applications_v01;`);
   }
   raw() {
     return this.db;
