@@ -183,10 +183,7 @@ export class GreenhouseFixtureWorkflow implements AtsWorkflow {
         ["#resume", this.options.resumePath] as const,
       ];
       for (const [selector, expected] of expectedReadbacks) {
-        const readback = await this.#step(
-          { type: "read", selector },
-          signal,
-        );
+        const readback = await this.#step({ type: "read", selector }, signal);
         if (readback.observed !== expected)
           return {
             status: "automation_blocked",

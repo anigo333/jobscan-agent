@@ -236,8 +236,11 @@ test("v5 attempt storage migrates heartbeat metadata without losing rows", async
     "2026-12-13T20:00:00.000Z",
   );
   assert.equal(
-    (migrated.raw().prepare("PRAGMA user_version").get() as { user_version: number })
-      .user_version,
+    (
+      migrated.raw().prepare("PRAGMA user_version").get() as {
+        user_version: number;
+      }
+    ).user_version,
     6,
   );
   migrated.close();
@@ -358,7 +361,10 @@ test("malformed and duplicate receipts cannot create submitted applications", as
         firstReceipt = receipt;
         return { status: "external_confirmation" as const, receipt };
       }
-      return { status: "external_confirmation" as const, receipt: firstReceipt };
+      return {
+        status: "external_confirmation" as const,
+        receipt: firstReceipt,
+      };
     },
     reconcile: async () => ({ status: "not_submitted" }),
   });
@@ -486,10 +492,7 @@ test("lease is stale at its exact expiry boundary and preserves attempt identity
     ...hashes,
   })!;
 
-  assert.equal(
-    store.recoverExpired(new Date("2026-12-13T20:01:00.000Z")),
-    1,
-  );
+  assert.equal(store.recoverExpired(new Date("2026-12-13T20:01:00.000Z")), 1);
   assert.equal(store.listApplications()[0]?.status, "submission_uncertain");
   assert.equal(store.listAttempts()[0]?.attemptId, claim.attemptId);
   store.close();

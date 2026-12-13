@@ -709,9 +709,7 @@ DROP TABLE applications_v01;`);
       throw new Error("lease seconds must be a positive integer");
     const now = input.now ?? new Date();
     const current = this.now(now);
-    const until = this.now(
-      new Date(now.getTime() + input.leaseSeconds * 1000),
-    );
+    const until = this.now(new Date(now.getTime() + input.leaseSeconds * 1000));
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const application = this.db
