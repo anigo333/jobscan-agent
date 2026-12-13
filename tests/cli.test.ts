@@ -241,3 +241,80 @@ test("doctor reports model and browser readiness independently without requiring
   assert.equal(result.checks.hermes.required, false);
   assert.ok(result.errors.every((x) => !/hermes/i.test(x)));
 });
+
+test("profile CLI exposes lifecycle, staging decisions, mutation, and readiness", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "jobscan-profile-cli-"));
+  assert.equal(run(root, "setup", "--non-interactive").status, 0);
+  const created = run(
+    root,
+    "profile",
+    "create",
+    "platform",
+    "--target",
+    "Platform Director",
+  );
+  assert.equal(created.status, 0, created.stderr);
+  assert.match(created.stdout, /"slug": "platform"/);
+  assert.match(run(root, "profile", "list").stdout, /Platform Director/);
+  assert.equal(run(root, "profile", "activate", "platform").status, 0);
+  assert.equal(
+    run(
+      root,
+      "profile",
+      "fact",
+      "add",
+      "platform",
+      "--id",
+      "name",
+      "--field",
+      "identity.name",
+      "--value",
+      "Synthetic Candidate",
+    ).status,
+    0,
+  );
+  const imported = path.join(root, "import.yaml");
+  await writeFile(
+    imported,
+    YAML.stringify({
+      facts: [
+        {
+          id: "email",
+          field: "identity.email",
+          value: "candidate@example.test",
+        },
+      ],
+    }),
+  );
+  const staged = run(root, "profile", "import", "platform", imported);
+  assert.equal(staged.status, 0, staged.stderr);
+  const importId = JSON.parse(staged.stdout).id as string;
+  assert.equal(
+    run(
+      root,
+      "profile",
+      "import",
+      "accept",
+      "platform",
+      importId,
+      "--facts",
+      "email",
+    ).status,
+    0,
+  );
+  const readiness = run(
+    root,
+    "profile",
+    "validate",
+    "platform",
+    "--for",
+    "apply",
+  );
+  assert.equal(readiness.status, 1);
+  assert.match(readiness.stdout, /legal\.work_authorized/);
+  assert.equal(run(root, "profile", "archive", "platform").status, 0);
+  assert.match(
+    run(root, "profile", "show", "platform").stdout,
+    /"status": "archived"/,
+  );
+});

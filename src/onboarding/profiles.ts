@@ -1,0 +1,573 @@
+import { createHash, randomUUID } from "node:crypto";
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import * as YAML from "yaml";
+import { z } from "zod";
+import { candidateSchema } from "../config.js";
+
+const slugSchema = z
+  .string()
+  .regex(/^[a-z0-9][a-z0-9-]{0,62}$/, "invalid profile slug");
+const factSchema = z.object({
+  id: z.string().min(1),
+  field: z.string().min(1),
+  value: z.union([z.string(), z.boolean(), z.number(), z.array(z.string())]),
+  authority: z.enum(["verified", "staged"]),
+  provenance: z.string().min(1),
+});
+const importSchema = z.object({
+  facts: z.array(
+    z.object({
+      id: z.string().min(1),
+      field: z.string().min(1),
+      value: z.union([
+        z.string(),
+        z.boolean(),
+        z.number(),
+        z.array(z.string()),
+      ]),
+    }),
+  ),
+});
+export type ProfileFact = z.infer<typeof factSchema>;
+export type Readiness = "resume" | "scan" | "apply";
+
+type ProfileRow = {
+  id: string;
+  slug: string;
+  target_role: string;
+  status: string;
+  current_version: number;
+  created_at: string;
+};
+type FactRow = {
+  id: string;
+  field: string;
+  value_json: string;
+  authority: "verified" | "staged";
+  provenance: string;
+};
+
+function stable(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stable).join(",")}]`;
+  if (value && typeof value === "object") {
+    return `{${Object.entries(value as Record<string, unknown>)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([key, item]) => `${JSON.stringify(key)}:${stable(item)}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+function hash(value: unknown) {
+  return createHash("sha256").update(stable(value)).digest("hex");
+}
+function privateDirectory(directory: string) {
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  if (process.platform !== "win32") chmodSync(directory, 0o700);
+}
+function privateFile(file: string, value: string) {
+  privateDirectory(path.dirname(file));
+  writeFileSync(file, value, { mode: 0o600 });
+  if (process.platform !== "win32") chmodSync(file, 0o600);
+}
+
+export class ProfileStore {
+  private db: DatabaseSync;
+  private profilesRoot: string;
+
+  constructor(private root: string) {
+    privateDirectory(root);
+    this.profilesRoot = path.join(root, "profiles");
+    privateDirectory(this.profilesRoot);
+    const databaseFile = path.join(root, "jobscan.db");
+    this.db = new DatabaseSync(databaseFile);
+    if (process.platform !== "win32") chmodSync(databaseFile, 0o600);
+    this.db.exec(`PRAGMA foreign_keys=ON;
+CREATE TABLE IF NOT EXISTS profiles(id TEXT PRIMARY KEY,slug TEXT NOT NULL UNIQUE,target_role TEXT NOT NULL,status TEXT NOT NULL,current_version INTEGER NOT NULL,created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS profile_facts(profile_id TEXT NOT NULL,id TEXT NOT NULL,field TEXT NOT NULL,value_json TEXT NOT NULL,authority TEXT NOT NULL,provenance TEXT NOT NULL,PRIMARY KEY(profile_id,id),FOREIGN KEY(profile_id) REFERENCES profiles(id));
+CREATE TABLE IF NOT EXISTS profile_versions(profile_id TEXT NOT NULL,version INTEGER NOT NULL,manifest_hash TEXT NOT NULL,manifest_json TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(profile_id,version),FOREIGN KEY(profile_id) REFERENCES profiles(id));
+CREATE TABLE IF NOT EXISTS profile_events(id INTEGER PRIMARY KEY,profile_id TEXT NOT NULL,type TEXT NOT NULL,payload_json TEXT NOT NULL,created_at TEXT NOT NULL,FOREIGN KEY(profile_id) REFERENCES profiles(id));
+CREATE TABLE IF NOT EXISTS profile_imports(id TEXT PRIMARY KEY,profile_id TEXT NOT NULL,source_path TEXT NOT NULL,source_hash TEXT NOT NULL,status TEXT NOT NULL,created_at TEXT NOT NULL,FOREIGN KEY(profile_id) REFERENCES profiles(id));
+CREATE TABLE IF NOT EXISTS profile_import_items(import_id TEXT NOT NULL,fact_id TEXT NOT NULL,field TEXT NOT NULL,value_json TEXT NOT NULL,status TEXT NOT NULL,PRIMARY KEY(import_id,fact_id),FOREIGN KEY(import_id) REFERENCES profile_imports(id));
+CREATE TRIGGER IF NOT EXISTS profile_versions_no_update BEFORE UPDATE ON profile_versions BEGIN SELECT RAISE(ABORT,'profile versions are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS profile_versions_no_delete BEFORE DELETE ON profile_versions BEGIN SELECT RAISE(ABORT,'profile versions are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS profile_events_no_update BEFORE UPDATE ON profile_events BEGIN SELECT RAISE(ABORT,'profile events are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS profile_events_no_delete BEFORE DELETE ON profile_events BEGIN SELECT RAISE(ABORT,'profile events are immutable'); END;`);
+  }
+
+  raw() {
+    return this.db;
+  }
+  close() {
+    this.db.close();
+  }
+  private now() {
+    return new Date().toISOString();
+  }
+  private row(slug: string): ProfileRow {
+    const row = this.db
+      .prepare("SELECT * FROM profiles WHERE slug=?")
+      .get(slug) as ProfileRow | undefined;
+    if (!row) throw new Error(`profile not found: ${slug}`);
+    return row;
+  }
+  private facts(profileId: string): ProfileFact[] {
+    const rows = this.db
+      .prepare(
+        "SELECT id,field,value_json,authority,provenance FROM profile_facts WHERE profile_id=? ORDER BY id",
+      )
+      .all(profileId) as FactRow[];
+    return rows.map((row) =>
+      factSchema.parse({
+        id: row.id,
+        field: row.field,
+        value: JSON.parse(row.value_json),
+        authority: row.authority,
+        provenance: row.provenance,
+      }),
+    );
+  }
+  private event(profileId: string, type: string, payload: unknown = {}) {
+    this.db
+      .prepare(
+        "INSERT INTO profile_events(profile_id,type,payload_json,created_at) VALUES(?,?,?,?)",
+      )
+      .run(profileId, type, JSON.stringify(payload), this.now());
+  }
+  private snapshot(row: ProfileRow, version: number) {
+    const facts = this.facts(row.id);
+    const manifest = {
+      schemaVersion: 1,
+      profileId: row.id,
+      slug: row.slug,
+      targetRole: row.target_role,
+      version,
+      facts,
+    };
+    const manifestHash = hash(manifest);
+    const manifestJson =
+      JSON.stringify({ ...manifest, manifestHash }, null, 2) + "\n";
+    this.db
+      .prepare(
+        "INSERT INTO profile_versions(profile_id,version,manifest_hash,manifest_json,created_at) VALUES(?,?,?,?,?)",
+      )
+      .run(row.id, version, manifestHash, manifestJson, this.now());
+    this.db
+      .prepare("UPDATE profiles SET current_version=? WHERE id=?")
+      .run(version, row.id);
+    const directory = path.join(this.profilesRoot, row.id);
+    privateFile(
+      path.join(directory, "profile.yaml"),
+      YAML.stringify({
+        schemaVersion: 1,
+        id: row.id,
+        slug: row.slug,
+        targetRole: row.target_role,
+        status: row.status,
+        currentVersion: version,
+      }),
+    );
+    privateFile(path.join(directory, "facts.yaml"), YAML.stringify({ facts }));
+    for (const name of [
+      "accomplishments.yaml",
+      "projects.yaml",
+      "answers.yaml",
+      "claim-boundaries.yaml",
+    ])
+      privateFile(path.join(directory, name), YAML.stringify({ items: [] }));
+    privateDirectory(path.join(directory, "source-documents"));
+    privateFile(
+      path.join(directory, "versions", String(version), "manifest.json"),
+      manifestJson,
+    );
+    return { version, manifestHash };
+  }
+
+  create(slug: string, targetRole: string) {
+    slugSchema.parse(slug);
+    if (!targetRole.trim()) throw new Error("target role is required");
+    const id = randomUUID();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const createdAt = this.now();
+      this.db
+        .prepare("INSERT INTO profiles VALUES(?,?,?,?,?,?)")
+        .run(id, slug, targetRole.trim(), "draft", 0, createdAt);
+      this.event(id, "profile.created", {
+        slug,
+        targetRole: targetRole.trim(),
+      });
+      const version = this.snapshot(this.row(slug), 1);
+      this.db.exec("COMMIT");
+      return {
+        id,
+        slug,
+        targetRole: targetRole.trim(),
+        status: "draft",
+        ...version,
+      };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+  list() {
+    return this.db
+      .prepare(
+        "SELECT id,slug,target_role AS targetRole,status,current_version AS version FROM profiles ORDER BY slug",
+      )
+      .all();
+  }
+  show(slug: string) {
+    const row = this.row(slug);
+    const version = this.db
+      .prepare(
+        "SELECT manifest_hash FROM profile_versions WHERE profile_id=? AND version=?",
+      )
+      .get(row.id, row.current_version) as { manifest_hash: string };
+    return {
+      id: row.id,
+      slug: row.slug,
+      targetRole: row.target_role,
+      status: row.status,
+      version: row.current_version,
+      manifestHash: version.manifest_hash,
+      facts: this.facts(row.id),
+    };
+  }
+  private setStatus(slug: string, status: "active" | "archived") {
+    const row = this.row(slug);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (status === "active")
+        this.db
+          .prepare(
+            "UPDATE profiles SET status='draft' WHERE status='active' AND id<>?",
+          )
+          .run(row.id);
+      this.db
+        .prepare("UPDATE profiles SET status=? WHERE id=?")
+        .run(status, row.id);
+      this.event(row.id, `profile.${status}`);
+      const result = this.snapshot({ ...row, status }, row.current_version + 1);
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+  activate(slug: string) {
+    return this.setStatus(slug, "active");
+  }
+  archive(slug: string) {
+    return this.setStatus(slug, "archived");
+  }
+
+  addFact(slug: string, fact: ProfileFact) {
+    const parsed = factSchema.parse(fact);
+    if (parsed.authority !== "verified")
+      throw new Error("direct facts must be verified explicitly");
+    const row = this.row(slug);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db
+        .prepare("INSERT INTO profile_facts VALUES(?,?,?,?,?,?)")
+        .run(
+          row.id,
+          parsed.id,
+          parsed.field,
+          JSON.stringify(parsed.value),
+          parsed.authority,
+          parsed.provenance,
+        );
+      this.event(row.id, "fact.added", { factId: parsed.id });
+      const result = this.snapshot(row, row.current_version + 1);
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+  amendFact(slug: string, factId: string, value: ProfileFact["value"]) {
+    const row = this.row(slug);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = this.db
+        .prepare(
+          "UPDATE profile_facts SET value_json=? WHERE profile_id=? AND id=?",
+        )
+        .run(JSON.stringify(value), row.id, factId);
+      if (!result.changes) throw new Error(`fact not found: ${factId}`);
+      this.event(row.id, "fact.amended", { factId });
+      const version = this.snapshot(row, row.current_version + 1);
+      this.db.exec("COMMIT");
+      return version;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+  supersedeFact(slug: string, factId: string, replacement: ProfileFact) {
+    const parsed = factSchema.parse(replacement);
+    const row = this.row(slug);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const removed = this.db
+        .prepare("DELETE FROM profile_facts WHERE profile_id=? AND id=?")
+        .run(row.id, factId);
+      if (!removed.changes) throw new Error(`fact not found: ${factId}`);
+      this.db
+        .prepare("INSERT INTO profile_facts VALUES(?,?,?,?,?,?)")
+        .run(
+          row.id,
+          parsed.id,
+          parsed.field,
+          JSON.stringify(parsed.value),
+          parsed.authority,
+          parsed.provenance,
+        );
+      this.event(row.id, "fact.superseded", {
+        factId,
+        replacementId: parsed.id,
+      });
+      const version = this.snapshot(row, row.current_version + 1);
+      this.db.exec("COMMIT");
+      return version;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  async stageImport(slug: string, sourcePath: string) {
+    const row = this.row(slug);
+    const source = await readFile(sourcePath, "utf8");
+    const parsed = importSchema.parse(YAML.parse(source));
+    const id = randomUUID();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db
+        .prepare("INSERT INTO profile_imports VALUES(?,?,?,?,?,?)")
+        .run(
+          id,
+          row.id,
+          path.resolve(sourcePath),
+          createHash("sha256").update(source).digest("hex"),
+          "staged",
+          this.now(),
+        );
+      const insert = this.db.prepare(
+        "INSERT INTO profile_import_items VALUES(?,?,?,?,?)",
+      );
+      for (const fact of parsed.facts)
+        insert.run(
+          id,
+          fact.id,
+          fact.field,
+          JSON.stringify(fact.value),
+          "staged",
+        );
+      this.event(row.id, "import.staged", {
+        importId: id,
+        count: parsed.facts.length,
+      });
+      this.db.exec("COMMIT");
+      return { id, status: "staged", count: parsed.facts.length };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+  listImports(slug: string) {
+    const row = this.row(slug);
+    return this.db
+      .prepare(
+        "SELECT id,source_path AS sourcePath,source_hash AS sourceHash,status,created_at AS createdAt FROM profile_imports WHERE profile_id=? ORDER BY created_at",
+      )
+      .all(row.id) as Array<{
+      id: string;
+      sourcePath: string;
+      sourceHash: string;
+      status: string;
+      createdAt: string;
+    }>;
+  }
+  private resolveImport(
+    slug: string,
+    importId: string,
+    factIds: string[],
+    decision: "accepted" | "rejected",
+  ) {
+    if (!factIds.length)
+      throw new Error("at least one staged fact id is required");
+    const row = this.row(slug);
+    const imported = this.db
+      .prepare("SELECT profile_id FROM profile_imports WHERE id=?")
+      .get(importId) as { profile_id: string } | undefined;
+    if (!imported || imported.profile_id !== row.id)
+      throw new Error("import not found for profile");
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const factId of factIds) {
+        const item = this.db
+          .prepare(
+            "SELECT field,value_json,status FROM profile_import_items WHERE import_id=? AND fact_id=?",
+          )
+          .get(importId, factId) as
+          { field: string; value_json: string; status: string } | undefined;
+        if (!item) throw new Error(`import fact not found: ${factId}`);
+        if (item.status === "rejected")
+          throw new Error(`import fact was rejected: ${factId}`);
+        if (item.status !== "staged")
+          throw new Error(`import fact already resolved: ${factId}`);
+        if (decision === "accepted")
+          this.db
+            .prepare("INSERT INTO profile_facts VALUES(?,?,?,?,?,?)")
+            .run(
+              row.id,
+              factId,
+              item.field,
+              item.value_json,
+              "verified",
+              `import:${importId}`,
+            );
+        this.db
+          .prepare(
+            "UPDATE profile_import_items SET status=? WHERE import_id=? AND fact_id=?",
+          )
+          .run(decision, importId, factId);
+      }
+      const unresolved = (
+        this.db
+          .prepare(
+            "SELECT count(*) AS n FROM profile_import_items WHERE import_id=? AND status='staged'",
+          )
+          .get(importId) as { n: number }
+      ).n;
+      const accepted = (
+        this.db
+          .prepare(
+            "SELECT count(*) AS n FROM profile_import_items WHERE import_id=? AND status='accepted'",
+          )
+          .get(importId) as { n: number }
+      ).n;
+      const status = unresolved
+        ? accepted
+          ? "partially_accepted"
+          : "staged"
+        : "resolved";
+      this.db
+        .prepare("UPDATE profile_imports SET status=? WHERE id=?")
+        .run(status, importId);
+      this.event(row.id, `import.${decision}`, { importId, factIds });
+      let version;
+      if (decision === "accepted")
+        version = this.snapshot(row, row.current_version + 1);
+      this.db.exec("COMMIT");
+      return { status, ...version };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+  acceptImport(slug: string, importId: string, factIds: string[]) {
+    return this.resolveImport(slug, importId, factIds, "accepted");
+  }
+  rejectImport(slug: string, importId: string, factIds: string[]) {
+    return this.resolveImport(slug, importId, factIds, "rejected");
+  }
+
+  validate(slug: string, purpose: Readiness) {
+    const profile = this.show(slug);
+    const fields = new Set(
+      profile.facts
+        .filter((fact) => fact.authority === "verified")
+        .map((fact) => fact.field),
+    );
+    const required: Record<Readiness, string[]> = {
+      resume: ["identity.name"],
+      scan: [],
+      apply: [
+        "identity.name",
+        "identity.email",
+        "legal.work_authorized",
+        "legal.requires_sponsorship",
+      ],
+    };
+    const missing = required[purpose].filter((field) => !fields.has(field));
+    return { ready: missing.length === 0, missing };
+  }
+
+  async migrateLegacyCandidate(
+    slug: string,
+    targetRole: string,
+    candidatePath: string,
+  ) {
+    const source = candidateSchema.parse(
+      YAML.parse(await readFile(candidatePath, "utf8")),
+    );
+    if (
+      source.identity.name === "Example Candidate" ||
+      source.identity.email === "candidate@example.com"
+    )
+      throw new Error("legacy candidate contains setup placeholder identity");
+    this.create(slug, targetRole);
+    const facts: ProfileFact[] = [
+      {
+        id: "identity-name",
+        field: "identity.name",
+        value: source.identity.name,
+        authority: "verified",
+        provenance: "legacy-v0.1",
+      },
+      {
+        id: "identity-email",
+        field: "identity.email",
+        value: source.identity.email,
+        authority: "verified",
+        provenance: "legacy-v0.1",
+      },
+      {
+        id: "work-authorized",
+        field: "legal.work_authorized",
+        value: source.workAuthorization.countries.length > 0,
+        authority: "verified",
+        provenance: "legacy-v0.1",
+      },
+      {
+        id: "requires-sponsorship",
+        field: "legal.requires_sponsorship",
+        value: source.workAuthorization.requiresSponsorship,
+        authority: "verified",
+        provenance: "legacy-v0.1",
+      },
+    ];
+    const row = this.row(slug);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const insert = this.db.prepare(
+        "INSERT INTO profile_facts VALUES(?,?,?,?,?,?)",
+      );
+      for (const fact of facts)
+        insert.run(
+          row.id,
+          fact.id,
+          fact.field,
+          JSON.stringify(fact.value),
+          fact.authority,
+          fact.provenance,
+        );
+      this.event(row.id, "profile.migrated", { source: "v0.1" });
+      const result = this.snapshot(row, row.current_version + 1);
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+}

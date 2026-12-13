@@ -5,6 +5,11 @@ import { initHome, loadCandidate, loadConfig } from "./config.js";
 import { Store, ApplicationStatusSchema } from "./store.js";
 import { scan } from "./scanner.js";
 import { backupDatabase, doctor, restoreDatabase } from "./ops.js";
+import {
+  ProfileStore,
+  type ProfileFact,
+  type Readiness,
+} from "./onboarding/profiles.js";
 function option(args: string[], name: string, def?: string) {
   const i = args.indexOf(name);
   return i >= 0 ? args[i + 1] : def;
@@ -59,6 +64,15 @@ async function main() {
       path.resolve(rest[0]!),
       path.join(home, "jobscan.db"),
     );
+    return;
+  }
+  if (command === "profile") {
+    const profiles = new ProfileStore(home);
+    try {
+      await profileCommand(profiles, rest);
+    } finally {
+      profiles.close();
+    }
     return;
   }
   const databaseFile = path.join(home, "jobscan.db");
@@ -143,6 +157,87 @@ async function main() {
     db.close();
   }
 }
+
+function factValue(value: string): ProfileFact["value"] {
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (
+      typeof parsed === "string" ||
+      typeof parsed === "number" ||
+      typeof parsed === "boolean" ||
+      (Array.isArray(parsed) &&
+        parsed.every((item) => typeof item === "string"))
+    )
+      return parsed;
+  } catch {
+    // Plain CLI strings are valid fact values.
+  }
+  return value;
+}
+
+async function profileCommand(profiles: ProfileStore, args: string[]) {
+  const [action, ...rest] = args;
+  if (action === "create")
+    output(profiles.create(rest[0]!, option(rest, "--target")!));
+  else if (action === "list") output(profiles.list());
+  else if (action === "show") output(profiles.show(rest[0]!));
+  else if (action === "activate") output(profiles.activate(rest[0]!));
+  else if (action === "archive") output(profiles.archive(rest[0]!));
+  else if (action === "validate") {
+    const result = profiles.validate(
+      rest[0]!,
+      option(rest, "--for") as Readiness,
+    );
+    output(result);
+    if (!result.ready) process.exitCode = 1;
+  } else if (action === "migrate-v0.1") {
+    output(
+      await profiles.migrateLegacyCandidate(
+        rest[0]!,
+        option(rest, "--target")!,
+        option(rest, "--candidate")!,
+      ),
+    );
+  } else if (action === "import") {
+    const [decision, slug, importId] = rest;
+    if (decision === "accept" || decision === "reject") {
+      const factIds = option(rest, "--facts")?.split(",").filter(Boolean) ?? [];
+      output(
+        decision === "accept"
+          ? profiles.acceptImport(slug!, importId!, factIds)
+          : profiles.rejectImport(slug!, importId!, factIds),
+      );
+    } else output(await profiles.stageImport(decision!, slug!));
+  } else if (action === "fact") {
+    const [mutation, slug, factId] = rest;
+    if (mutation === "add")
+      output(
+        profiles.addFact(slug!, {
+          id: option(rest, "--id")!,
+          field: option(rest, "--field")!,
+          value: factValue(option(rest, "--value")!),
+          authority: "verified",
+          provenance: option(rest, "--provenance", "owner")!,
+        }),
+      );
+    else if (mutation === "amend")
+      output(
+        profiles.amendFact(slug!, factId!, factValue(option(rest, "--value")!)),
+      );
+    else if (mutation === "supersede")
+      output(
+        profiles.supersedeFact(slug!, factId!, {
+          id: option(rest, "--id")!,
+          field: option(rest, "--field")!,
+          value: factValue(option(rest, "--value")!),
+          authority: "verified",
+          provenance: option(rest, "--provenance", "owner")!,
+        }),
+      );
+    else throw new Error(`Unknown profile fact command: ${mutation ?? ""}`);
+  } else throw new Error(`Unknown profile command: ${action ?? ""}`);
+}
+
 async function apply(
   home: string,
   config: Awaited<ReturnType<typeof loadConfig>>,
