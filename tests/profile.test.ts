@@ -248,3 +248,28 @@ test("legacy v0.1 candidate migration is explicit and rejects setup placeholders
   assert.equal(profiles.validate("legacy", "apply").ready, true);
   profiles.close();
 });
+
+test("legacy v0.1 migration rejects missing work-authorization authority", async () => {
+  const { root, profiles } = await profileStore();
+  const candidate = path.join(root, "candidate.yaml");
+  await writeFile(
+    candidate,
+    YAML.stringify({
+      version: 1,
+      identity: {
+        name: "Synthetic Candidate",
+        email: "candidate@example.test",
+      },
+      workAuthorization: { countries: [], requiresSponsorship: false },
+      locations: { countries: ["US"], remote: true, relocation: false },
+      approvedAnswers: {},
+    }),
+  );
+
+  await assert.rejects(
+    profiles.migrateLegacyCandidate("legacy", "Engineering", candidate),
+    /work authorization countries/,
+  );
+  assert.equal(profiles.list().length, 0);
+  profiles.close();
+});

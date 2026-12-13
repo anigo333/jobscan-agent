@@ -524,31 +524,45 @@ CREATE TRIGGER IF NOT EXISTS profile_events_no_delete BEFORE DELETE ON profile_e
     const source = candidateSchema.parse(
       YAML.parse(await readFile(candidatePath, "utf8")),
     );
+    const identityName = source.identity.name.trim();
+    const identityEmail = source.identity.email.trim().toLowerCase();
+    const authorizationCountries = source.workAuthorization.countries.map(
+      (country) => country.trim(),
+    );
     if (
-      source.identity.name === "Example Candidate" ||
-      source.identity.email === "candidate@example.com"
+      identityName.toLowerCase() === "example candidate" ||
+      identityEmail === "candidate@example.com"
     )
       throw new Error("legacy candidate contains setup placeholder identity");
+    if (!identityName || !identityEmail)
+      throw new Error("legacy candidate contains invalid identity authority");
+    if (
+      authorizationCountries.length === 0 ||
+      authorizationCountries.some((country) => !country)
+    )
+      throw new Error(
+        "legacy candidate must declare valid work authorization countries",
+      );
     this.create(slug, targetRole);
     const facts: ProfileFact[] = [
       {
         id: "identity-name",
         field: "identity.name",
-        value: source.identity.name,
+        value: identityName,
         authority: "verified",
         provenance: "legacy-v0.1",
       },
       {
         id: "identity-email",
         field: "identity.email",
-        value: source.identity.email,
+        value: identityEmail,
         authority: "verified",
         provenance: "legacy-v0.1",
       },
       {
         id: "work-authorized",
         field: "legal.work_authorized",
-        value: source.workAuthorization.countries.length > 0,
+        value: true,
         authority: "verified",
         provenance: "legacy-v0.1",
       },
