@@ -26,6 +26,32 @@ def start_fixture_server():
     return process, json.loads(line)
 
 
+def test_stage8_authenticated_onboarding_exposes_staged_fact_review_controls():
+    process, fixture = start_fixture_server()
+    ARTIFACTS.mkdir(parents=True, exist_ok=True)
+    try:
+        with sync_playwright() as playwright:
+            executable = os.environ.get("JOBSCAN_BROWSER_EXECUTABLE")
+            browser = playwright.chromium.launch(
+                headless=True,
+                executable_path=executable,
+            )
+            page = browser.new_page(viewport={"width": 1280, "height": 900})
+
+            page.goto(f"{fixture['origin']}/?token={fixture['token']}")
+            page.get_by_role("heading", name="Profile onboarding").wait_for()
+            artifact = ARTIFACTS / "stage8-onboarding-review-red.png"
+            page.screenshot(path=artifact, full_page=True)
+
+            assert page.get_by_role("button", name="Accept staged fact").is_visible()
+            assert page.get_by_role("button", name="Edit staged fact").is_visible()
+            assert page.get_by_role("button", name="Reject staged fact").is_visible()
+            browser.close()
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
 def test_stage8_onboarding_queue_and_receipt_inspection_without_submission():
     process, fixture = start_fixture_server()
     ARTIFACTS.mkdir(parents=True, exist_ok=True)
