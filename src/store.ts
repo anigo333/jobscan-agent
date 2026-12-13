@@ -610,12 +610,14 @@ DROP TABLE applications_v01;`);
     worker: string;
     leaseSeconds: number;
     applicantId: string;
+    workflow: string;
     resumeHash: string;
     auditHash: string;
     now?: Date;
   }) {
     if (!input.worker.trim()) throw new Error("worker is required");
     if (!input.applicantId.trim()) throw new Error("applicant id is required");
+    if (!input.workflow.trim()) throw new Error("workflow is required");
     if (!Number.isInteger(input.leaseSeconds) || input.leaseSeconds <= 0)
       throw new Error("lease seconds must be a positive integer");
     if (!/^[a-f0-9]{64}$/.test(input.resumeHash))
@@ -632,7 +634,7 @@ DROP TABLE applications_v01;`);
     try {
       const row = this.db
         .prepare(
-          "SELECT a.id,a.job_id,a.evaluation_id,a.profile_id,a.profile_version,j.provider,e.job_content_hash FROM applications a JOIN jobs j ON j.id=a.job_id JOIN evaluations e ON e.id=a.evaluation_id WHERE a.status='queued' ORDER BY a.updated_at,a.id LIMIT 1",
+          "SELECT a.id,a.job_id,a.evaluation_id,a.profile_id,a.profile_version,e.job_content_hash FROM applications a JOIN evaluations e ON e.id=a.evaluation_id WHERE a.status='queued' ORDER BY a.updated_at,a.id LIMIT 1",
         )
         .get() as any;
       if (!row) {
@@ -657,7 +659,7 @@ DROP TABLE applications_v01;`);
           input.applicantId,
           row.profile_id,
           row.profile_version,
-          row.provider,
+          input.workflow,
           row.job_content_hash,
           row.evaluation_id,
           input.resumeHash,

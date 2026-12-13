@@ -91,6 +91,7 @@ export class ApplicationCoordinator {
     const claim = this.store.claimAttempt({
       worker,
       leaseSeconds: 300,
+      workflow: this.workflow.name,
       ...bindings,
     });
     if (!claim) return undefined;
@@ -200,6 +201,10 @@ export class ApplicationCoordinator {
       application.status !== "submission_uncertain"
     )
       throw new Error("application is not awaiting reconciliation");
+    if (attempt.workflow !== this.workflow.name)
+      throw new Error(
+        "reconciliation workflow does not match attempt workflow",
+      );
     const job = this.store.getJob(application.jobId) as NormalizedJob;
     const context: WorkflowContext = {
       applicationId,

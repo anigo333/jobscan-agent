@@ -257,6 +257,7 @@ async function queuedStore(ids = ["one"]) {
 
 const hashes = {
   applicantId: "synthetic-applicant",
+  workflow: "greenhouse",
   resumeHash: "a".repeat(64),
   auditHash: "b".repeat(64),
 };
@@ -354,6 +355,46 @@ test("attempts persist exact bindings and only validated workflow receipts can s
         .run(),
     /submitted.*receipt/i,
   );
+  store.close();
+});
+
+test("attempt workflow binding comes from the executing ATS rather than the source provider", async () => {
+  const { store } = await queuedStore();
+  store.raw().prepare("UPDATE jobs SET provider='synthetic-feed'").run();
+  const coordinator = new ApplicationCoordinator(store, {
+    name: "greenhouse",
+    execute: async (context) => ({
+      status: "external_confirmation",
+      receipt: createReceipt(
+        {
+          schemaVersion: 1,
+          jobId: context.job.id,
+          applicantId: context.applicantId,
+          profileId: context.profileId,
+          profileVersion: context.profileVersion,
+          attemptId: context.attemptId,
+          workflow: context.workflow,
+          company: context.job.company,
+          role: context.job.title,
+          requisition: context.job.requisition!,
+          canonicalUrl: context.job.canonicalUrl,
+          jobContentHash: context.jobContentHash,
+          resumeHash: context.resumeHash,
+          auditHash: context.auditHash,
+        },
+        {
+          confirmationText: "Application received",
+          submittedAt: "2026-12-13T20:00:00.000Z",
+          receiptUrl: `${context.job.canonicalUrl}/confirmation`,
+          screenshotPath: "/private/synthetic/confirmation.png",
+        },
+      ),
+    }),
+    reconcile: async () => ({ status: "not_submitted" }),
+  });
+
+  assert.equal(await coordinator.processNext("worker", hashes), "submitted");
+  assert.equal(store.listAttempts()[0]?.workflow, "greenhouse");
   store.close();
 });
 
@@ -624,6 +665,34 @@ test("reconciliation-confirmed submission is idempotent across restart", async (
     ),
     1,
   );
+  store.close();
+});
+
+test("uncertain attempts reject reconciliation by a different ATS workflow", async () => {
+  const { store } = await queuedStore();
+  const claim = store.claimAttempt({
+    worker: "worker",
+    leaseSeconds: 1,
+    now: new Date("2026-12-13T20:00:00.000Z"),
+    ...hashes,
+  })!;
+  store.recoverExpired(new Date("2026-12-13T20:00:02.000Z"));
+  let reconciled = false;
+  const coordinator = new ApplicationCoordinator(store, {
+    name: "lever",
+    execute: async () => ({ status: "failed_terminal", reason: "unused" }),
+    reconcile: async () => {
+      reconciled = true;
+      return { status: "not_submitted" };
+    },
+  });
+
+  await assert.rejects(
+    coordinator.reconcile(claim.applicationId),
+    /workflow.*match/i,
+  );
+  assert.equal(reconciled, false);
+  assert.equal(store.listApplications()[0]?.status, "submission_uncertain");
   store.close();
 });
 
