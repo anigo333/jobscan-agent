@@ -599,3 +599,40 @@ test("profile readiness reports current authority, staged evidence, isolation, l
   assert.equal(unknown.status, 1);
   assert.match(unknown.stderr, /profile not found: unknown/);
 });
+
+test("resume CLI builds and verifies an immutable master artifact", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "jobscan-resume-cli-"));
+  assert.equal(
+    run(root, "profile", "create", "platform", "--target", "Platform Director")
+      .status,
+    0,
+  );
+  assert.equal(
+    run(
+      root,
+      "profile",
+      "fact",
+      "add",
+      "platform",
+      "--id",
+      "name",
+      "--field",
+      "identity.name",
+      "--value",
+      "Synthetic Candidate",
+    ).status,
+    0,
+  );
+  const built = run(root, "resume", "build", "--profile", "platform");
+  assert.equal(built.status, 0, built.stderr);
+  const artifact = JSON.parse(built.stdout) as { directory: string };
+  const verified = run(
+    root,
+    "resume",
+    "verify",
+    "--artifact",
+    artifact.directory,
+  );
+  assert.equal(verified.status, 0, verified.stderr);
+  assert.equal(JSON.parse(verified.stdout).valid, true);
+});

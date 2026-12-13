@@ -114,6 +114,7 @@ test("fact mutations append identity-bound evidence revisions and verifiable pro
     profiles.showVersion("platform", 4).facts[0]?.id,
     "platform-scope",
   );
+
   assert.equal(profiles.verifyVersion("platform", 2).valid, true);
   assert.equal(profiles.verifyVersion("platform", 3).valid, true);
   assert.equal(profiles.verifyVersion("platform", 4).valid, true);
@@ -215,6 +216,39 @@ test("fact mutations append identity-bound evidence revisions and verifiable pro
     valid: false,
     databaseValid: true,
     artifactValid: false,
+  });
+  profiles.close();
+});
+
+test("superseding evidence preserves ownership and claim boundaries", async () => {
+  const { profiles } = await profileStore();
+  profiles.create("platform", "Platform Director");
+  profiles.addFact("platform", {
+    id: "scope",
+    field: "resume.experience",
+    value: "One synthetic service",
+    authority: "verified",
+    provenance: "owner",
+  });
+  profiles.supersedeFact("platform", "scope", {
+    id: "bounded-scope",
+    field: "resume.experience",
+    value: "Four synthetic services",
+    authority: "verified",
+    provenance: "owner:bounded",
+    ownership: { profile: "platform" },
+    allowedVariants: ["Directed four synthetic services"],
+    prohibitedInferences: ["global"],
+  });
+  assert.deepEqual(profiles.show("platform").facts[0], {
+    id: "bounded-scope",
+    field: "resume.experience",
+    value: "Four synthetic services",
+    authority: "verified",
+    provenance: "owner:bounded",
+    ownership: { profile: "platform" },
+    allowedVariants: ["Directed four synthetic services"],
+    prohibitedInferences: ["global"],
   });
   profiles.close();
 });

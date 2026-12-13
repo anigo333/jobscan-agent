@@ -10,6 +10,7 @@ import {
   type ProfileFact,
   type Readiness,
 } from "./onboarding/profiles.js";
+import { ResumeStore } from "./resume/artifacts.js";
 function option(args: string[], name: string, def?: string) {
   const i = args.indexOf(name);
   return i >= 0 ? args[i + 1] : def;
@@ -70,6 +71,23 @@ async function main() {
     const profiles = new ProfileStore(home);
     try {
       await profileCommand(profiles, rest, home);
+    } finally {
+      profiles.close();
+    }
+    return;
+  }
+  if (command === "resume") {
+    const profiles = new ProfileStore(home);
+    try {
+      const resumes = new ResumeStore(home, profiles);
+      const [action] = rest;
+      if (action === "build")
+        output(await resumes.buildMaster(option(rest, "--profile")!));
+      else if (action === "verify") {
+        const result = await resumes.verify(option(rest, "--artifact")!);
+        output(result);
+        if (!result.valid) process.exitCode = 1;
+      } else throw new Error(`Unknown resume command: ${action ?? ""}`);
     } finally {
       profiles.close();
     }

@@ -16,6 +16,9 @@ const factSchema = z.object({
   value: z.union([z.string(), z.boolean(), z.number(), z.array(z.string())]),
   authority: z.enum(["verified", "staged"]),
   provenance: z.string().min(1),
+  ownership: z.object({ profile: slugSchema }).optional(),
+  allowedVariants: z.array(z.string().min(1)).optional(),
+  prohibitedInferences: z.array(z.string().min(1)).optional(),
 });
 const importSchema = z.object({
   synthetic: z.literal(true),
@@ -50,6 +53,7 @@ type FactRow = {
   value_json: string;
   authority: "verified" | "staged";
   provenance: string;
+  evidence_json: string;
 };
 type VersionRow = { manifest_hash: string; manifest_json: string };
 
@@ -103,6 +107,13 @@ CREATE TRIGGER IF NOT EXISTS profile_events_no_update BEFORE UPDATE ON profile_e
 CREATE TRIGGER IF NOT EXISTS profile_events_no_delete BEFORE DELETE ON profile_events BEGIN SELECT RAISE(ABORT,'profile events are immutable'); END;
 CREATE TRIGGER IF NOT EXISTS profile_imports_no_delete BEFORE DELETE ON profile_imports BEGIN SELECT RAISE(ABORT,'profile imports are immutable'); END;
 CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON profile_import_items BEGIN SELECT RAISE(ABORT,'profile import items are immutable'); END;`);
+    const factColumns = this.db
+      .prepare("PRAGMA table_info(profile_facts)")
+      .all() as Array<{ name: string }>;
+    if (!factColumns.some((column) => column.name === "evidence_json"))
+      this.db.exec(
+        "ALTER TABLE profile_facts ADD COLUMN evidence_json TEXT NOT NULL DEFAULT '{}'",
+      );
   }
 
   raw() {
@@ -124,7 +135,7 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
   private facts(profileId: string): ProfileFact[] {
     const rows = this.db
       .prepare(
-        "SELECT id,field,value_json,authority,provenance FROM profile_facts WHERE profile_id=? ORDER BY id",
+        "SELECT id,field,value_json,authority,provenance,evidence_json FROM profile_facts WHERE profile_id=? ORDER BY id",
       )
       .all(profileId) as FactRow[];
     return rows.map((row) =>
@@ -134,6 +145,7 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
         value: JSON.parse(row.value_json),
         authority: row.authority,
         provenance: row.provenance,
+        ...JSON.parse(row.evidence_json),
       }),
     );
   }
@@ -402,7 +414,9 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
     this.db.exec("BEGIN IMMEDIATE");
     try {
       this.db
-        .prepare("INSERT INTO profile_facts VALUES(?,?,?,?,?,?)")
+        .prepare(
+          "INSERT INTO profile_facts(profile_id,id,field,value_json,authority,provenance,evidence_json) VALUES(?,?,?,?,?,?,?)",
+        )
         .run(
           row.id,
           parsed.id,
@@ -410,6 +424,11 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
           JSON.stringify(parsed.value),
           parsed.authority,
           parsed.provenance,
+          JSON.stringify({
+            ownership: parsed.ownership,
+            allowedVariants: parsed.allowedVariants ?? [],
+            prohibitedInferences: parsed.prohibitedInferences ?? [],
+          }),
         );
       const revision = this.appendFactRevision(row.id, parsed, "active");
       this.event(row.id, "fact.added", {
@@ -437,7 +456,7 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
     try {
       const current = this.db
         .prepare(
-          "SELECT id,field,value_json,authority,provenance FROM profile_facts WHERE profile_id=? AND id=?",
+          "SELECT id,field,value_json,authority,provenance,evidence_json FROM profile_facts WHERE profile_id=? AND id=?",
         )
         .get(row.id, factId) as FactRow | undefined;
       if (!current) throw new Error(`fact not found: ${factId}`);
@@ -447,6 +466,7 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
         value,
         authority: current.authority,
         provenance: provenance?.trim() || current.provenance,
+        ...JSON.parse(current.evidence_json),
       });
       this.db
         .prepare(
@@ -481,7 +501,7 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
     try {
       const current = this.db
         .prepare(
-          "SELECT id,field,value_json,authority,provenance FROM profile_facts WHERE profile_id=? AND id=?",
+          "SELECT id,field,value_json,authority,provenance,evidence_json FROM profile_facts WHERE profile_id=? AND id=?",
         )
         .get(row.id, factId) as FactRow | undefined;
       if (!current) throw new Error(`fact not found: ${factId}`);
@@ -491,12 +511,15 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
         value: JSON.parse(current.value_json),
         authority: current.authority,
         provenance: current.provenance,
+        ...JSON.parse(current.evidence_json),
       });
       this.db
         .prepare("DELETE FROM profile_facts WHERE profile_id=? AND id=?")
         .run(row.id, factId);
       this.db
-        .prepare("INSERT INTO profile_facts VALUES(?,?,?,?,?,?)")
+        .prepare(
+          "INSERT INTO profile_facts(profile_id,id,field,value_json,authority,provenance,evidence_json) VALUES(?,?,?,?,?,?,?)",
+        )
         .run(
           row.id,
           parsed.id,
@@ -504,6 +527,11 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
           JSON.stringify(parsed.value),
           parsed.authority,
           parsed.provenance,
+          JSON.stringify({
+            ownership: parsed.ownership,
+            allowedVariants: parsed.allowedVariants ?? [],
+            prohibitedInferences: parsed.prohibitedInferences ?? [],
+          }),
         );
       const supersededRevision = this.appendFactRevision(
         row.id,
@@ -675,7 +703,9 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
           throw new Error(`import fact already resolved: ${factId}`);
         if (decision === "accepted")
           this.db
-            .prepare("INSERT INTO profile_facts VALUES(?,?,?,?,?,?)")
+            .prepare(
+              "INSERT INTO profile_facts(profile_id,id,field,value_json,authority,provenance) VALUES(?,?,?,?,?,?)",
+            )
             .run(
               row.id,
               factId,
@@ -916,7 +946,7 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const insert = this.db.prepare(
-        "INSERT INTO profile_facts VALUES(?,?,?,?,?,?)",
+        "INSERT INTO profile_facts(profile_id,id,field,value_json,authority,provenance) VALUES(?,?,?,?,?,?)",
       );
       for (const fact of facts)
         insert.run(
