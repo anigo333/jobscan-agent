@@ -76,6 +76,14 @@ const context: AttemptContext = {
   policy: { applicationsEnabled: true },
 };
 
+const workflowBindings = {
+  applicantId: "synthetic-applicant",
+  workflow: "greenhouse",
+  jobContentHash: "c".repeat(64),
+  resumeHash: "a".repeat(64),
+  auditHash: "b".repeat(64),
+} as const;
+
 test("fixture Greenhouse execution uses authoritative answers and returns external confirmation observations without claiming submission", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "jobscan-greenhouse-"));
   const resumePath = path.join(root, "synthetic-resume.pdf");
@@ -133,6 +141,7 @@ test("fixture Greenhouse execution uses authoritative answers and returns extern
   const result = await workflow.execute({
     applicationId: 1,
     attemptId: context.attemptId,
+    ...workflowBindings,
     profileId: "synthetic-profile",
     profileVersion: 3,
     job: {
@@ -153,9 +162,11 @@ test("fixture Greenhouse execution uses authoritative answers and returns extern
   assert.deepEqual(result.receipt, {
     schemaVersion: 1,
     jobId: "greenhouse:synthetic:1",
+    applicantId: workflowBindings.applicantId,
     profileId: "synthetic-profile",
     profileVersion: 3,
     attemptId: context.attemptId,
+    workflow: workflowBindings.workflow,
     company: "Synthetic Corp",
     role: "Synthetic Engineer",
     requisition: "SYN-1",
@@ -164,8 +175,11 @@ test("fixture Greenhouse execution uses authoritative answers and returns extern
     submittedAt: "2026-12-13T20:00:00.000Z",
     receiptUrl: "https://boards.example.test/jobs/SYN-1/confirmation",
     screenshotPath: "/tmp/synthetic-attempt/confirmation.png",
+    jobContentHash: workflowBindings.jobContentHash,
     resumeHash: "a".repeat(64),
     auditHash: "b".repeat(64),
+    requestHash: (result.receipt as { requestHash: string }).requestHash,
+    evidenceHash: (result.receipt as { evidenceHash: string }).evidenceHash,
   });
   assert.equal(workflow.name, "greenhouse");
   assert.equal(transport.values.get("#name"), "Synthetic Candidate");
@@ -219,6 +233,7 @@ test("fixture Greenhouse blocks a missing authoritative fact before browser data
   }).execute({
     applicationId: 1,
     attemptId: context.attemptId,
+    ...workflowBindings,
     profileId: "synthetic-profile",
     profileVersion: 3,
     job: {
@@ -296,6 +311,7 @@ test("fixture Greenhouse blocks whitespace-only required identity facts before o
       }).execute({
         applicationId: 1,
         attemptId: context.attemptId,
+        ...workflowBindings,
         profileId: "synthetic-profile",
         profileVersion: 3,
         job: {
@@ -372,6 +388,7 @@ test("fixture Greenhouse retries a supported challenge and continues after succe
   }).execute({
     applicationId: 1,
     attemptId: context.attemptId,
+    ...workflowBindings,
     profileId: "synthetic-profile",
     profileVersion: 3,
     job: {
@@ -427,6 +444,7 @@ test("fixture Greenhouse execution is fail-closed unless applications are explic
   const result = await workflow.execute({
     applicationId: 1,
     attemptId: context.attemptId,
+    ...workflowBindings,
     profileId: "synthetic-profile",
     profileVersion: 3,
     job: {
@@ -494,6 +512,7 @@ test("fixture Greenhouse blocks target and resume readback mismatches before cli
     return workflow.execute({
       applicationId: 1,
       attemptId: context.attemptId,
+      ...workflowBindings,
       profileId: "synthetic-profile",
       profileVersion: 3,
       job: {
@@ -584,6 +603,7 @@ test("fixture Greenhouse blocks exhausted CAPTCHA before click", async () => {
   }).execute({
     applicationId: 1,
     attemptId: context.attemptId,
+    ...workflowBindings,
     profileId: "synthetic-profile",
     profileVersion: 3,
     job: {

@@ -10,8 +10,13 @@ import {
 export type WorkflowContext = Readonly<{
   applicationId: number;
   attemptId: string;
+  applicantId: string;
   profileId: string;
   profileVersion: number;
+  workflow: string;
+  jobContentHash: string;
+  resumeHash: string;
+  auditHash: string;
   job: NormalizedJob;
 }>;
 
@@ -77,16 +82,25 @@ export class ApplicationCoordinator {
 
   async processNext(
     worker: string,
-    hashes: Readonly<{ resumeHash: string; auditHash: string }>,
+    bindings: Readonly<{
+      applicantId: string;
+      resumeHash: string;
+      auditHash: string;
+    }>,
   ): Promise<ApplicationStatus | undefined> {
     const claim = this.store.claimAttempt({
       worker,
       leaseSeconds: 300,
-      ...hashes,
+      ...bindings,
     });
     if (!claim) return undefined;
     const job = this.store.getJob(claim.jobId) as NormalizedJob;
-    const context: WorkflowContext = { ...claim, job };
+    const context: WorkflowContext = {
+      ...claim,
+      ...bindings,
+      workflow: this.workflow.name,
+      job,
+    };
     try {
       let result = await this.#execute(context);
       if (result.status === "challenge_retry") {
@@ -101,14 +115,18 @@ export class ApplicationCoordinator {
         const expected: ReceiptIdentity = {
           schemaVersion: 1,
           jobId: job.id,
+          applicantId: bindings.applicantId,
           profileId: claim.profileId,
           profileVersion: claim.profileVersion,
           attemptId: claim.attemptId,
+          workflow: this.workflow.name,
           company: job.company,
           role: job.title,
           requisition: job.requisition ?? "",
           canonicalUrl: job.canonicalUrl,
-          ...hashes,
+          jobContentHash: claim.jobContentHash,
+          resumeHash: bindings.resumeHash,
+          auditHash: bindings.auditHash,
         };
         const receipt = validateReceipt(result.receipt, expected);
         this.#submit(claim, receipt);
@@ -155,12 +173,16 @@ export class ApplicationCoordinator {
 
   async drain(
     worker: string,
-    hashes: Readonly<{ resumeHash: string; auditHash: string }>,
+    bindings: Readonly<{
+      applicantId: string;
+      resumeHash: string;
+      auditHash: string;
+    }>,
     limit: number,
   ) {
     const statuses: Array<ApplicationStatus | undefined> = [];
     for (let index = 0; index < limit; index += 1)
-      statuses.push(await this.processNext(worker, hashes));
+      statuses.push(await this.processNext(worker, bindings));
     return statuses;
   }
 
@@ -182,8 +204,13 @@ export class ApplicationCoordinator {
     const context: WorkflowContext = {
       applicationId,
       attemptId: attempt.attemptId,
+      applicantId: attempt.applicantId,
       profileId: attempt.profileId,
       profileVersion: attempt.profileVersion,
+      workflow: attempt.workflow,
+      jobContentHash: attempt.jobContentHash,
+      resumeHash: attempt.resumeHash,
+      auditHash: attempt.auditHash,
       job,
     };
     const result = await this.workflow.reconcile(context);
@@ -194,13 +221,16 @@ export class ApplicationCoordinator {
     const receipt = validateReceipt(result.receipt, {
       schemaVersion: 1,
       jobId: job.id,
+      applicantId: attempt.applicantId,
       profileId: attempt.profileId,
       profileVersion: attempt.profileVersion,
       attemptId: attempt.attemptId,
+      workflow: attempt.workflow,
       company: job.company,
       role: job.title,
       requisition: job.requisition ?? "",
       canonicalUrl: job.canonicalUrl,
+      jobContentHash: attempt.jobContentHash,
       resumeHash: attempt.resumeHash,
       auditHash: attempt.auditHash,
     });

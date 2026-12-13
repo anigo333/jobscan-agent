@@ -63,7 +63,7 @@ export class Store {
 CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,provider TEXT NOT NULL,source_key TEXT NOT NULL,title TEXT NOT NULL,company TEXT NOT NULL,canonical_url TEXT NOT NULL,requisition TEXT,description TEXT NOT NULL,locations_json TEXT NOT NULL,posted_at TEXT,compensation_json TEXT,active INTEGER NOT NULL DEFAULT 1,first_seen TEXT NOT NULL,last_seen TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS evaluations(id INTEGER PRIMARY KEY,job_id TEXT NOT NULL,profile_id TEXT NOT NULL,profile_version INTEGER NOT NULL,criteria_version TEXT NOT NULL,job_content_hash TEXT NOT NULL,job_snapshot_json TEXT NOT NULL,decision TEXT NOT NULL,reasons_json TEXT NOT NULL,created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS applications(id INTEGER PRIMARY KEY,job_id TEXT NOT NULL,evaluation_id INTEGER,profile_id TEXT NOT NULL,profile_version INTEGER NOT NULL,status TEXT NOT NULL,worker TEXT,lease_until TEXT,attempt_id TEXT,attempts INTEGER NOT NULL DEFAULT 0,evidence_path TEXT,reason TEXT,override_reason TEXT,updated_at TEXT NOT NULL,submitted_at TEXT);
-CREATE TABLE IF NOT EXISTS application_attempts(attempt_id TEXT PRIMARY KEY,application_id INTEGER NOT NULL,job_id TEXT NOT NULL,profile_id TEXT NOT NULL,profile_version INTEGER NOT NULL,evaluation_id INTEGER NOT NULL,resume_hash TEXT NOT NULL,audit_hash TEXT NOT NULL,status TEXT NOT NULL,worker TEXT NOT NULL,lease_until TEXT NOT NULL,heartbeat_at TEXT NOT NULL,started_at TEXT NOT NULL,finished_at TEXT,reason TEXT,FOREIGN KEY(application_id) REFERENCES applications(id));
+CREATE TABLE IF NOT EXISTS application_attempts(attempt_id TEXT PRIMARY KEY,application_id INTEGER NOT NULL,job_id TEXT NOT NULL,applicant_id TEXT NOT NULL,profile_id TEXT NOT NULL,profile_version INTEGER NOT NULL,workflow TEXT NOT NULL,job_content_hash TEXT NOT NULL,evaluation_id INTEGER NOT NULL,resume_hash TEXT NOT NULL,audit_hash TEXT NOT NULL,status TEXT NOT NULL,worker TEXT NOT NULL,lease_until TEXT NOT NULL,heartbeat_at TEXT NOT NULL,started_at TEXT NOT NULL,finished_at TEXT,reason TEXT,FOREIGN KEY(application_id) REFERENCES applications(id));
 CREATE TABLE IF NOT EXISTS application_receipts(id INTEGER PRIMARY KEY,attempt_id TEXT NOT NULL UNIQUE,application_id INTEGER NOT NULL,receipt_hash TEXT NOT NULL UNIQUE,receipt_json TEXT NOT NULL,created_at TEXT NOT NULL,FOREIGN KEY(attempt_id) REFERENCES application_attempts(attempt_id));
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,job_id TEXT,type TEXT NOT NULL,payload_json TEXT NOT NULL,created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS source_health(source_key TEXT PRIMARY KEY,provider TEXT NOT NULL,status TEXT NOT NULL,row_count INTEGER NOT NULL DEFAULT 0,latency_ms INTEGER NOT NULL DEFAULT 0,warning TEXT,last_success TEXT,updated_at TEXT NOT NULL);
@@ -83,6 +83,9 @@ CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events BEGIN SELE
     const legacyAttempts =
       columns("application_attempts").length > 0 &&
       !columns("application_attempts").includes("heartbeat_at");
+    const unboundAttempts =
+      columns("application_attempts").length > 0 &&
+      !columns("application_attempts").includes("applicant_id");
     if (legacyEvaluations || legacyApplications) {
       this.db.exec("BEGIN IMMEDIATE");
       try {
@@ -102,6 +105,23 @@ CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events BEGIN SELE
         this.db.exec(
           "ALTER TABLE application_attempts ADD COLUMN heartbeat_at TEXT; UPDATE application_attempts SET heartbeat_at=started_at WHERE heartbeat_at IS NULL",
         );
+        this.db.exec("COMMIT");
+      } catch (error) {
+        this.db.exec("ROLLBACK");
+        throw error;
+      }
+    }
+    if (unboundAttempts) {
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        this.db.exec(`
+ALTER TABLE application_attempts ADD COLUMN applicant_id TEXT;
+ALTER TABLE application_attempts ADD COLUMN workflow TEXT;
+ALTER TABLE application_attempts ADD COLUMN job_content_hash TEXT;
+UPDATE application_attempts SET
+  applicant_id=profile_id,
+  workflow=COALESCE((SELECT provider FROM jobs WHERE jobs.id=application_attempts.job_id),'legacy'),
+  job_content_hash=COALESCE((SELECT job_content_hash FROM evaluations WHERE evaluations.id=application_attempts.evaluation_id),lower(hex(randomblob(32))));`);
         this.db.exec("COMMIT");
       } catch (error) {
         this.db.exec("ROLLBACK");
@@ -144,7 +164,7 @@ CREATE TRIGGER IF NOT EXISTS receipts_no_update BEFORE UPDATE ON application_rec
 CREATE TRIGGER IF NOT EXISTS receipts_no_delete BEFORE DELETE ON application_receipts BEGIN SELECT RAISE(ABORT,'application receipts are immutable'); END;
 CREATE TRIGGER IF NOT EXISTS evaluations_no_update BEFORE UPDATE ON evaluations BEGIN SELECT RAISE(ABORT,'evaluations are immutable'); END;
 CREATE TRIGGER IF NOT EXISTS evaluations_no_delete BEFORE DELETE ON evaluations BEGIN SELECT RAISE(ABORT,'evaluations are immutable'); END;
-PRAGMA user_version=6;
+PRAGMA user_version=7;
 `);
   }
   private migrateLegacyEvaluations() {
@@ -589,17 +609,20 @@ DROP TABLE applications_v01;`);
   claimAttempt(input: {
     worker: string;
     leaseSeconds: number;
+    applicantId: string;
     resumeHash: string;
     auditHash: string;
     now?: Date;
   }) {
     if (!input.worker.trim()) throw new Error("worker is required");
+    if (!input.applicantId.trim()) throw new Error("applicant id is required");
     if (!Number.isInteger(input.leaseSeconds) || input.leaseSeconds <= 0)
       throw new Error("lease seconds must be a positive integer");
     if (!/^[a-f0-9]{64}$/.test(input.resumeHash))
       throw new Error("invalid resume hash");
     if (!/^[a-f0-9]{64}$/.test(input.auditHash))
       throw new Error("invalid audit hash");
+
     const now = input.now ?? new Date();
     const until = new Date(
       now.getTime() + input.leaseSeconds * 1000,
@@ -609,13 +632,14 @@ DROP TABLE applications_v01;`);
     try {
       const row = this.db
         .prepare(
-          "SELECT id,job_id,evaluation_id,profile_id,profile_version FROM applications WHERE status='queued' ORDER BY updated_at,id LIMIT 1",
+          "SELECT a.id,a.job_id,a.evaluation_id,a.profile_id,a.profile_version,j.provider,e.job_content_hash FROM applications a JOIN jobs j ON j.id=a.job_id JOIN evaluations e ON e.id=a.evaluation_id WHERE a.status='queued' ORDER BY a.updated_at,a.id LIMIT 1",
         )
         .get() as any;
       if (!row) {
         this.db.exec("COMMIT");
         return undefined;
       }
+
       const updated = this.db
         .prepare(
           "UPDATE applications SET status='applying',worker=?,lease_until=?,attempt_id=?,attempts=attempts+1,updated_at=? WHERE id=? AND status='queued'",
@@ -624,14 +648,17 @@ DROP TABLE applications_v01;`);
       if (!updated.changes) throw new Error("application claim changed");
       this.db
         .prepare(
-          "INSERT INTO application_attempts(attempt_id,application_id,job_id,profile_id,profile_version,evaluation_id,resume_hash,audit_hash,status,worker,lease_until,heartbeat_at,started_at,finished_at,reason) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+          "INSERT INTO application_attempts(attempt_id,application_id,job_id,applicant_id,profile_id,profile_version,workflow,job_content_hash,evaluation_id,resume_hash,audit_hash,status,worker,lease_until,heartbeat_at,started_at,finished_at,reason) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         )
         .run(
           attemptId,
           row.id,
           row.job_id,
+          input.applicantId,
           row.profile_id,
           row.profile_version,
+          row.provider,
+          row.job_content_hash,
           row.evaluation_id,
           input.resumeHash,
           input.auditHash,
@@ -654,6 +681,7 @@ DROP TABLE applications_v01;`);
         jobId: String(row.job_id),
         profileId: String(row.profile_id),
         profileVersion: Number(row.profile_version),
+        jobContentHash: String(row.job_content_hash),
         worker: input.worker,
         leaseUntil: until,
         attemptId,
@@ -1061,15 +1089,18 @@ DROP TABLE applications_v01;`);
     return (
       this.db
         .prepare(
-          "SELECT attempt_id,application_id,job_id,profile_id,profile_version,evaluation_id,resume_hash,audit_hash,status,worker,lease_until,heartbeat_at,started_at,finished_at,reason FROM application_attempts ORDER BY started_at,attempt_id",
+          "SELECT attempt_id,application_id,job_id,applicant_id,profile_id,profile_version,workflow,job_content_hash,evaluation_id,resume_hash,audit_hash,status,worker,lease_until,heartbeat_at,started_at,finished_at,reason FROM application_attempts ORDER BY started_at,attempt_id",
         )
         .all() as any[]
     ).map((row) => ({
       attemptId: row.attempt_id,
       applicationId: Number(row.application_id),
       jobId: row.job_id,
+      applicantId: row.applicant_id,
       profileId: row.profile_id,
       profileVersion: Number(row.profile_version),
+      workflow: row.workflow,
+      jobContentHash: row.job_content_hash,
       evaluationId: Number(row.evaluation_id),
       resumeHash: row.resume_hash,
       auditHash: row.audit_hash,

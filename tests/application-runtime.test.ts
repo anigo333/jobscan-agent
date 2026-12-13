@@ -8,7 +8,12 @@ import {
   AuthoritativeAnswers,
   MissingAuthoritativeFactError,
 } from "../src/application/answers.js";
-import { validateReceipt } from "../src/application/receipts.js";
+import {
+  createReceipt,
+  receiptEvidenceHash,
+  receiptRequestHash,
+  validateReceipt,
+} from "../src/application/receipts.js";
 import { ApplicationCoordinator } from "../src/application/workflow.js";
 import { Store } from "../src/store.js";
 import type { NormalizedJob } from "../src/sources.js";
@@ -160,22 +165,30 @@ test("receipt validation requires exact identities, hashes, and external confirm
   const expected = {
     schemaVersion: 1 as const,
     jobId: "greenhouse:synthetic:1",
+    applicantId: "synthetic-applicant",
     profileId: "synthetic-profile",
     profileVersion: 3,
     attemptId: "00000000-0000-4000-8000-000000000001",
+    workflow: "greenhouse",
     company: "Synthetic Corp",
     role: "Synthetic Engineer",
     requisition: "SYN-1",
     canonicalUrl: "https://example.test/jobs/1",
+    jobContentHash: "c".repeat(64),
     resumeHash: "a".repeat(64),
     auditHash: "b".repeat(64),
   };
-  const valid = {
-    ...expected,
+  const evidence = {
     confirmationText: "Application received",
     submittedAt: "2026-12-13T20:00:00.000Z",
     receiptUrl: "https://example.test/jobs/1/confirmation",
     screenshotPath: "/private/synthetic/confirmation.png",
+  };
+  const valid = {
+    ...expected,
+    ...evidence,
+    requestHash: receiptRequestHash(expected),
+    evidenceHash: receiptEvidenceHash(evidence),
   };
 
   assert.deepEqual(validateReceipt(valid, expected), valid);
@@ -190,6 +203,23 @@ test("receipt validation requires exact identities, hashes, and external confirm
         expected,
       ),
     /external confirmation/i,
+  );
+  for (const [field, value] of [
+    ["applicantId", "other-applicant"],
+    ["profileId", "other-profile"],
+    ["workflow", "other-workflow"],
+    ["jobContentHash", "d".repeat(64)],
+    ["requestHash", "e".repeat(64)],
+    ["evidenceHash", "f".repeat(64)],
+  ] as const) {
+    assert.throws(
+      () => validateReceipt({ ...valid, [field]: value }, expected),
+      new RegExp(`${field}.*(match|hash)`, "i"),
+    );
+  }
+  assert.throws(
+    () => validateReceipt({ ...valid, unexpected: true }, expected),
+    /unrecognized|unexpected/i,
   );
 });
 
@@ -216,7 +246,7 @@ async function queuedStore(ids = ["one"]) {
       profileId: "synthetic-profile",
       profileVersion: 3,
       criteriaVersion: "criteria-v1",
-      jobContentHash: id.padEnd(64, "0").slice(0, 64),
+      jobContentHash: "c".repeat(64),
       decision: "eligible",
       reasons: [],
     });
@@ -225,7 +255,11 @@ async function queuedStore(ids = ["one"]) {
   return { store };
 }
 
-const hashes = { resumeHash: "a".repeat(64), auditHash: "b".repeat(64) };
+const hashes = {
+  applicantId: "synthetic-applicant",
+  resumeHash: "a".repeat(64),
+  auditHash: "b".repeat(64),
+};
 
 test("v5 attempt storage migrates heartbeat metadata without losing rows", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "jobscan-attempt-migration-"));
@@ -266,7 +300,7 @@ test("v5 attempt storage migrates heartbeat metadata without losing rows", async
         user_version: number;
       }
     ).user_version,
-    6,
+    7,
   );
   migrated.close();
 });
@@ -277,27 +311,36 @@ test("attempts persist exact bindings and only validated workflow receipts can s
     name: "greenhouse",
     execute: async (context) => ({
       status: "external_confirmation",
-      receipt: {
-        schemaVersion: 1,
-        jobId: context.job.id,
-        profileId: context.profileId,
-        profileVersion: context.profileVersion,
-        attemptId: context.attemptId,
-        company: context.job.company,
-        role: context.job.title,
-        requisition: context.job.requisition!,
-        canonicalUrl: context.job.canonicalUrl,
-        confirmationText: "Application received",
-        submittedAt: "2026-12-13T20:00:00.000Z",
-        receiptUrl: `${context.job.canonicalUrl}/confirmation`,
-        screenshotPath: "/private/synthetic/confirmation.png",
-        ...hashes,
-      },
+      receipt: createReceipt(
+        {
+          schemaVersion: 1,
+          jobId: context.job.id,
+          applicantId: context.applicantId,
+          profileId: context.profileId,
+          profileVersion: context.profileVersion,
+          attemptId: context.attemptId,
+          workflow: context.workflow,
+          company: context.job.company,
+          role: context.job.title,
+          requisition: context.job.requisition!,
+          canonicalUrl: context.job.canonicalUrl,
+          jobContentHash: context.jobContentHash,
+          resumeHash: context.resumeHash,
+          auditHash: context.auditHash,
+        },
+        {
+          confirmationText: "Application received",
+          submittedAt: "2026-12-13T20:00:00.000Z",
+          receiptUrl: `${context.job.canonicalUrl}/confirmation`,
+          screenshotPath: "/private/synthetic/confirmation.png",
+        },
+      ),
     }),
     reconcile: async () => ({ status: "not_submitted" }),
   });
 
-  assert.equal(await coordinator.processNext("worker", hashes), "submitted");
+  const firstStatus = await coordinator.processNext("worker", hashes);
+  assert.equal(firstStatus, "submitted", store.listApplications()[0]?.reason);
   assert.equal(store.listApplications()[0]?.status, "submitted");
   assert.equal(store.listAttempts()[0]?.status, "submitted");
   assert.equal(store.listAttempts()[0]?.resumeHash, hashes.resumeHash);
@@ -366,22 +409,30 @@ test("malformed and duplicate receipts cannot create submitted applications", as
   const coordinator = new ApplicationCoordinator(store, {
     name: "greenhouse",
     execute: async (context) => {
-      const receipt = {
-        schemaVersion: 1 as const,
-        jobId: context.job.id,
-        profileId: context.profileId,
-        profileVersion: context.profileVersion,
-        attemptId: context.attemptId,
-        company: context.job.company,
-        role: context.job.title,
-        requisition: context.job.requisition!,
-        canonicalUrl: context.job.canonicalUrl,
-        confirmationText: "Application received",
-        submittedAt: "2026-12-13T20:00:00.000Z",
-        receiptUrl: `${context.job.canonicalUrl}/confirmation`,
-        screenshotPath: "/private/synthetic/confirmation.png",
-        ...hashes,
-      };
+      const receipt = createReceipt(
+        {
+          schemaVersion: 1,
+          jobId: context.job.id,
+          applicantId: context.applicantId,
+          profileId: context.profileId,
+          profileVersion: context.profileVersion,
+          attemptId: context.attemptId,
+          workflow: context.workflow,
+          company: context.job.company,
+          role: context.job.title,
+          requisition: context.job.requisition!,
+          canonicalUrl: context.job.canonicalUrl,
+          jobContentHash: context.jobContentHash,
+          resumeHash: context.resumeHash,
+          auditHash: context.auditHash,
+        },
+        {
+          confirmationText: "Application received",
+          submittedAt: "2026-12-13T20:00:00.000Z",
+          receiptUrl: `${context.job.canonicalUrl}/confirmation`,
+          screenshotPath: "/private/synthetic/confirmation.png",
+        },
+      );
       if (!firstReceipt) {
         firstReceipt = receipt;
         return { status: "external_confirmation" as const, receipt };
@@ -393,7 +444,8 @@ test("malformed and duplicate receipts cannot create submitted applications", as
     },
     reconcile: async () => ({ status: "not_submitted" }),
   });
-  assert.equal(await coordinator.processNext("worker", hashes), "submitted");
+  const firstStatus = await coordinator.processNext("worker", hashes);
+  assert.equal(firstStatus, "submitted", store.listApplications()[0]?.reason);
   assert.equal(
     await coordinator.processNext("worker", hashes),
     "failed_terminal",
@@ -505,6 +557,73 @@ test("stale leases become uncertain and require reconciliation before retry", as
   });
   assert.equal(await coordinator.reconcile(claim.applicationId), "queued");
   assert.equal(store.listApplications()[0]?.status, "queued");
+  store.close();
+});
+
+test("reconciliation-confirmed submission is idempotent across restart", async () => {
+  const { store } = await queuedStore();
+  const claim = store.claimAttempt({
+    worker: "worker",
+    leaseSeconds: 1,
+    now: new Date("2026-12-13T20:00:00.000Z"),
+    ...hashes,
+  })!;
+  assert.equal(store.recoverExpired(new Date("2026-12-13T20:00:02.000Z")), 1);
+  const receipt = createReceipt(
+    {
+      schemaVersion: 1,
+      jobId: claim.jobId,
+      applicantId: hashes.applicantId,
+      profileId: claim.profileId,
+      profileVersion: claim.profileVersion,
+      attemptId: claim.attemptId,
+      workflow: "greenhouse",
+      company: "Synthetic Corp",
+      role: "Synthetic Engineer",
+      requisition: "REQ-one",
+      canonicalUrl: "https://example.test/jobs/one",
+      jobContentHash: claim.jobContentHash,
+      resumeHash: hashes.resumeHash,
+      auditHash: hashes.auditHash,
+    },
+    {
+      portalStatus: "Submitted",
+      submittedAt: "2026-12-13T20:00:01.000Z",
+      receiptUrl: "https://example.test/jobs/one/status",
+      screenshotPath: "/private/synthetic/status.png",
+    },
+  );
+  let reconciliations = 0;
+  const coordinator = new ApplicationCoordinator(store, {
+    name: "greenhouse",
+    execute: async () => ({ status: "failed_terminal", reason: "unused" }),
+    reconcile: async () => {
+      reconciliations += 1;
+      return { status: "submitted", receipt };
+    },
+  });
+
+  assert.equal(await coordinator.reconcile(claim.applicationId), "submitted");
+  assert.equal(store.listApplications()[0]?.status, "submitted");
+  assert.equal(store.listAttempts()[0]?.status, "submitted");
+  assert.equal(reconciliations, 1);
+  assert.equal(await coordinator.processNext("worker", hashes), undefined);
+  assert.equal(reconciliations, 1);
+  assert.throws(
+    () => store.retryAttempt(claim.applicationId),
+    /invalid application transition/i,
+  );
+  assert.equal(
+    Number(
+      (
+        store
+          .raw()
+          .prepare("SELECT count(*) AS n FROM application_receipts")
+          .get() as { n: number }
+      ).n,
+    ),
+    1,
+  );
   store.close();
 });
 

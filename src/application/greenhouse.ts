@@ -4,6 +4,7 @@ import {
   AuthoritativeAnswers,
   MissingAuthoritativeFactError,
 } from "./answers.js";
+import { createReceipt } from "./receipts.js";
 import type {
   AtsWorkflow,
   WorkflowContext,
@@ -204,23 +205,30 @@ export class GreenhouseFixtureWorkflow implements AtsWorkflow {
         };
       return {
         status: "external_confirmation",
-        receipt: {
-          schemaVersion: 1,
-          jobId: context.job.id,
-          profileId: context.profileId,
-          profileVersion: context.profileVersion,
-          attemptId: context.attemptId,
-          company: context.job.company,
-          role: context.job.title,
-          requisition: context.job.requisition,
-          canonicalUrl: context.job.canonicalUrl,
-          confirmationText: confirmation.text,
-          submittedAt: (this.options.now?.() ?? new Date()).toISOString(),
-          receiptUrl: confirmation.url,
-          screenshotPath: this.options.screenshotPath,
-          resumeHash: this.options.resumeHash,
-          auditHash: this.options.auditHash,
-        },
+        receipt: createReceipt(
+          {
+            schemaVersion: 1,
+            jobId: context.job.id,
+            applicantId: context.applicantId,
+            profileId: context.profileId,
+            profileVersion: context.profileVersion,
+            attemptId: context.attemptId,
+            workflow: context.workflow,
+            company: context.job.company,
+            role: context.job.title,
+            requisition: context.job.requisition ?? "",
+            canonicalUrl: context.job.canonicalUrl,
+            jobContentHash: context.jobContentHash,
+            resumeHash: context.resumeHash,
+            auditHash: context.auditHash,
+          },
+          {
+            confirmationText: confirmation.text,
+            submittedAt: (this.options.now?.() ?? new Date()).toISOString(),
+            receiptUrl: confirmation.url,
+            screenshotPath: this.options.screenshotPath,
+          },
+        ),
       };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
