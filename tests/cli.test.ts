@@ -243,7 +243,9 @@ test("doctor reports model and browser readiness independently without requiring
 });
 
 test("profile migrate-v0.1 uses setup paths and requires a non-placeholder resume", async () => {
-  const root = await mkdtemp(path.join(tmpdir(), "jobscan-profile-migrate-cli-"));
+  const root = await mkdtemp(
+    path.join(tmpdir(), "jobscan-profile-migrate-cli-"),
+  );
   assert.equal(run(root, "setup", "--non-interactive").status, 0);
   await writeFile(
     path.join(root, "candidate.yaml"),

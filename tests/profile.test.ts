@@ -633,7 +633,10 @@ test("archived profiles fail closed before staging or resolving imports", async 
     /archived/,
   );
   assert.deepEqual(profiles.show("platform").facts, []);
-  assert.equal(profiles.showImport("platform", staged.id).items[0]?.status, "staged");
+  assert.equal(
+    profiles.showImport("platform", staged.id).items[0]?.status,
+    "staged",
+  );
   assert.equal(profiles.listImports("platform").length, 1);
   profiles.close();
 });
