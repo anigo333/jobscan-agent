@@ -5,7 +5,7 @@ import * as path from "node:path";
 async function files(dir: string): Promise<string[]> {
   const out: string[] = [];
   for (const e of await readdir(dir, { withFileTypes: true })) {
-    if (["node_modules", ".git", "dist"].includes(e.name)) continue;
+    if (["node_modules", ".git", ".hermes", "dist"].includes(e.name)) continue;
     const p = path.join(dir, e.name);
     if (e.isDirectory()) out.push(...(await files(p)));
     else out.push(p);

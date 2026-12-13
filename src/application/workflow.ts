@@ -1,0 +1,180 @@
+import { createHash } from "node:crypto";
+import type { NormalizedJob } from "../sources.js";
+import type { ApplicationStatus, Store } from "../store.js";
+import {
+  validateReceipt,
+  type ApplicationReceipt,
+  type ReceiptIdentity,
+} from "./receipts.js";
+
+export type WorkflowContext = Readonly<{
+  applicationId: number;
+  attemptId: string;
+  profileId: string;
+  profileVersion: number;
+  job: NormalizedJob;
+}>;
+
+type WorkflowResult =
+  | Readonly<{ status: "submitted"; receipt: unknown }>
+  | Readonly<{
+      status:
+        | "blocked_missing_fact"
+        | "automation_blocked"
+        | "failed_retryable"
+        | "failed_terminal";
+      reason: string;
+    }>
+  | Readonly<{ status: "challenge_retry"; reason: string; retry: true }>;
+
+export interface AtsWorkflow {
+  readonly name: string;
+  execute(context: WorkflowContext): Promise<WorkflowResult>;
+  reconcile(
+    context: WorkflowContext,
+  ): Promise<
+    | Readonly<{ status: "submitted"; receipt: unknown }>
+    | Readonly<{ status: "not_submitted" }>
+  >;
+}
+
+export class ApplicationCoordinator {
+  constructor(
+    readonly store: Store,
+    readonly workflow: AtsWorkflow,
+  ) {}
+
+  async processNext(
+    worker: string,
+    hashes: Readonly<{ resumeHash: string; auditHash: string }>,
+  ): Promise<ApplicationStatus | undefined> {
+    const claim = this.store.claimAttempt({
+      worker,
+      leaseSeconds: 300,
+      ...hashes,
+    });
+    if (!claim) return undefined;
+    const job = this.store.getJob(claim.jobId) as NormalizedJob;
+    const context: WorkflowContext = { ...claim, job };
+    try {
+      let result = await this.workflow.execute(context);
+      if (result.status === "challenge_retry") {
+        result = await this.workflow.execute(context);
+        if (result.status === "challenge_retry")
+          result = {
+            status: "automation_blocked",
+            reason: "challenge retry exhausted",
+          };
+      }
+      if (result.status === "submitted") {
+        const expected: ReceiptIdentity = {
+          schemaVersion: 1,
+          jobId: job.id,
+          profileId: claim.profileId,
+          profileVersion: claim.profileVersion,
+          attemptId: claim.attemptId,
+          company: job.company,
+          role: job.title,
+          requisition: job.requisition ?? "",
+          canonicalUrl: job.canonicalUrl,
+          ...hashes,
+        };
+        const receipt = validateReceipt(result.receipt, expected);
+        this.#submit(claim, receipt);
+        return "submitted";
+      }
+      this.store.finishAttempt(claim.applicationId, result.status, {
+        reason: result.reason,
+        worker,
+        attemptId: claim.attemptId,
+      });
+      return result.status;
+    } catch (error) {
+      this.store.finishAttempt(claim.applicationId, "failed_terminal", {
+        reason: error instanceof Error ? error.message : String(error),
+        worker,
+        attemptId: claim.attemptId,
+      });
+      return "failed_terminal";
+    }
+  }
+
+  #receiptHash(receipt: ApplicationReceipt) {
+    return createHash("sha256").update(JSON.stringify(receipt)).digest("hex");
+  }
+
+  #submit(
+    claim: Readonly<{
+      applicationId: number;
+      attemptId: string;
+      worker: string;
+    }>,
+    receipt: ApplicationReceipt,
+  ) {
+    this.store.recordValidatedReceipt({
+      ...claim,
+      receipt,
+      receiptHash: this.#receiptHash(receipt),
+    });
+  }
+
+  async drain(
+    worker: string,
+    hashes: Readonly<{ resumeHash: string; auditHash: string }>,
+    limit: number,
+  ) {
+    const statuses: Array<ApplicationStatus | undefined> = [];
+    for (let index = 0; index < limit; index += 1)
+      statuses.push(await this.processNext(worker, hashes));
+    return statuses;
+  }
+
+  async reconcile(applicationId: number): Promise<ApplicationStatus> {
+    const application = this.store
+      .listApplications()
+      .find((row) => row.id === applicationId);
+    const attempt = this.store
+      .listAttempts()
+      .filter((row) => row.applicationId === applicationId)
+      .at(-1);
+    if (
+      !application ||
+      !attempt ||
+      application.status !== "submission_uncertain"
+    )
+      throw new Error("application is not awaiting reconciliation");
+    const job = this.store.getJob(application.jobId) as NormalizedJob;
+    const context: WorkflowContext = {
+      applicationId,
+      attemptId: attempt.attemptId,
+      profileId: attempt.profileId,
+      profileVersion: attempt.profileVersion,
+      job,
+    };
+    const result = await this.workflow.reconcile(context);
+    if (result.status === "not_submitted") {
+      this.store.reconcileNotSubmitted(applicationId);
+      return "queued";
+    }
+    const receipt = validateReceipt(result.receipt, {
+      schemaVersion: 1,
+      jobId: job.id,
+      profileId: attempt.profileId,
+      profileVersion: attempt.profileVersion,
+      attemptId: attempt.attemptId,
+      company: job.company,
+      role: job.title,
+      requisition: job.requisition ?? "",
+      canonicalUrl: job.canonicalUrl,
+      resumeHash: attempt.resumeHash,
+      auditHash: attempt.auditHash,
+    });
+    this.store.recordReconciledReceipt({
+      applicationId,
+      attemptId: attempt.attemptId,
+      receipt,
+      receiptHash: this.#receiptHash(receipt),
+    });
+    return "submitted";
+  }
+}

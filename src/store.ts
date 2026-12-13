@@ -8,14 +8,24 @@ import type { NormalizedJob } from "./sources.js";
 export type ApplicationStatus =
   | "queued"
   | "applying"
+  | "challenge_retry"
   | "submitted"
+  | "blocked_missing_fact"
+  | "automation_blocked"
+  | "failed_retryable"
+  | "failed_terminal"
   | "needs_human"
   | "blocked"
   | "submission_uncertain";
 export const ApplicationStatusSchema = z.enum([
   "queued",
   "applying",
+  "challenge_retry",
   "submitted",
+  "blocked_missing_fact",
+  "automation_blocked",
+  "failed_retryable",
+  "failed_terminal",
   "needs_human",
   "blocked",
   "submission_uncertain",
@@ -53,6 +63,8 @@ export class Store {
 CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,provider TEXT NOT NULL,source_key TEXT NOT NULL,title TEXT NOT NULL,company TEXT NOT NULL,canonical_url TEXT NOT NULL,requisition TEXT,description TEXT NOT NULL,locations_json TEXT NOT NULL,posted_at TEXT,compensation_json TEXT,active INTEGER NOT NULL DEFAULT 1,first_seen TEXT NOT NULL,last_seen TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS evaluations(id INTEGER PRIMARY KEY,job_id TEXT NOT NULL,profile_id TEXT NOT NULL,profile_version INTEGER NOT NULL,criteria_version TEXT NOT NULL,job_content_hash TEXT NOT NULL,job_snapshot_json TEXT NOT NULL,decision TEXT NOT NULL,reasons_json TEXT NOT NULL,created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS applications(id INTEGER PRIMARY KEY,job_id TEXT NOT NULL,evaluation_id INTEGER,profile_id TEXT NOT NULL,profile_version INTEGER NOT NULL,status TEXT NOT NULL,worker TEXT,lease_until TEXT,attempt_id TEXT,attempts INTEGER NOT NULL DEFAULT 0,evidence_path TEXT,reason TEXT,override_reason TEXT,updated_at TEXT NOT NULL,submitted_at TEXT);
+CREATE TABLE IF NOT EXISTS application_attempts(attempt_id TEXT PRIMARY KEY,application_id INTEGER NOT NULL,job_id TEXT NOT NULL,profile_id TEXT NOT NULL,profile_version INTEGER NOT NULL,evaluation_id INTEGER NOT NULL,resume_hash TEXT NOT NULL,audit_hash TEXT NOT NULL,status TEXT NOT NULL,worker TEXT NOT NULL,lease_until TEXT NOT NULL,started_at TEXT NOT NULL,finished_at TEXT,reason TEXT,FOREIGN KEY(application_id) REFERENCES applications(id));
+CREATE TABLE IF NOT EXISTS application_receipts(id INTEGER PRIMARY KEY,attempt_id TEXT NOT NULL UNIQUE,application_id INTEGER NOT NULL,receipt_hash TEXT NOT NULL UNIQUE,receipt_json TEXT NOT NULL,created_at TEXT NOT NULL,FOREIGN KEY(attempt_id) REFERENCES application_attempts(attempt_id));
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,job_id TEXT,type TEXT NOT NULL,payload_json TEXT NOT NULL,created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS source_health(source_key TEXT PRIMARY KEY,provider TEXT NOT NULL,status TEXT NOT NULL,row_count INTEGER NOT NULL DEFAULT 0,latency_ms INTEGER NOT NULL DEFAULT 0,warning TEXT,last_success TEXT,updated_at TEXT NOT NULL);
 CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT,'events are immutable'); END;
@@ -90,9 +102,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS evaluations_frozen_identity_unique
 ON evaluations(job_id,profile_id,profile_version,criteria_version,job_content_hash);
 CREATE UNIQUE INDEX IF NOT EXISTS applications_evaluation_unique
 ON applications(evaluation_id) WHERE evaluation_id IS NOT NULL;
+CREATE TRIGGER IF NOT EXISTS applications_submitted_requires_receipt BEFORE UPDATE OF status ON applications WHEN NEW.status='submitted' AND (OLD.status!='applying' OR EXISTS(SELECT 1 FROM application_attempts a WHERE a.application_id=NEW.id AND a.attempt_id=(SELECT attempt_id FROM applications WHERE id=NEW.id))) AND NOT EXISTS(SELECT 1 FROM application_receipts r WHERE r.application_id=NEW.id AND r.attempt_id=(SELECT attempt_id FROM applications WHERE id=NEW.id)) BEGIN SELECT RAISE(ABORT,'submitted requires validated receipt'); END;
+CREATE TRIGGER IF NOT EXISTS attempts_no_delete BEFORE DELETE ON application_attempts BEGIN SELECT RAISE(ABORT,'application attempts are immutable history'); END;
+CREATE TRIGGER IF NOT EXISTS receipts_no_update BEFORE UPDATE ON application_receipts BEGIN SELECT RAISE(ABORT,'application receipts are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS receipts_no_delete BEFORE DELETE ON application_receipts BEGIN SELECT RAISE(ABORT,'application receipts are immutable'); END;
 CREATE TRIGGER IF NOT EXISTS evaluations_no_update BEFORE UPDATE ON evaluations BEGIN SELECT RAISE(ABORT,'evaluations are immutable'); END;
 CREATE TRIGGER IF NOT EXISTS evaluations_no_delete BEFORE DELETE ON evaluations BEGIN SELECT RAISE(ABORT,'evaluations are immutable'); END;
-PRAGMA user_version=4;
+PRAGMA user_version=5;
 `);
   }
   private migrateLegacyEvaluations() {
@@ -243,8 +259,23 @@ DROP TABLE applications_v01;`);
     if (!row) throw new Error("application not found");
     const allowed: Record<ApplicationStatus, ApplicationStatus[]> = {
       queued: ["applying"],
-      applying: ["submitted", "needs_human", "blocked", "submission_uncertain"],
+      applying: [
+        "challenge_retry",
+        "submitted",
+        "blocked_missing_fact",
+        "automation_blocked",
+        "failed_retryable",
+        "failed_terminal",
+        "needs_human",
+        "blocked",
+        "submission_uncertain",
+      ],
+      challenge_retry: ["applying", "automation_blocked"],
       submitted: [],
+      blocked_missing_fact: ["queued"],
+      automation_blocked: ["queued"],
+      failed_retryable: ["queued"],
+      failed_terminal: [],
       needs_human: ["queued"],
       blocked: ["queued"],
       submission_uncertain: ["queued"],
@@ -516,6 +547,79 @@ DROP TABLE applications_v01;`);
       throw e;
     }
   }
+  claimAttempt(input: {
+    worker: string;
+    leaseSeconds: number;
+    resumeHash: string;
+    auditHash: string;
+    now?: Date;
+  }) {
+    if (!/^[a-f0-9]{64}$/.test(input.resumeHash))
+      throw new Error("invalid resume hash");
+    if (!/^[a-f0-9]{64}$/.test(input.auditHash))
+      throw new Error("invalid audit hash");
+    const now = input.now ?? new Date();
+    const until = new Date(
+      now.getTime() + input.leaseSeconds * 1000,
+    ).toISOString();
+    const attemptId = randomUUID();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const row = this.db
+        .prepare(
+          "SELECT id,job_id,evaluation_id,profile_id,profile_version FROM applications WHERE status='queued' ORDER BY updated_at,id LIMIT 1",
+        )
+        .get() as any;
+      if (!row) {
+        this.db.exec("COMMIT");
+        return undefined;
+      }
+      const updated = this.db
+        .prepare(
+          "UPDATE applications SET status='applying',worker=?,lease_until=?,attempt_id=?,attempts=attempts+1,updated_at=? WHERE id=? AND status='queued'",
+        )
+        .run(input.worker, until, attemptId, this.now(now), row.id);
+      if (!updated.changes) throw new Error("application claim changed");
+      this.db
+        .prepare(
+          "INSERT INTO application_attempts VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        )
+        .run(
+          attemptId,
+          row.id,
+          row.job_id,
+          row.profile_id,
+          row.profile_version,
+          row.evaluation_id,
+          input.resumeHash,
+          input.auditHash,
+          "applying",
+          input.worker,
+          until,
+          this.now(now),
+          null,
+          null,
+        );
+      this.event(row.job_id, "application.claimed", {
+        worker: input.worker,
+        until,
+        attemptId,
+      });
+      this.db.exec("COMMIT");
+      return {
+        applicationId: Number(row.id),
+        jobId: String(row.job_id),
+        profileId: String(row.profile_id),
+        profileVersion: Number(row.profile_version),
+        worker: input.worker,
+        leaseUntil: until,
+        attemptId,
+      };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
   heartbeat(
     applicationId: number,
     worker: string,
@@ -537,6 +641,11 @@ DROP TABLE applications_v01;`);
         this.now(now),
       );
     if (!x.changes) throw new Error("active lease not found");
+    this.db
+      .prepare(
+        "UPDATE application_attempts SET lease_until=? WHERE attempt_id=? AND worker=? AND status='applying'",
+      )
+      .run(until, attemptId, worker);
     const application = this.db
       .prepare("SELECT job_id FROM applications WHERE id=?")
       .get(applicationId) as { job_id: string };
@@ -619,6 +728,149 @@ DROP TABLE applications_v01;`);
       throw error;
     }
   }
+  finishAttempt(
+    applicationId: number,
+    status: Exclude<ApplicationStatus, "queued" | "applying" | "submitted">,
+    o: { reason?: string; worker: string; attemptId: string },
+    now = new Date(),
+  ) {
+    this.finish(applicationId, status, o, now);
+    this.db
+      .prepare(
+        "UPDATE application_attempts SET status=?,finished_at=?,reason=? WHERE attempt_id=? AND worker=? AND status='applying'",
+      )
+      .run(status, this.now(now), o.reason ?? null, o.attemptId, o.worker);
+  }
+  recordValidatedReceipt(input: {
+    applicationId: number;
+    attemptId: string;
+    worker: string;
+    receipt: unknown;
+    receiptHash: string;
+    now?: Date;
+  }) {
+    const now = input.now ?? new Date();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const row = this.assertApplicationTransition(
+        input.applicationId,
+        "submitted",
+        input.worker,
+        input.attemptId,
+        now,
+      );
+      this.db
+        .prepare(
+          "INSERT INTO application_receipts(attempt_id,application_id,receipt_hash,receipt_json,created_at) VALUES(?,?,?,?,?)",
+        )
+        .run(
+          input.attemptId,
+          input.applicationId,
+          input.receiptHash,
+          JSON.stringify(input.receipt),
+          this.now(now),
+        );
+      const updated = this.db
+        .prepare(
+          "UPDATE applications SET status='submitted',lease_until=NULL,worker=NULL,updated_at=?,submitted_at=? WHERE id=? AND status='applying' AND worker=? AND attempt_id=? AND lease_until>?",
+        )
+        .run(
+          this.now(now),
+          this.now(now),
+          input.applicationId,
+          input.worker,
+          input.attemptId,
+          this.now(now),
+        );
+      if (!updated.changes) throw new Error("active application lease changed");
+      this.db
+        .prepare(
+          "UPDATE application_attempts SET status='submitted',finished_at=? WHERE attempt_id=? AND status='applying'",
+        )
+        .run(this.now(now), input.attemptId);
+      this.event(row.job_id, "application.submitted", {
+        applicationId: input.applicationId,
+        attemptId: input.attemptId,
+        receiptHash: input.receiptHash,
+      });
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+  recordReconciledReceipt(input: {
+    applicationId: number;
+    attemptId: string;
+    receipt: unknown;
+    receiptHash: string;
+    now?: Date;
+  }) {
+    const now = input.now ?? new Date();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const application = this.db
+        .prepare("SELECT job_id,status FROM applications WHERE id=?")
+        .get(input.applicationId) as
+        { job_id: string; status: string } | undefined;
+      const attempt = this.db
+        .prepare(
+          "SELECT status FROM application_attempts WHERE attempt_id=? AND application_id=?",
+        )
+        .get(input.attemptId, input.applicationId) as
+        { status: string } | undefined;
+      if (
+        application?.status !== "submission_uncertain" ||
+        attempt?.status !== "submission_uncertain"
+      )
+        throw new Error("receipt is not for an uncertain attempt");
+      this.db
+        .prepare(
+          "INSERT INTO application_receipts(attempt_id,application_id,receipt_hash,receipt_json,created_at) VALUES(?,?,?,?,?)",
+        )
+        .run(
+          input.attemptId,
+          input.applicationId,
+          input.receiptHash,
+          JSON.stringify(input.receipt),
+          this.now(now),
+        );
+      this.db
+        .prepare(
+          "UPDATE applications SET status='submitted',reason=NULL,updated_at=?,submitted_at=? WHERE id=? AND status='submission_uncertain'",
+        )
+        .run(this.now(now), this.now(now), input.applicationId);
+      this.db
+        .prepare(
+          "UPDATE application_attempts SET status='submitted',finished_at=?,reason=NULL WHERE attempt_id=? AND status='submission_uncertain'",
+        )
+        .run(this.now(now), input.attemptId);
+      this.event(application.job_id, "application.reconciled_submitted", {
+        applicationId: input.applicationId,
+        attemptId: input.attemptId,
+        receiptHash: input.receiptHash,
+      });
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+  reconcileNotSubmitted(applicationId: number) {
+    const row = this.db
+      .prepare("SELECT job_id,status FROM applications WHERE id=?")
+      .get(applicationId) as { job_id: string; status: string } | undefined;
+    if (!row || row.status !== "submission_uncertain")
+      throw new Error("application is not awaiting reconciliation");
+    this.db
+      .prepare(
+        "UPDATE applications SET status='queued',attempt_id=NULL,reason=NULL,updated_at=? WHERE id=? AND status='submission_uncertain'",
+      )
+      .run(this.now(), applicationId);
+    this.event(row.job_id, "application.reconciled_not_submitted", {
+      applicationId,
+    });
+  }
   recoverExpired(now = new Date()) {
     const rows = this.db
       .prepare(
@@ -641,7 +893,16 @@ DROP TABLE applications_v01;`);
             row.attempt_id,
             now.toISOString(),
           );
-        if (result.changes)
+        if (result.changes) {
+          this.db
+            .prepare(
+              "UPDATE application_attempts SET status='submission_uncertain',finished_at=?,reason=? WHERE attempt_id=? AND status='applying'",
+            )
+            .run(
+              this.now(recoveryTime),
+              "worker lease expired without terminal callback",
+              row.attempt_id,
+            );
           this.event(
             row.job_id,
             "application.submission_uncertain",
@@ -651,6 +912,7 @@ DROP TABLE applications_v01;`);
             },
             recoveryTime,
           );
+        }
         this.db.exec("COMMIT");
       } catch (error) {
         this.db.exec("ROLLBACK");
@@ -659,6 +921,16 @@ DROP TABLE applications_v01;`);
     }
     return rows.length;
   }
+  retryAttempt(applicationId: number) {
+    const current = this.db
+      .prepare("SELECT status FROM applications WHERE id=?")
+      .get(applicationId) as { status: ApplicationStatus } | undefined;
+    if (current?.status === "submission_uncertain")
+      throw new Error(
+        "submission uncertain requires reconciliation before retry",
+      );
+    return this.retry(applicationId);
+  }
   retry(applicationId: number) {
     const application = this.assertApplicationTransition(
       applicationId,
@@ -666,7 +938,7 @@ DROP TABLE applications_v01;`);
     );
     const result = this.db
       .prepare(
-        "UPDATE applications SET status='queued',worker=NULL,lease_until=NULL,reason=NULL,updated_at=? WHERE id=? AND status IN ('blocked','needs_human','submission_uncertain')",
+        "UPDATE applications SET status='queued',worker=NULL,lease_until=NULL,attempt_id=NULL,reason=NULL,updated_at=? WHERE id=? AND status IN ('blocked','needs_human','submission_uncertain','blocked_missing_fact','automation_blocked','failed_retryable')",
       )
       .run(this.now(), applicationId);
     if (!result.changes) throw new Error("application was not retryable");
@@ -685,6 +957,30 @@ DROP TABLE applications_v01;`);
         "SELECT id,job_id as jobId,evaluation_id as evaluationId,profile_id as profileId,profile_version as profileVersion,status,worker,lease_until as leaseUntil,attempts,evidence_path as evidencePath,reason,override_reason as overrideReason,updated_at as updatedAt FROM applications ORDER BY id",
       )
       .all() as any[];
+  }
+  listAttempts() {
+    return (
+      this.db
+        .prepare(
+          "SELECT attempt_id,application_id,job_id,profile_id,profile_version,evaluation_id,resume_hash,audit_hash,status,worker,lease_until,started_at,finished_at,reason FROM application_attempts ORDER BY started_at,attempt_id",
+        )
+        .all() as any[]
+    ).map((row) => ({
+      attemptId: row.attempt_id,
+      applicationId: Number(row.application_id),
+      jobId: row.job_id,
+      profileId: row.profile_id,
+      profileVersion: Number(row.profile_version),
+      evaluationId: Number(row.evaluation_id),
+      resumeHash: row.resume_hash,
+      auditHash: row.audit_hash,
+      status: row.status,
+      worker: row.worker,
+      leaseUntil: row.lease_until,
+      startedAt: row.started_at,
+      finishedAt: row.finished_at,
+      reason: row.reason,
+    }));
   }
   listEvaluations() {
     return (

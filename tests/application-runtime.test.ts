@@ -1,0 +1,237 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import * as path from "node:path";
+import {
+  AuthoritativeAnswers,
+  MissingAuthoritativeFactError,
+} from "../src/application/answers.js";
+import { validateReceipt } from "../src/application/receipts.js";
+import { ApplicationCoordinator } from "../src/application/workflow.js";
+import { Store } from "../src/store.js";
+import type { NormalizedJob } from "../src/sources.js";
+
+test("authoritative answers block missing facts and ground narratives in evidence ids", () => {
+  const answers = new AuthoritativeAnswers({
+    facts: { work_authorized_us: true },
+    evidence: {
+      leadership: {
+        id: "ev-leadership",
+        text: "Led a synthetic platform team.",
+      },
+    },
+  });
+
+  assert.equal(answers.fact("work_authorized_us"), true);
+  assert.throws(
+    () => answers.fact("requires_sponsorship"),
+    MissingAuthoritativeFactError,
+  );
+  assert.deepEqual(answers.narrative(["ev-leadership"]), {
+    text: "Led a synthetic platform team.",
+    evidenceIds: ["ev-leadership"],
+  });
+  assert.throws(() => answers.narrative(["missing-evidence"]), /evidence/i);
+});
+
+test("receipt validation requires exact identities, hashes, and external confirmation", () => {
+  const expected = {
+    schemaVersion: 1 as const,
+    jobId: "greenhouse:synthetic:1",
+    profileId: "synthetic-profile",
+    profileVersion: 3,
+    attemptId: "00000000-0000-4000-8000-000000000001",
+    company: "Synthetic Corp",
+    role: "Synthetic Engineer",
+    requisition: "SYN-1",
+    canonicalUrl: "https://example.test/jobs/1",
+    resumeHash: "a".repeat(64),
+    auditHash: "b".repeat(64),
+  };
+  const valid = {
+    ...expected,
+    confirmationText: "Application received",
+    submittedAt: "2026-12-13T20:00:00.000Z",
+    receiptUrl: "https://example.test/jobs/1/confirmation",
+    screenshotPath: "/private/synthetic/confirmation.png",
+  };
+
+  assert.deepEqual(validateReceipt(valid, expected), valid);
+  assert.throws(
+    () => validateReceipt({ ...valid, resumeHash: "c".repeat(64) }, expected),
+    /resumeHash.*match/i,
+  );
+  assert.throws(
+    () =>
+      validateReceipt(
+        { ...valid, confirmationText: undefined, portalStatus: undefined },
+        expected,
+      ),
+    /external confirmation/i,
+  );
+});
+
+const syntheticJob = (id: string): NormalizedJob => ({
+  id,
+  provider: "greenhouse",
+  sourceKey: "synthetic",
+  title: "Synthetic Engineer",
+  company: "Synthetic Corp",
+  canonicalUrl: `https://example.test/jobs/${id}`,
+  requisition: `REQ-${id}`,
+  description: "Synthetic fixture only.",
+  locations: [{ country: "US", remote: true }],
+});
+
+async function queuedStore(ids = ["one"]) {
+  const root = await mkdtemp(path.join(tmpdir(), "jobscan-application-"));
+  const store = new Store(path.join(root, "jobscan.db"));
+  for (const id of ids) {
+    const job = syntheticJob(id);
+    store.upsertJob(job);
+    const evaluation = store.recordEvaluation({
+      job,
+      profileId: "synthetic-profile",
+      profileVersion: 3,
+      criteriaVersion: "criteria-v1",
+      jobContentHash: id.padEnd(64, "0").slice(0, 64),
+      decision: "eligible",
+      reasons: [],
+    });
+    store.queueEvaluation(evaluation.id);
+  }
+  return { store };
+}
+
+const hashes = { resumeHash: "a".repeat(64), auditHash: "b".repeat(64) };
+
+test("attempts persist exact bindings and only validated workflow receipts can submit", async () => {
+  const { store } = await queuedStore(["one", "two"]);
+  const coordinator = new ApplicationCoordinator(store, {
+    name: "greenhouse",
+    execute: async (context) => ({
+      status: "submitted",
+      receipt: {
+        schemaVersion: 1,
+        jobId: context.job.id,
+        profileId: context.profileId,
+        profileVersion: context.profileVersion,
+        attemptId: context.attemptId,
+        company: context.job.company,
+        role: context.job.title,
+        requisition: context.job.requisition!,
+        canonicalUrl: context.job.canonicalUrl,
+        confirmationText: "Application received",
+        submittedAt: "2026-12-13T20:00:00.000Z",
+        receiptUrl: `${context.job.canonicalUrl}/confirmation`,
+        screenshotPath: "/private/synthetic/confirmation.png",
+        ...hashes,
+      },
+    }),
+    reconcile: async () => ({ status: "not_submitted" }),
+  });
+
+  assert.equal(await coordinator.processNext("worker", hashes), "submitted");
+  assert.equal(store.listApplications()[0]?.status, "submitted");
+  assert.equal(store.listAttempts()[0]?.status, "submitted");
+  assert.equal(store.listAttempts()[0]?.resumeHash, hashes.resumeHash);
+  assert.throws(
+    () =>
+      store
+        .raw()
+        .prepare(
+          "UPDATE applications SET status='submitted' WHERE status='queued'",
+        )
+        .run(),
+    /submitted.*receipt/i,
+  );
+  store.close();
+});
+
+test("malformed and duplicate receipts cannot create submitted applications", async () => {
+  const { store } = await queuedStore(["one", "two"]);
+  let firstReceipt: unknown;
+  const coordinator = new ApplicationCoordinator(store, {
+    name: "greenhouse",
+    execute: async (context) => {
+      const receipt = {
+        schemaVersion: 1 as const,
+        jobId: context.job.id,
+        profileId: context.profileId,
+        profileVersion: context.profileVersion,
+        attemptId: context.attemptId,
+        company: context.job.company,
+        role: context.job.title,
+        requisition: context.job.requisition!,
+        canonicalUrl: context.job.canonicalUrl,
+        confirmationText: "Application received",
+        submittedAt: "2026-12-13T20:00:00.000Z",
+        receiptUrl: `${context.job.canonicalUrl}/confirmation`,
+        screenshotPath: "/private/synthetic/confirmation.png",
+        ...hashes,
+      };
+      if (!firstReceipt) {
+        firstReceipt = receipt;
+        return { status: "submitted" as const, receipt };
+      }
+      return { status: "submitted" as const, receipt: firstReceipt };
+    },
+    reconcile: async () => ({ status: "not_submitted" }),
+  });
+  assert.equal(await coordinator.processNext("worker", hashes), "submitted");
+  assert.equal(
+    await coordinator.processNext("worker", hashes),
+    "failed_terminal",
+  );
+  assert.deepEqual(
+    store.listApplications().map((row) => row.status),
+    ["submitted", "failed_terminal"],
+  );
+  store.close();
+});
+
+test("missing facts and exhausted challenges block one item while queue continues", async () => {
+  const { store } = await queuedStore(["one", "two", "three"]);
+  let call = 0;
+  const coordinator = new ApplicationCoordinator(store, {
+    name: "greenhouse",
+    execute: async () => {
+      call += 1;
+      if (call === 1)
+        return { status: "blocked_missing_fact", reason: "missing fact" };
+      if (call === 2)
+        return { status: "challenge_retry", reason: "captcha", retry: true };
+      return { status: "automation_blocked", reason: "challenge exhausted" };
+    },
+    reconcile: async () => ({ status: "not_submitted" }),
+  });
+  assert.deepEqual(await coordinator.drain("worker", hashes, 2), [
+    "blocked_missing_fact",
+    "automation_blocked",
+  ]);
+  assert.equal(call, 3);
+  assert.equal(store.listApplications()[2]?.status, "queued");
+  store.close();
+});
+
+test("timeouts and stale leases become uncertain and require reconciliation before retry", async () => {
+  const { store } = await queuedStore();
+  const claim = store.claimAttempt({
+    worker: "worker",
+    leaseSeconds: 1,
+    now: new Date("2026-12-13T20:00:00.000Z"),
+    ...hashes,
+  })!;
+  assert.equal(store.recoverExpired(new Date("2026-12-13T20:00:02.000Z")), 1);
+  assert.throws(() => store.retryAttempt(claim.applicationId), /reconcil/i);
+
+  const coordinator = new ApplicationCoordinator(store, {
+    name: "greenhouse",
+    execute: async () => ({ status: "failed_terminal", reason: "unused" }),
+    reconcile: async () => ({ status: "not_submitted" }),
+  });
+  assert.equal(await coordinator.reconcile(claim.applicationId), "queued");
+  assert.equal(store.listApplications()[0]?.status, "queued");
+  store.close();
+});
