@@ -79,7 +79,9 @@ test("loopback service authenticates state and CSRF-protects explicit onboarding
 
     assert.equal((await fetch(`${origin}/api/state`)).status, 401);
     const headers = { authorization: "Bearer synthetic-auth-token" };
-    const session = await json(await fetch(`${origin}/api/session`, { headers }));
+    const session = await json(
+      await fetch(`${origin}/api/session`, { headers }),
+    );
     assert.ok(session.csrfToken);
 
     const state = await json(await fetch(`${origin}/api/state`, { headers }));
@@ -92,7 +94,10 @@ test("loopback service authenticates state and CSRF-protects explicit onboarding
     assert.ok(state.controls.backup.scopes.includes("database"));
     assert.ok(state.controls.deletion.scopes.includes("generated-artifacts"));
 
-    const body = JSON.stringify({ slug: "platform", targetRole: "Platform Director" });
+    const body = JSON.stringify({
+      slug: "platform",
+      targetRole: "Platform Director",
+    });
     assert.equal(
       (
         await fetch(`${origin}/api/profiles`, {
@@ -103,7 +108,11 @@ test("loopback service authenticates state and CSRF-protects explicit onboarding
       ).status,
       401,
     );
-    assert.equal((await json(await fetch(`${origin}/api/state`, { headers }))).profiles.length, 0);
+    assert.equal(
+      (await json(await fetch(`${origin}/api/state`, { headers }))).profiles
+        .length,
+      0,
+    );
     assert.equal(
       (
         await fetch(`${origin}/api/profiles`, {
@@ -114,7 +123,11 @@ test("loopback service authenticates state and CSRF-protects explicit onboarding
       ).status,
       403,
     );
-    assert.equal((await json(await fetch(`${origin}/api/state`, { headers }))).profiles.length, 0);
+    assert.equal(
+      (await json(await fetch(`${origin}/api/state`, { headers }))).profiles
+        .length,
+      0,
+    );
     const mutationHeaders = {
       ...headers,
       "content-type": "application/json",
@@ -146,11 +159,14 @@ test("loopback service authenticates state and CSRF-protects explicit onboarding
       201,
     );
 
-    const enableWithoutConfirmation = await fetch(`${origin}/api/settings/application`, {
-      method: "PUT",
-      headers: mutationHeaders,
-      body: JSON.stringify({ enabled: true }),
-    });
+    const enableWithoutConfirmation = await fetch(
+      `${origin}/api/settings/application`,
+      {
+        method: "PUT",
+        headers: mutationHeaders,
+        body: JSON.stringify({ enabled: true }),
+      },
+    );
     assert.equal(enableWithoutConfirmation.status, 400);
     assert.equal((await loadConfig(root)).application.enabled, false);
     assert.equal(
@@ -158,7 +174,10 @@ test("loopback service authenticates state and CSRF-protects explicit onboarding
         await fetch(`${origin}/api/settings/application`, {
           method: "PUT",
           headers: mutationHeaders,
-          body: JSON.stringify({ enabled: true, confirmation: "ENABLE APPLICATIONS" }),
+          body: JSON.stringify({
+            enabled: true,
+            confirmation: "ENABLE APPLICATIONS",
+          }),
         })
       ).status,
       200,
@@ -188,7 +207,11 @@ test("loopback service authenticates state and CSRF-protects explicit onboarding
     assert.equal(backup.scope, "database");
     assert.equal((await stat(backup.path as string)).mode & 0o777, 0o600);
 
-    for (const relative of ["resumes/profile/master/1/resume.md", "applications/job/attempt/audit.json", "browser/sessions/session.json"]) {
+    for (const relative of [
+      "resumes/profile/master/1/resume.md",
+      "applications/job/attempt/audit.json",
+      "browser/sessions/session.json",
+    ]) {
       const artifact = path.join(root, relative);
       await mkdir(path.dirname(artifact), { recursive: true });
       await writeFile(artifact, "synthetic private artifact");
@@ -197,7 +220,10 @@ test("loopback service authenticates state and CSRF-protects explicit onboarding
       await fetch(`${origin}/api/control/delete`, {
         method: "POST",
         headers: mutationHeaders,
-        body: JSON.stringify({ scope: "generated-artifacts", confirmation: "DELETE" }),
+        body: JSON.stringify({
+          scope: "generated-artifacts",
+          confirmation: "DELETE",
+        }),
       }),
     );
     assert.equal(deletion.deleted, "generated-artifacts");
@@ -215,7 +241,8 @@ test("loopback service authenticates state and CSRF-protects explicit onboarding
       "Scan reasons",
       "Queue, attempts, blockers &amp; receipts",
       "Settings &amp; controls",
-    ]) assert.match(html, new RegExp(label));
+    ])
+      assert.match(html, new RegExp(label));
     assert.match(html, /id="fact"/);
     assert.match(html, /name="profileSlug"/);
     assert.match(html, /id="delete"/);
@@ -226,7 +253,10 @@ test("loopback service authenticates state and CSRF-protects explicit onboarding
     assert.match(appScript, /api\/control\/delete/);
 
     const combinedLogs = logs.join("\n");
-    assert.doesNotMatch(combinedLogs, /Sensitive Synthetic Name|synthetic-auth-token|ENABLE APPLICATIONS/);
+    assert.doesNotMatch(
+      combinedLogs,
+      /Sensitive Synthetic Name|synthetic-auth-token|ENABLE APPLICATIONS/,
+    );
     assert.match(combinedLogs, /api\/profiles/);
   } finally {
     await service.close();

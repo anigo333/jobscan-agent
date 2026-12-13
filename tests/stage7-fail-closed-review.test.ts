@@ -62,7 +62,9 @@ test("direct SQLite cannot make an uncertain application retryable before reconc
 });
 
 test("direct SQLite cannot insert forged receipt evidence", async () => {
-  const root = await mkdtemp(path.join(tmpdir(), "jobscan-stage7-receipt-review-"));
+  const root = await mkdtemp(
+    path.join(tmpdir(), "jobscan-stage7-receipt-review-"),
+  );
   const store = new Store(path.join(root, "jobscan.db"));
   store.upsertJob(job);
   const evaluation = store.recordEvaluation({

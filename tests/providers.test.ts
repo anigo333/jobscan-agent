@@ -15,9 +15,7 @@ const request: ModelRequest = {
     {
       role: "assistant",
       content: "working",
-      toolCalls: [
-        { id: "call-0", name: "inspect", input: { page: 0 } },
-      ],
+      toolCalls: [{ id: "call-0", name: "inspect", input: { page: 0 } }],
     },
     { role: "tool", toolCallId: "call-0", content: '{"ok":true}' },
   ],
@@ -225,7 +223,10 @@ test("provider adapters reject HTTP failures and malformed tool arguments", asyn
       apiKey: "key",
       fetch: fixture.fetcher,
     });
-    await assert.rejects(provider.complete(request), /Malformed Anthropic response/);
+    await assert.rejects(
+      provider.complete(request),
+      /Malformed Anthropic response/,
+    );
   });
   await t.test("malformed Gemini body", async () => {
     const fixture = injected({ candidates: [], usageMetadata: {} });
@@ -235,6 +236,9 @@ test("provider adapters reject HTTP failures and malformed tool arguments", asyn
       apiKey: "key",
       fetch: fixture.fetcher,
     });
-    await assert.rejects(provider.complete(request), /Malformed Gemini response/);
+    await assert.rejects(
+      provider.complete(request),
+      /Malformed Gemini response/,
+    );
   });
 });

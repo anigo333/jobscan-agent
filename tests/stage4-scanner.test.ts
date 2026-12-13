@@ -255,8 +255,9 @@ test("overridden application lineages have independent lease and retry lifecycle
   assert.equal(store.recoverExpired(new Date("2020-01-01T00:00:02Z")), 1);
   assert.throws(() => store.retry(firstB.applicationId), /reconcil/i);
   assert.equal(
-    store.listApplications().find((application) => application.id === profileB!.id)
-      ?.status,
+    store
+      .listApplications()
+      .find((application) => application.id === profileB!.id)?.status,
     "submission_uncertain",
   );
 

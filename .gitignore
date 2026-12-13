@@ -8,5 +8,7 @@ coverage/
 *.tgz
 .DS_Store
 .hermes/
+.pytest_cache/
+.review-tmp/
 __pycache__/
 *.py[cod]

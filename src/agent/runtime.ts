@@ -228,7 +228,10 @@ export class AgentRuntime {
       for (const call of response.toolCalls) {
         const tool = this.#tools.get(call.name);
         if (!tool)
-          throw this.#error("unknown_tool", `Unknown tool: ${String(call.name)}`);
+          throw this.#error(
+            "unknown_tool",
+            `Unknown tool: ${String(call.name)}`,
+          );
         this.#checkCancelled(options.signal);
         try {
           const result = await tool.execute(

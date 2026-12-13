@@ -13,7 +13,9 @@ await initHome(root);
 const profiles = new ProfileStore(root);
 profiles.create("review", "Synthetic Review Director");
 const importPath = path.join(root, "synthetic-import.yaml");
-await writeFile(importPath, `synthetic: true
+await writeFile(
+  importPath,
+  `synthetic: true
 facts:
   - id: accept-name
     field: identity.name
@@ -24,7 +26,8 @@ facts:
   - id: reject-note
     field: profile.note
     value: Synthetic rejected note
-`);
+`,
+);
 const stagedImport = await profiles.stageImport("review", importPath);
 profiles.close();
 const store = new Store(path.join(root, "jobscan.db"));
@@ -78,7 +81,9 @@ const receiptEvaluation = store.recordEvaluation({
   criteriaVersion: "criteria-stage8-browser",
   jobContentHash: "e".repeat(64),
   decision: "eligible",
-  reasons: [{ code: "TITLE_INCLUDED", message: "Synthetic receipt title matched" }],
+  reasons: [
+    { code: "TITLE_INCLUDED", message: "Synthetic receipt title matched" },
+  ],
 });
 store.queueEvaluation(receiptEvaluation.id);
 const receiptClaim = store.claimAttempt({
@@ -90,28 +95,33 @@ const receiptClaim = store.claimAttempt({
   auditHash: "a".repeat(64),
 });
 if (!receiptClaim) throw new Error("synthetic receipt attempt was not claimed");
-const receipt = createReceipt({
-  schemaVersion: 1,
-  jobId: receiptJob.id,
-  applicantId: "synthetic-browser-applicant",
-  profileId: "synthetic-profile",
-  profileVersion: 1,
-  attemptId: receiptClaim.attemptId,
-  workflow: "greenhouse",
-  company: receiptJob.company,
-  role: receiptJob.title,
-  requisition: receiptJob.requisition,
-  canonicalUrl: receiptJob.canonicalUrl,
-  jobContentHash: "e".repeat(64),
-  resumeHash: "f".repeat(64),
-  auditHash: "a".repeat(64),
-}, {
-  confirmationText: "synthetic validated receipt",
-  submittedAt: "2026-12-13T20:00:00.000Z",
-  receiptUrl: `${receiptJob.canonicalUrl}/confirmation`,
-  screenshotPath: "/synthetic/receipt.png",
-});
-const receiptHash = createHash("sha256").update(JSON.stringify(receipt)).digest("hex");
+const receipt = createReceipt(
+  {
+    schemaVersion: 1,
+    jobId: receiptJob.id,
+    applicantId: "synthetic-browser-applicant",
+    profileId: "synthetic-profile",
+    profileVersion: 1,
+    attemptId: receiptClaim.attemptId,
+    workflow: "greenhouse",
+    company: receiptJob.company,
+    role: receiptJob.title,
+    requisition: receiptJob.requisition,
+    canonicalUrl: receiptJob.canonicalUrl,
+    jobContentHash: "e".repeat(64),
+    resumeHash: "f".repeat(64),
+    auditHash: "a".repeat(64),
+  },
+  {
+    confirmationText: "synthetic validated receipt",
+    submittedAt: "2026-12-13T20:00:00.000Z",
+    receiptUrl: `${receiptJob.canonicalUrl}/confirmation`,
+    screenshotPath: "/synthetic/receipt.png",
+  },
+);
+const receiptHash = createHash("sha256")
+  .update(JSON.stringify(receipt))
+  .digest("hex");
 store.recordValidatedReceipt({ ...receiptClaim, receipt, receiptHash });
 const queuedJob = {
   ...job,
@@ -127,7 +137,9 @@ const queuedEvaluation = store.recordEvaluation({
   criteriaVersion: "criteria-stage8-browser",
   jobContentHash: "1".repeat(64),
   decision: "eligible",
-  reasons: [{ code: "TITLE_INCLUDED", message: "Synthetic queued title matched" }],
+  reasons: [
+    { code: "TITLE_INCLUDED", message: "Synthetic queued title matched" },
+  ],
 });
 store.queueEvaluation(queuedEvaluation.id);
 store.close();
@@ -141,13 +153,15 @@ const service = await startLocalServer(root, {
     sources: { ready: false, detail: "no synthetic source connected" },
   }),
 });
-console.log(JSON.stringify({
-  origin: `http://${service.host}:${service.port}`,
-  token: service.authToken,
-  root,
-  receiptHash,
-  importId: stagedImport.id,
-}));
+console.log(
+  JSON.stringify({
+    origin: `http://${service.host}:${service.port}`,
+    token: service.authToken,
+    root,
+    receiptHash,
+    importId: stagedImport.id,
+  }),
+);
 
 const shutdown = () => void service.close().then(() => process.exit(0));
 process.once("SIGINT", shutdown);

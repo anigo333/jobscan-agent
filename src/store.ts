@@ -65,9 +65,8 @@ export class Store {
     }
     mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(file);
-    this.db.function(
-      "jobscan_reconciliation_write_authorized",
-      () => (this.reconciliationWriteAuthorized ? 1 : 0),
+    this.db.function("jobscan_reconciliation_write_authorized", () =>
+      this.reconciliationWriteAuthorized ? 1 : 0,
     );
     this.db.function("jobscan_receipt_write_authorized", () =>
       this.receiptWriteAuthorized ? 1 : 0,
@@ -1097,7 +1096,8 @@ DROP TABLE applications_v01;`);
     }
   }
   recordUnresolvedReconciliation(applicationId: number, reason: string) {
-    if (!reason.trim()) throw new Error("unresolved reconciliation needs a reason");
+    if (!reason.trim())
+      throw new Error("unresolved reconciliation needs a reason");
     const row = this.db
       .prepare("SELECT job_id,status FROM applications WHERE id=?")
       .get(applicationId) as { job_id: string; status: string } | undefined;

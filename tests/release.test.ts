@@ -6,6 +6,7 @@ test("standalone release ships a non-root Compose control plane without Hermes",
   const compose = await readFile("compose.yaml", "utf8");
   const dockerfile = await readFile("Dockerfile", "utf8");
   const readme = await readFile("README.md", "utf8");
+  const architecture = await readFile("docs/ARCHITECTURE.md", "utf8");
   assert.match(compose, /127\.0\.0\.1:3210:3210/);
   assert.match(compose, /application.*enabled.*false/is);
   assert.match(compose, /healthcheck:/);
@@ -14,4 +15,6 @@ test("standalone release ships a non-root Compose control plane without Hermes",
   assert.match(readme, /Hermes is not required/i);
   assert.match(readme, /fixture-tested/i);
   assert.match(readme, /not production-ready/i);
+  assert.doesNotMatch(architecture, /→ Hermes runner|Hermes is launched/i);
+  assert.match(architecture, /built-in agent\/browser runtime/i);
 });
