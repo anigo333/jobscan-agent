@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
+import { spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import {
   AuthoritativeAnswers,
@@ -630,6 +631,40 @@ test("stale leases become uncertain and require reconciliation before retry", as
   assert.equal(await coordinator.reconcile(claim.applicationId), "queued");
   assert.equal(store.listApplications()[0]?.status, "queued");
   store.close();
+});
+
+test("public retry command cannot bypass reconciliation for an uncertain attempt", async () => {
+  const { store } = await queuedStore();
+  const file = store.file;
+  const claim = store.claimAttempt({
+    worker: "worker",
+    leaseSeconds: 1,
+    now: new Date("2026-12-13T20:00:00.000Z"),
+    ...hashes,
+  })!;
+  store.recoverExpired(new Date("2026-12-13T20:00:02.000Z"));
+  store.close();
+
+  const result = spawnSync(
+    process.execPath,
+    [
+      "--import",
+      "tsx",
+      "src/cli.ts",
+      "--home",
+      path.dirname(file),
+      "retry",
+      String(claim.applicationId),
+    ],
+    { cwd: process.cwd(), encoding: "utf8" },
+  );
+
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /reconcil/i);
+  const persisted = new Store(file);
+  assert.equal(persisted.listApplications()[0]?.status, "submission_uncertain");
+  assert.equal(persisted.listAttempts()[0]?.status, "submission_uncertain");
+  persisted.close();
 });
 
 test("retry reconciles an uncertain attempt before any new submission execution", async () => {

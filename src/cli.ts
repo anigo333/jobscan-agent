@@ -183,7 +183,7 @@ async function main() {
       return;
     }
     if (command === "retry") {
-      db.retry(Number(rest[0]));
+      db.retryAttempt(Number(rest[0]));
       return;
     }
     if (command === "application") {
