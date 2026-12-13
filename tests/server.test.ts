@@ -160,6 +160,13 @@ test("loopback service authenticates state and CSRF-protects explicit onboarding
       "Queue, attempts & receipts",
       "Settings & controls",
     ]) assert.match(html, new RegExp(label));
+    assert.match(html, /id="fact"/);
+    assert.match(html, /name="profileSlug"/);
+    assert.match(html, /id="delete"/);
+
+    const appScript = await (await fetch(`${origin}/app.js`)).text();
+    assert.match(appScript, /api\/profiles\/.*\/facts/);
+    assert.match(appScript, /api\/control\/delete/);
 
     const combinedLogs = logs.join("\n");
     assert.doesNotMatch(combinedLogs, /Sensitive Synthetic Name|synthetic-auth-token|ENABLE APPLICATIONS/);
