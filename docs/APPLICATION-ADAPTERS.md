@@ -2,7 +2,7 @@
 
 The capability registry covers Ashby, Greenhouse, Lever, Workday, Oracle HCM, Amazon Jobs, iCIMS, and tested custom forms. An adapter must declare account requirements, resume upload, reactive controls, disclosures, review validation, submission, receipt verification, and human checkpoints.
 
-The queue runner does not contain site-specific browser scripts. It invokes Hermes with the established `resume-tailoring` and `job-applications` skills and an exact role binding. Hermes must call the local lifecycle command:
+Application workflows use the built-in browser and lifecycle contracts with an exact role binding. Optional external integrations may call only these public lifecycle commands:
 
 ```bash
 jobscan application heartbeat APPLICATION_ID --worker WORKER --attempt ATTEMPT_ID
@@ -14,6 +14,6 @@ Receipt JSON needs `confirmation` or authoritative `portalStatus`. Browser autom
 
 ## v0.1 readiness
 
-The registry is a capability declaration and routing contract, not a claim that this package contains a universal form filler. Site-specific execution is delegated to the separately installed Hermes `resume-tailoring` and `job-applications` skills.
+The registry is a capability declaration and routing contract, not a claim that this package contains a universal form filler.
 
-The local package verifies the boundaries it owns: exact role/resume/profile binding, untrusted-description delimiting, lease-bound callbacks, stale-callback rejection, timeout/kill handling, and receipt-gated `submitted` state. End-to-end production readiness still depends on the installed Hermes build, the loaded skill versions, the target ATS, and a live employer receipt. Begin with applications disabled and a one-application daily quota after shadow scanning passes.
+The package fixture-tests exact role/resume/profile binding, untrusted-description delimiting, lease-bound callbacks, stale-callback rejection, timeout handling, and receipt-gated `submitted` state. No ATS application adapter is production-ready. Greenhouse specifically remains fixture-tested until a separately authorized live employer submission yields an authoritative receipt and passes restart dedupe and reconciliation gates. Applications remain disabled by default.

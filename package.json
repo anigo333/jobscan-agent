@@ -26,6 +26,9 @@
     "dist",
     "examples",
     "deploy",
+    "Dockerfile",
+    "compose.yaml",
+    ".env.example",
     "README.md",
     "LICENSE"
   ],
@@ -38,7 +41,9 @@
     "lint": "eslint .",
     "format:check": "prettier --check .",
     "validate": "npm run typecheck && npm run lint && npm test && npm run build",
-    "pack:smoke": "bash scripts/pack-smoke.sh"
+    "pack:smoke": "bash scripts/pack-smoke.sh",
+    "privacy:scan": "bash scripts/privacy-scan.sh",
+    "compose:smoke": "bash scripts/compose-smoke.sh"
   },
   "engines": {
     "node": ">=22"

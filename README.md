@@ -8,7 +8,7 @@ A privacy-first, standalone job scanner, resume builder, and receipt-backed auto
 2. Normalizes and deduplicates jobs in native SQLite.
 3. Applies deterministic criteria before any model or browser runs.
 4. Queues only eligible jobs with an atomic lease.
-5. Invokes Hermes with exact job, candidate-profile, and resume bindings.
+5. Runs the built-in agent/browser boundary with exact job, profile, and resume bindings.
 6. Records `submitted` only with authoritative receipt evidence.
 
 No dashboard, cloud account, messaging bot, or public server is required.
@@ -45,24 +45,35 @@ A profile is a reusable, private evidence set for a target role or career direct
 
 The intended loop is autonomous after setup: the scanner finds eligible jobs, the built-in agent generates an exact-role resume from the selected profile, completes the form through the configured Camofox or Playwright browser backend, submits it, and records the receipt. **Hermes is not required**; it may be added later only as an optional thin integration over Jobscan's public CLI/API. Public installs keep applications disabled until the owner explicitly enables them. Missing facts or unsupported application flows remain visible terminal states; the agent never invents candidate history or records a submission without evidence.
 
-> **Current v0.1 scope:** the deterministic scanner, SQLite queue, lease-bound lifecycle, and receipt gate are implemented. The standalone named-profile onboarding, resume builder, built-in model/browser runtime, local product UI, and live-canary adapter matrix shown above are under active development and must not be treated as production-ready until implemented and verified.
+> **Current v0.1 scope:** standalone onboarding, evidence-bound resumes, deterministic scanning, the authenticated local UI, browser/model contracts, lease-bound application workflows, and receipt gates are fixture-tested. Autonomous employer submission is disabled by default. Application adapters, including Greenhouse, are **not production-ready** without a separately authorized authoritative live-receipt canary.
 
 ## Install
 
 ```bash
 npm install -g jobscan-agent
-jobscan init
+jobscan setup --non-interactive
 # Replace the neutral files in ~/.jobscan with your private facts and resume.
 jobscan doctor
 jobscan scan
 jobscan apply --dry-run
 ```
 
-Node.js 22+ and Hermes Agent are required for application execution. Scanning is independent of Hermes.
+Node.js 22+ is required for npm installs. **Hermes is not required** for setup, scanning, the UI, backup/restore, or application runtime contracts.
+
+### Docker Compose
+
+```bash
+cp .env.example .env
+openssl rand -hex 32  # put this value in JOBSCAN_AUTH_TOKEN
+docker compose up --build -d
+docker compose ps
+```
+
+The service binds only to `127.0.0.1:3210`, runs as an unprivileged user, persists `/data`, and creates a fresh v2 home with `application.enabled: false`. Back up the entire private home with `jobscan backup create PATH`; use `jobscan backup verify PATH` before `jobscan backup restore PATH` into a fresh home.
 
 ## Commands
 
-`init`, `doctor`, `scan`, `status`, `jobs`, `apply`, `run`, `retry`, `application start`, `application heartbeat`, `application finish`, `backup`, and `restore`.
+`setup`, `doctor`, `start`, `scan`, `status`, `jobs`, `apply`, `run`, `retry`, `application start`, `application heartbeat`, `application finish`, and `backup create|verify|restore`.
 
 Use `JOBSCAN_HOME` or `--home` to select the private state directory.
 
@@ -71,6 +82,15 @@ Use `JOBSCAN_HOME` or `--home` to select the private state directory.
 The registry declares Greenhouse, Ashby, Lever, Workday, Oracle HCM, Google Careers, Amazon Jobs, Apple Jobs, Netflix Careers, Shopify Careers, YC Jobs, Hacker News Who Is Hiring, and BuiltIn. API/HTML adapters accept a configured `options.url`. DOM-dependent sources intentionally quarantine with `BROWSER_WORKER_REQUIRED` until connected to a separately tested browser worker; they never report a false empty success.
 
 A live canary is intentionally opt-in: configure real public source URLs, then run `jobscan scan`. Normal tests never call the internet. See the [source-adapter readiness matrix](docs/SOURCE-ADAPTERS.md#v01-readiness-matrix); declared coverage is not the same as production-ready acquisition.
+
+## Readiness matrix
+
+| Capability                                  | Verified level                                                                      | Production-ready?                                   |
+| ------------------------------------------- | ----------------------------------------------------------------------------------- | --------------------------------------------------- |
+| Profiles, resumes, scanner, queue, local UI | Fixture-tested with restart and security regression coverage                        | Local standalone use only                           |
+| Greenhouse/Ashby source acquisition         | Fixture-tested; prior point-in-time public canary evidence is documented separately | No                                                  |
+| Greenhouse application workflow             | Fixture-tested browser and receipt contract only                                    | **No — no authorized live employer receipt canary** |
+| Other ATS application workflows             | Declared contracts or fixture-tested components as documented                       | No                                                  |
 
 ## Safety contract
 

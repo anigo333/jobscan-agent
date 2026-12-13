@@ -1333,6 +1333,31 @@ DROP TABLE applications_v01;`);
       events: count("events"),
     };
   }
+  durableSnapshot() {
+    const tables = [
+      "jobs",
+      "evaluations",
+      "applications",
+      "application_attempts",
+      "application_receipts",
+      "events",
+      "source_health",
+      "profiles",
+      "profile_versions",
+      "profile_events",
+      "profile_imports",
+    ].filter((table) =>
+      this.db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?")
+        .get(table),
+    );
+    return Object.fromEntries(
+      tables.map((table) => [
+        table,
+        this.db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all(),
+      ]),
+    );
+  }
   events(jobId: string) {
     return this.db
       .prepare("SELECT * FROM events WHERE job_id=? ORDER BY id")

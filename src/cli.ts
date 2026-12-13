@@ -4,7 +4,14 @@ import { homedir } from "node:os";
 import { initHome, loadCandidate, loadConfig } from "./config.js";
 import { Store, ApplicationStatusSchema } from "./store.js";
 import { scan } from "./scanner.js";
-import { backupDatabase, doctor, restoreDatabase } from "./ops.js";
+import {
+  backupDatabase,
+  backupHome,
+  doctor,
+  restoreDatabase,
+  restoreHome,
+  verifyBackup,
+} from "./ops.js";
 import {
   ProfileStore,
   type ProfileFact,
@@ -76,7 +83,22 @@ async function main() {
     return;
   }
   if (command === "backup") {
-    await backupDatabase(path.join(home, "jobscan.db"), path.resolve(rest[0]!));
+    const [action, target] = rest;
+    if (action === "create")
+      output(await backupHome(home, path.resolve(target!)));
+    else if (action === "verify") {
+      const result = await verifyBackup(path.resolve(target!));
+      output(result);
+      if (!result.valid) process.exitCode = 1;
+    } else if (action === "restore") {
+      await restoreHome(path.resolve(target!), home);
+      output({ restored: home });
+    } else {
+      await backupDatabase(
+        path.join(home, "jobscan.db"),
+        path.resolve(action!),
+      );
+    }
     return;
   }
   if (command === "restore") {

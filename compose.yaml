@@ -1,0 +1,36 @@
+services:
+  jobscan:
+    build:
+      context: .
+    init: true
+    restart: unless-stopped
+    environment:
+      JOBSCAN_HOME: /data
+      JOBSCAN_AUTH_TOKEN: ${JOBSCAN_AUTH_TOKEN:?create .env from .env.example}
+      JOBSCAN_APPLICATION_ENABLED: "false"
+    ports:
+      - "127.0.0.1:3210:3210"
+    volumes:
+      - jobscan-data:/data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "/app/dist/cli.js",
+          "--home",
+          "/data",
+          "start",
+          "--check",
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  jobscan-data:

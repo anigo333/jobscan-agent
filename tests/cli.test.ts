@@ -6,7 +6,14 @@ import * as path from "node:path";
 import { spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { Store } from "../src/store.js";
-import { backupDatabase, restoreDatabase, doctor } from "../src/ops.js";
+import {
+  backupDatabase,
+  restoreDatabase,
+  backupHome,
+  verifyBackup,
+  restoreHome,
+  doctor,
+} from "../src/ops.js";
 import { loadConfig } from "../src/config.js";
 import * as YAML from "yaml";
 
@@ -140,6 +147,62 @@ test("backup captures committed rows while WAL connection remains open", async (
   assert.equal(row.value, "present");
   copied.close();
   db.close();
+});
+
+test("full backup verifies hashes and restores durable identity into a fresh home", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "jobscan-full-backup-"));
+  assert.equal(run(root, "setup", "--non-interactive").status, 0);
+  const db = new Store(path.join(root, "jobscan.db"));
+  db.upsertJob({
+    id: "fixture:release:1",
+    provider: "fixture",
+    sourceKey: "release",
+    title: "Synthetic Director",
+    company: "Example Corp",
+    canonicalUrl: "https://example.test/jobs/1",
+    description: "Synthetic release fixture",
+    locations: [],
+  });
+  db.recordEvaluation("fixture:release:1", "criteria-v1", "eligible", []);
+  db.queue("fixture:release:1");
+  const before = db.durableSnapshot();
+  db.close();
+  const archive = path.join(
+    await mkdtemp(path.join(tmpdir(), "jobscan-archive-")),
+    "backup",
+  );
+  const created = await backupHome(root, archive);
+  assert.equal((await verifyBackup(archive)).valid, true);
+  assert.ok(created.files.some((file) => file.path === "jobscan.db"));
+  const fresh = path.join(
+    await mkdtemp(path.join(tmpdir(), "jobscan-restore-")),
+    "home",
+  );
+  await restoreHome(archive, fresh);
+  const restored = new Store(path.join(fresh, "jobscan.db"));
+  assert.deepEqual(restored.durableSnapshot(), before);
+  restored.close();
+  await writeFile(path.join(archive, "config.yaml"), "tampered\n");
+  assert.equal((await verifyBackup(archive)).valid, false);
+});
+
+test("backup create verify restore commands operate on a full home", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "jobscan-backup-cli-"));
+  assert.equal(run(root, "setup", "--non-interactive").status, 0);
+  const archive = path.join(root, "backups", "release");
+  const created = run(root, "backup", "create", archive);
+  assert.equal(created.status, 0, created.stderr);
+  assert.match(created.stdout, /jobscan-backup-v1/);
+  const verified = run(root, "backup", "verify", archive);
+  assert.equal(verified.status, 0, verified.stderr);
+  assert.match(verified.stdout, /"valid": true/);
+  const fresh = path.join(
+    await mkdtemp(path.join(tmpdir(), "jobscan-fresh-")),
+    "home",
+  );
+  const restored = run(fresh, "backup", "restore", archive);
+  assert.equal(restored.status, 0, restored.stderr);
+  assert.equal((await loadConfig(fresh)).application.enabled, false);
 });
 
 test("apply dry-run leaves queue state, attempts, and events unchanged", async () => {
