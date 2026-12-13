@@ -2,7 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import { chmodSync, mkdirSync, existsSync, readFileSync } from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { NormalizedJob } from "./sources.js";
 export type ApplicationStatus =
@@ -51,8 +51,8 @@ export class Store {
     chmodSync(file, 0o600);
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
 CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,provider TEXT NOT NULL,source_key TEXT NOT NULL,title TEXT NOT NULL,company TEXT NOT NULL,canonical_url TEXT NOT NULL,requisition TEXT,description TEXT NOT NULL,locations_json TEXT NOT NULL,posted_at TEXT,compensation_json TEXT,active INTEGER NOT NULL DEFAULT 1,first_seen TEXT NOT NULL,last_seen TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS evaluations(id INTEGER PRIMARY KEY,job_id TEXT NOT NULL,criteria_version TEXT NOT NULL,decision TEXT NOT NULL,reasons_json TEXT NOT NULL,created_at TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS applications(job_id TEXT PRIMARY KEY,status TEXT NOT NULL,worker TEXT,lease_until TEXT,attempt_id TEXT,attempts INTEGER NOT NULL DEFAULT 0,evidence_path TEXT,reason TEXT,updated_at TEXT NOT NULL,submitted_at TEXT);
+CREATE TABLE IF NOT EXISTS evaluations(id INTEGER PRIMARY KEY,job_id TEXT NOT NULL,profile_id TEXT NOT NULL,profile_version INTEGER NOT NULL,criteria_version TEXT NOT NULL,job_content_hash TEXT NOT NULL,job_snapshot_json TEXT NOT NULL,decision TEXT NOT NULL,reasons_json TEXT NOT NULL,created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS applications(id INTEGER PRIMARY KEY,job_id TEXT NOT NULL,evaluation_id INTEGER,profile_id TEXT NOT NULL,profile_version INTEGER NOT NULL,status TEXT NOT NULL,worker TEXT,lease_until TEXT,attempt_id TEXT,attempts INTEGER NOT NULL DEFAULT 0,evidence_path TEXT,reason TEXT,override_reason TEXT,updated_at TEXT NOT NULL,submitted_at TEXT);
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,job_id TEXT,type TEXT NOT NULL,payload_json TEXT NOT NULL,created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS source_health(source_key TEXT PRIMARY KEY,provider TEXT NOT NULL,status TEXT NOT NULL,row_count INTEGER NOT NULL DEFAULT 0,latency_ms INTEGER NOT NULL DEFAULT 0,warning TEXT,last_success TEXT,updated_at TEXT NOT NULL);
 CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT,'events are immutable'); END;
@@ -60,19 +60,92 @@ CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events BEGIN SELE
     this.ensureSchema();
   }
   private ensureSchema() {
-    const columns = this.db
-      .prepare("PRAGMA table_info(applications)")
-      .all() as Array<{ name: string }>;
-    if (!columns.some((column) => column.name === "attempt_id"))
-      this.db.exec("ALTER TABLE applications ADD COLUMN attempt_id TEXT");
+    const columns = (table: string) =>
+      (
+        this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{
+          name: string;
+        }>
+      ).map((column) => column.name);
+    if (!columns("evaluations").includes("profile_id"))
+      this.migrateLegacyEvaluations();
+    if (!columns("applications").includes("id"))
+      this.migrateLegacyApplications();
     this.db.exec(`
 DELETE FROM evaluations
 WHERE id NOT IN (
-  SELECT MIN(id) FROM evaluations GROUP BY job_id, criteria_version
+  SELECT MIN(id) FROM evaluations
+  GROUP BY job_id,profile_id,profile_version,criteria_version,job_content_hash
 );
-CREATE UNIQUE INDEX IF NOT EXISTS evaluations_job_criteria_unique
-ON evaluations(job_id, criteria_version);
+DROP INDEX IF EXISTS evaluations_job_criteria_unique;
+CREATE UNIQUE INDEX IF NOT EXISTS evaluations_frozen_identity_unique
+ON evaluations(job_id,profile_id,profile_version,criteria_version,job_content_hash);
+CREATE UNIQUE INDEX IF NOT EXISTS applications_evaluation_unique
+ON applications(evaluation_id) WHERE evaluation_id IS NOT NULL;
+CREATE TRIGGER IF NOT EXISTS evaluations_no_update BEFORE UPDATE ON evaluations BEGIN SELECT RAISE(ABORT,'evaluations are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS evaluations_no_delete BEFORE DELETE ON evaluations BEGIN SELECT RAISE(ABORT,'evaluations are immutable'); END;
+PRAGMA user_version=4;
 `);
+  }
+  private migrateLegacyEvaluations() {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const rows = this.db
+        .prepare(
+          "SELECT e.id AS evaluation_id,e.job_id,e.criteria_version,e.decision,e.reasons_json,e.created_at AS evaluation_created_at,j.* FROM evaluations e JOIN jobs j ON j.id=e.job_id ORDER BY e.id",
+        )
+        .all() as any[];
+      this.db.exec(`ALTER TABLE evaluations RENAME TO evaluations_v01;
+CREATE TABLE evaluations(id INTEGER PRIMARY KEY,job_id TEXT NOT NULL,profile_id TEXT NOT NULL,profile_version INTEGER NOT NULL,criteria_version TEXT NOT NULL,job_content_hash TEXT NOT NULL,job_snapshot_json TEXT NOT NULL,decision TEXT NOT NULL,reasons_json TEXT NOT NULL,created_at TEXT NOT NULL);`);
+      const insert = this.db.prepare(
+        "INSERT INTO evaluations VALUES(?,?,?,?,?,?,?,?,?,?)",
+      );
+      for (const row of rows) {
+        const job = this.jobFromRow(row);
+        const snapshot = this.jobSnapshot(job);
+        insert.run(
+          row.evaluation_id,
+          row.job_id,
+          "legacy-v0.1",
+          1,
+          row.criteria_version,
+          this.contentHash({
+            provider: job.provider,
+            sourceKey: job.sourceKey,
+            title: job.title,
+            company: job.company,
+            canonicalUrl: job.canonicalUrl,
+            requisition: job.requisition ?? null,
+            description: job.description,
+            locations: job.locations,
+            postedAt: job.postedAt ?? null,
+            compensation: job.compensation ?? null,
+            active: job.active !== false,
+          }),
+          JSON.stringify(snapshot),
+          row.decision,
+          row.reasons_json,
+          row.evaluation_created_at,
+        );
+      }
+      this.db.exec("DROP TABLE evaluations_v01; COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+  private migrateLegacyApplications() {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db.exec(`ALTER TABLE applications RENAME TO applications_v01;
+CREATE TABLE applications(id INTEGER PRIMARY KEY,job_id TEXT NOT NULL,evaluation_id INTEGER,profile_id TEXT NOT NULL,profile_version INTEGER NOT NULL,status TEXT NOT NULL,worker TEXT,lease_until TEXT,attempt_id TEXT,attempts INTEGER NOT NULL DEFAULT 0,evidence_path TEXT,reason TEXT,override_reason TEXT,updated_at TEXT NOT NULL,submitted_at TEXT);
+INSERT INTO applications(job_id,evaluation_id,profile_id,profile_version,status,worker,lease_until,attempt_id,attempts,evidence_path,reason,updated_at,submitted_at)
+SELECT a.job_id,e.id,COALESCE(e.profile_id,'legacy-v0.1'),COALESCE(e.profile_version,1),a.status,a.worker,a.lease_until,a.attempt_id,a.attempts,a.evidence_path,a.reason,a.updated_at,a.submitted_at
+FROM applications_v01 a LEFT JOIN evaluations e ON e.id=(SELECT MIN(id) FROM evaluations WHERE job_id=a.job_id);
+DROP TABLE applications_v01; COMMIT;`);
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
   raw() {
     return this.db;
@@ -82,6 +155,52 @@ ON evaluations(job_id, criteria_version);
   }
   private now(d = new Date()) {
     return d.toISOString();
+  }
+  private jobSnapshot(job: NormalizedJob) {
+    return {
+      id: job.id,
+      provider: job.provider,
+      sourceKey: job.sourceKey,
+      title: job.title,
+      company: job.company,
+      canonicalUrl: job.canonicalUrl,
+      requisition: job.requisition ?? null,
+      description: job.description,
+      locations: job.locations,
+      postedAt: job.postedAt ?? null,
+      compensation: job.compensation ?? null,
+      active: job.active !== false,
+    };
+  }
+  private jobFromRow(row: any): NormalizedJob {
+    return {
+      id: String(row.job_id ?? row.id),
+      provider: String(row.provider),
+      sourceKey: String(row.source_key),
+      title: String(row.title),
+      company: String(row.company),
+      canonicalUrl: String(row.canonical_url),
+      requisition: row.requisition ?? undefined,
+      description: String(row.description),
+      locations: JSON.parse(row.locations_json),
+      postedAt: row.posted_at ?? undefined,
+      compensation: row.compensation_json
+        ? JSON.parse(row.compensation_json)
+        : undefined,
+      active: row.active !== 0,
+    };
+  }
+  private contentHash(value: unknown) {
+    const stable = (item: unknown): string => {
+      if (Array.isArray(item)) return `[${item.map(stable).join(",")}]`;
+      if (item && typeof item === "object")
+        return `{${Object.entries(item as Record<string, unknown>)
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([key, child]) => `${JSON.stringify(key)}:${stable(child)}`)
+          .join(",")}}`;
+      return JSON.stringify(item);
+    };
+    return createHash("sha256").update(stable(value)).digest("hex");
   }
   private event(
     jobId: string | null,
@@ -138,7 +257,14 @@ ON evaluations(job_id, criteria_version);
   }
   upsertJob(j: NormalizedJob) {
     const n = this.now();
-    this.db
+    const existing = this.getJob(j.id);
+    if (
+      existing &&
+      JSON.stringify(this.jobSnapshot(existing)) ===
+        JSON.stringify(this.jobSnapshot(j))
+    )
+      return false;
+    const result = this.db
       .prepare(
         `INSERT INTO jobs(id,provider,source_key,title,company,canonical_url,requisition,description,locations_json,posted_at,compensation_json,active,first_seen,last_seen) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,company=excluded.company,canonical_url=excluded.canonical_url,requisition=excluded.requisition,description=excluded.description,locations_json=excluded.locations_json,posted_at=excluded.posted_at,compensation_json=excluded.compensation_json,active=excluded.active,last_seen=excluded.last_seen`,
       )
@@ -159,6 +285,7 @@ ON evaluations(job_id, criteria_version);
         n,
       );
     this.event(j.id, "job.upserted");
+    return result.changes > 0;
   }
   getJob(id: string) {
     const r = this.db.prepare("SELECT * FROM jobs WHERE id=?").get(id) as any;
@@ -168,6 +295,8 @@ ON evaluations(job_id, criteria_version);
           canonicalUrl: r.canonical_url,
           sourceKey: r.source_key,
           description: r.description,
+          postedAt: r.posted_at ?? undefined,
+          active: r.active !== 0,
           locations: JSON.parse(r.locations_json),
           compensation: r.compensation_json
             ? JSON.parse(r.compensation_json)
@@ -175,31 +304,162 @@ ON evaluations(job_id, criteria_version);
         }
       : undefined;
   }
+  recordEvaluation(input: {
+    job: NormalizedJob;
+    profileId: string;
+    profileVersion: number;
+    criteriaVersion: string;
+    jobContentHash: string;
+    decision: string;
+    reasons: unknown[];
+  }): { id: number; inserted: boolean };
   recordEvaluation(
     jobId: string,
     version: string,
     decision: string,
     reasons: unknown[],
+  ): { id: number; inserted: boolean };
+  recordEvaluation(
+    input:
+      | string
+      | {
+          job: NormalizedJob;
+          profileId: string;
+          profileVersion: number;
+          criteriaVersion: string;
+          jobContentHash: string;
+          decision: string;
+          reasons: unknown[];
+        },
+    version?: string,
+    decision?: string,
+    reasons?: unknown[],
   ) {
+    const job = typeof input === "string" ? this.getJob(input) : input.job;
+    if (!job) throw new Error("job not found");
+    const value =
+      typeof input === "string"
+        ? {
+            job,
+            profileId: "legacy-v0.1",
+            profileVersion: 1,
+            criteriaVersion: version!,
+            jobContentHash: this.contentHash(this.jobSnapshot(job)),
+            decision: decision!,
+            reasons: reasons!,
+          }
+        : input;
     const result = this.db
       .prepare(
-        "INSERT INTO evaluations(job_id,criteria_version,decision,reasons_json,created_at) VALUES(?,?,?,?,?) ON CONFLICT(job_id,criteria_version) DO NOTHING",
+        "INSERT INTO evaluations(job_id,profile_id,profile_version,criteria_version,job_content_hash,job_snapshot_json,decision,reasons_json,created_at) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(job_id,profile_id,profile_version,criteria_version,job_content_hash) DO NOTHING",
       )
-      .run(jobId, version, decision, JSON.stringify(reasons), this.now());
+      .run(
+        value.job.id,
+        value.profileId,
+        value.profileVersion,
+        value.criteriaVersion,
+        value.jobContentHash,
+        JSON.stringify(this.jobSnapshot(value.job)),
+        value.decision,
+        JSON.stringify(value.reasons),
+        this.now(),
+      );
     if (result.changes)
-      this.event(jobId, "job.evaluated", { decision, version, reasons });
-    return result.changes === 1;
+      this.event(value.job.id, "job.evaluated", {
+        decision: value.decision,
+        criteriaVersion: value.criteriaVersion,
+        profileId: value.profileId,
+        profileVersion: value.profileVersion,
+        jobContentHash: value.jobContentHash,
+        reasons: value.reasons,
+      });
+    const row = this.db
+      .prepare(
+        "SELECT id FROM evaluations WHERE job_id=? AND profile_id=? AND profile_version=? AND criteria_version=? AND job_content_hash=?",
+      )
+      .get(
+        value.job.id,
+        value.profileId,
+        value.profileVersion,
+        value.criteriaVersion,
+        value.jobContentHash,
+      ) as { id: number };
+    return { id: row.id, inserted: result.changes === 1 };
   }
   queue(jobId: string) {
+    let evaluation = this.db
+      .prepare(
+        "SELECT id FROM evaluations WHERE job_id=? ORDER BY id DESC LIMIT 1",
+      )
+      .get(jobId) as { id: number } | undefined;
+    if (!evaluation) {
+      const job = this.getJob(jobId);
+      if (!job) throw new Error("job not found");
+      evaluation = this.recordEvaluation(
+        jobId,
+        "legacy-unbound",
+        "eligible",
+        [],
+      );
+    }
+    return this.queueEvaluation(evaluation.id);
+  }
+  queueEvaluation(
+    evaluationId: number,
+    override?: {
+      allowCrossProfileDuplicate: true;
+      reason: string;
+    },
+  ) {
     const n = this.now();
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      const evaluation = this.db
+        .prepare(
+          "SELECT id,job_id,profile_id,profile_version,decision FROM evaluations WHERE id=?",
+        )
+        .get(evaluationId) as
+        | {
+            id: number;
+            job_id: string;
+            profile_id: string;
+            profile_version: number;
+            decision: string;
+          }
+        | undefined;
+      if (!evaluation) throw new Error("evaluation not found");
+      if (evaluation.decision !== "eligible")
+        throw new Error("only eligible evaluations may be queued");
+      if (override && !override.reason.trim())
+        throw new Error("cross-profile override requires an audit reason");
+      const active = this.db
+        .prepare(
+          "SELECT id FROM applications WHERE job_id=? AND status IN ('queued','applying','submitted','needs_human','submission_uncertain') LIMIT 1",
+        )
+        .get(evaluation.job_id);
+      if (active && !override?.allowCrossProfileDuplicate) {
+        this.db.exec("COMMIT");
+        return false;
+      }
       const result = this.db
         .prepare(
-          `INSERT INTO applications(job_id,status,updated_at) VALUES(?,'queued',?) ON CONFLICT(job_id) DO NOTHING`,
+          "INSERT OR IGNORE INTO applications(job_id,evaluation_id,profile_id,profile_version,status,override_reason,updated_at) VALUES(?,?,?,?,'queued',?,?)",
         )
-        .run(jobId, n);
-      if (result.changes) this.event(jobId, "application.queued");
+        .run(
+          evaluation.job_id,
+          evaluation.id,
+          evaluation.profile_id,
+          evaluation.profile_version,
+          override?.reason ?? null,
+          n,
+        );
+      if (result.changes)
+        this.event(evaluation.job_id, "application.queued", {
+          evaluationId,
+          profileId: evaluation.profile_id,
+          profileVersion: evaluation.profile_version,
+          crossProfileOverride: override?.reason,
+        });
       this.db.exec("COMMIT");
       return result.changes === 1;
     } catch (error) {
@@ -214,7 +474,7 @@ ON evaluations(job_id, criteria_version);
     try {
       const row = this.db
         .prepare(
-          "SELECT job_id FROM applications WHERE status='queued' ORDER BY updated_at LIMIT 1",
+          "SELECT id,job_id FROM applications WHERE status='queued' ORDER BY updated_at,id LIMIT 1",
         )
         .get() as any;
       if (!row) {
@@ -223,9 +483,9 @@ ON evaluations(job_id, criteria_version);
       }
       const x = this.db
         .prepare(
-          "UPDATE applications SET status='applying',worker=?,lease_until=?,attempt_id=?,attempts=attempts+1,updated_at=? WHERE job_id=? AND status='queued'",
+          "UPDATE applications SET status='applying',worker=?,lease_until=?,attempt_id=?,attempts=attempts+1,updated_at=? WHERE id=? AND status='queued'",
         )
-        .run(worker, until, attemptId, this.now(now), row.job_id);
+        .run(worker, until, attemptId, this.now(now), row.id);
       if (!x.changes) {
         this.db.exec("ROLLBACK");
         return undefined;
@@ -387,9 +647,54 @@ ON evaluations(job_id, criteria_version);
   listApplications() {
     return this.db
       .prepare(
-        "SELECT job_id as jobId,status,worker,lease_until as leaseUntil,attempts,evidence_path as evidencePath,reason,updated_at as updatedAt FROM applications ORDER BY updated_at",
+        "SELECT id,job_id as jobId,evaluation_id as evaluationId,profile_id as profileId,profile_version as profileVersion,status,worker,lease_until as leaseUntil,attempts,evidence_path as evidencePath,reason,override_reason as overrideReason,updated_at as updatedAt FROM applications ORDER BY id",
       )
       .all() as any[];
+  }
+  listEvaluations() {
+    return (
+      this.db
+        .prepare(
+          "SELECT id,job_id,profile_id,profile_version,criteria_version,job_content_hash,decision,reasons_json,created_at FROM evaluations ORDER BY id",
+        )
+        .all() as any[]
+    ).map((row) => ({
+      id: Number(row.id),
+      jobId: String(row.job_id),
+      profileId: String(row.profile_id),
+      profileVersion: Number(row.profile_version),
+      criteriaVersion: String(row.criteria_version),
+      jobContentHash: String(row.job_content_hash),
+      decision: String(row.decision),
+      reasons: JSON.parse(row.reasons_json),
+      createdAt: String(row.created_at),
+    }));
+  }
+  evaluationCohort(ids: number[]) {
+    if (!ids.length) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT id,job_snapshot_json FROM evaluations WHERE id IN (${ids.map(() => "?").join(",")}) ORDER BY id`,
+      )
+      .all(...ids) as Array<{ id: number; job_snapshot_json: string }>;
+    if (rows.length !== new Set(ids).size)
+      throw new Error("fixed cohort contains an unknown evaluation");
+    return rows.map((row) => ({
+      id: row.id,
+      job: JSON.parse(row.job_snapshot_json) as NormalizedJob,
+    }));
+  }
+  durableCounts() {
+    const count = (table: string) =>
+      Number(
+        (this.db.prepare(`SELECT count(*) AS n FROM ${table}`).get() as any).n,
+      );
+    return {
+      jobs: count("jobs"),
+      evaluations: count("evaluations"),
+      applications: count("applications"),
+      events: count("events"),
+    };
   }
   events(jobId: string) {
     return this.db

@@ -1,12 +1,54 @@
 import { createHash } from "node:crypto";
-import type { Candidate, Config } from "./config.js";
+import type { Candidate, Config, Criteria } from "./config.js";
 import { evaluateJob } from "./policy.js";
-import type { SourceAdapter } from "./sources.js";
+import type { NormalizedJob, SourceAdapter } from "./sources.js";
 import { sourceRegistry } from "./sources.js";
 import type { Store } from "./store.js";
+
+function stable(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stable).join(",")}]`;
+  if (value && typeof value === "object")
+    return `{${Object.entries(value as Record<string, unknown>)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([key, item]) => `${JSON.stringify(key)}:${stable(item)}`)
+      .join(",")}}`;
+  return JSON.stringify(value);
+}
+function hash(value: unknown) {
+  return createHash("sha256").update(stable(value)).digest("hex");
+}
+export const criteriaVersion = (criteria: Criteria) => hash(criteria);
+export const jobContentHash = (job: NormalizedJob) =>
+  hash({
+    provider: job.provider,
+    sourceKey: job.sourceKey,
+    title: job.title,
+    company: job.company,
+    canonicalUrl: job.canonicalUrl,
+    requisition: job.requisition ?? null,
+    description: job.description,
+    locations: job.locations,
+    postedAt: job.postedAt ?? null,
+    compensation: job.compensation ?? null,
+    active: job.active !== false,
+  });
+export type ScanProfile = {
+  profileId: string;
+  profileVersion: number;
+  candidate: Candidate;
+};
+function resolveProfile(input: ScanProfile | Candidate): ScanProfile {
+  if ("candidate" in input) return input;
+  return {
+    profileId: `legacy-candidate:${hash(input)}`,
+    profileVersion: input.version,
+    candidate: input,
+  };
+}
+
 export async function scan(
   config: Config,
-  candidate: Candidate,
+  input: ScanProfile | Candidate,
   store: Store,
   registry: Map<string, SourceAdapter> = sourceRegistry,
   fetcher: typeof fetch = fetch,
@@ -19,9 +61,8 @@ export async function scan(
     rejected: 0,
     review: 0,
   };
-  const criteriaVersion = createHash("sha256")
-    .update(JSON.stringify(config.criteria))
-    .digest("hex");
+  const profile = resolveProfile(input);
+  const version = criteriaVersion(config.criteria);
   for (const source of config.sources.filter((s) => s.enabled)) {
     const started = Date.now();
     const adapter = registry.get(source.provider);
@@ -41,11 +82,20 @@ export async function scan(
       const jobs = await adapter.fetch(source, { fetch: fetcher });
       for (const job of jobs) {
         store.upsertJob(job);
-        const e = evaluateJob(job, config.criteria, candidate);
-        store.recordEvaluation(job.id, criteriaVersion, e.decision, e.reasons);
+        const evaluation = evaluateJob(job, config.criteria, profile.candidate);
+        const frozen = store.recordEvaluation({
+          job,
+          profileId: profile.profileId,
+          profileVersion: profile.profileVersion,
+          criteriaVersion: version,
+          jobContentHash: jobContentHash(job),
+          decision: evaluation.decision,
+          reasons: evaluation.reasons,
+        });
         out.jobs++;
-        out[e.decision]++;
-        if (e.decision === "eligible") store.queue(job.id);
+        out[evaluation.decision]++;
+        if (evaluation.decision === "eligible")
+          store.queueEvaluation(frozen.id);
       }
       store.health(
         source.key,
@@ -55,8 +105,8 @@ export async function scan(
         Date.now() - started,
       );
       out.sourcesOk++;
-    } catch (e) {
-      const warning = e instanceof Error ? e.message : String(e);
+    } catch (error) {
+      const warning = error instanceof Error ? error.message : String(error);
       store.health(
         source.key,
         source.provider,
@@ -71,4 +121,23 @@ export async function scan(
     }
   }
   return out;
+}
+
+export function previewFixedCohort(
+  store: Store,
+  evaluationIds: number[],
+  criteria: Criteria,
+  candidate: Candidate,
+) {
+  const version = criteriaVersion(criteria);
+  return store.evaluationCohort(evaluationIds).map((frozen) => {
+    const result = evaluateJob(frozen.job, criteria, candidate);
+    return {
+      evaluationId: frozen.id,
+      jobId: frozen.job.id,
+      criteriaVersion: version,
+      decision: result.decision,
+      reasons: result.reasons,
+    };
+  });
 }

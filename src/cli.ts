@@ -146,7 +146,34 @@ async function main() {
         home,
         config.application.candidateProfile,
       );
-      output(await scan(config, candidate, db));
+      let scannerIdentity:
+        | typeof candidate
+        | {
+            profileId: string;
+            profileVersion: number;
+            candidate: typeof candidate;
+          } = candidate;
+      if (config.activeProfile) {
+        const profiles = new ProfileStore(home);
+        try {
+          const active = profiles.show(config.activeProfile);
+          if (active.status !== "active")
+            throw new Error("configured scanner profile is not active");
+          const readiness = profiles.readiness(config.activeProfile, "scan");
+          if (!readiness.ready)
+            throw new Error(
+              `configured scanner profile is not ready: ${readiness.blockers.join(",")}`,
+            );
+          scannerIdentity = {
+            profileId: active.id,
+            profileVersion: active.version,
+            candidate,
+          };
+        } finally {
+          profiles.close();
+        }
+      }
+      output(await scan(config, scannerIdentity, db));
       if (command === "scan") return;
       await apply(home, config, db, rest.includes("--dry-run"));
       return;
