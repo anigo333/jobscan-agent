@@ -5,6 +5,11 @@ import { pathToFileURL } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { NormalizedJob } from "./sources.js";
+import {
+  validateReceipt,
+  type ApplicationReceipt,
+  type ReceiptIdentity,
+} from "./application/receipts.js";
 export type ApplicationStatus =
   | "queued"
   | "applying"
@@ -870,6 +875,68 @@ DROP TABLE applications_v01;`);
       )
       .run(status, this.now(now), o.reason ?? null, o.attemptId, o.worker);
   }
+  private validateAttemptReceipt(input: {
+    applicationId: number;
+    attemptId: string;
+    receipt: unknown;
+    receiptHash: string;
+  }): { receipt: ApplicationReceipt; receiptHash: string } {
+    const binding = this.db
+      .prepare(
+        `SELECT
+          a.job_id,a.applicant_id,a.profile_id,a.profile_version,a.workflow,
+          a.job_content_hash,a.resume_hash,a.audit_hash,
+          j.company,j.title,j.requisition,j.canonical_url
+        FROM application_attempts a
+        JOIN jobs j ON j.id=a.job_id
+        WHERE a.application_id=? AND a.attempt_id=?`,
+      )
+      .get(input.applicationId, input.attemptId) as
+      | {
+          job_id: string;
+          applicant_id: string;
+          profile_id: string;
+          profile_version: number;
+          workflow: string;
+          job_content_hash: string;
+          resume_hash: string;
+          audit_hash: string;
+          company: string;
+          title: string;
+          requisition: string | null;
+          canonical_url: string;
+        }
+      | undefined;
+    if (!binding) throw new Error("receipt attempt binding not found");
+    const expected: ReceiptIdentity = {
+      schemaVersion: 1,
+      jobId: binding.job_id,
+      applicantId: binding.applicant_id,
+      profileId: binding.profile_id,
+      profileVersion: binding.profile_version,
+      attemptId: input.attemptId,
+      workflow: binding.workflow,
+      company: binding.company,
+      role: binding.title,
+      requisition: binding.requisition ?? "",
+      canonicalUrl: binding.canonical_url,
+      jobContentHash: binding.job_content_hash,
+      resumeHash: binding.resume_hash,
+      auditHash: binding.audit_hash,
+    };
+    let receipt: ApplicationReceipt;
+    try {
+      receipt = validateReceipt(input.receipt, expected);
+    } catch (error) {
+      throw new Error("receipt validation failed", { cause: error });
+    }
+    const receiptHash = createHash("sha256")
+      .update(JSON.stringify(receipt))
+      .digest("hex");
+    if (input.receiptHash !== receiptHash)
+      throw new Error("receipt hash does not match validated receipt");
+    return { receipt, receiptHash };
+  }
   recordValidatedReceipt(input: {
     applicationId: number;
     attemptId: string;
@@ -881,6 +948,7 @@ DROP TABLE applications_v01;`);
     const now = input.now ?? new Date();
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      const validated = this.validateAttemptReceipt(input);
       const row = this.assertApplicationTransition(
         input.applicationId,
         "submitted",
@@ -895,8 +963,8 @@ DROP TABLE applications_v01;`);
         .run(
           input.attemptId,
           input.applicationId,
-          input.receiptHash,
-          JSON.stringify(input.receipt),
+          validated.receiptHash,
+          JSON.stringify(validated.receipt),
           this.now(now),
         );
       const updated = this.db
@@ -920,7 +988,7 @@ DROP TABLE applications_v01;`);
       this.event(row.job_id, "application.submitted", {
         applicationId: input.applicationId,
         attemptId: input.attemptId,
-        receiptHash: input.receiptHash,
+        receiptHash: validated.receiptHash,
       });
       this.db.exec("COMMIT");
     } catch (error) {
@@ -938,6 +1006,7 @@ DROP TABLE applications_v01;`);
     const now = input.now ?? new Date();
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      const validated = this.validateAttemptReceipt(input);
       const application = this.db
         .prepare("SELECT job_id,status FROM applications WHERE id=?")
         .get(input.applicationId) as
@@ -960,8 +1029,8 @@ DROP TABLE applications_v01;`);
         .run(
           input.attemptId,
           input.applicationId,
-          input.receiptHash,
-          JSON.stringify(input.receipt),
+          validated.receiptHash,
+          JSON.stringify(validated.receipt),
           this.now(now),
         );
       this.db
@@ -977,7 +1046,7 @@ DROP TABLE applications_v01;`);
       this.event(application.job_id, "application.reconciled_submitted", {
         applicationId: input.applicationId,
         attemptId: input.attemptId,
-        receiptHash: input.receiptHash,
+        receiptHash: validated.receiptHash,
       });
       this.db.exec("COMMIT");
     } catch (error) {

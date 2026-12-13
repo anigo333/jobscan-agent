@@ -444,6 +444,37 @@ test("database boundary rejects illegal application and attempt lifecycle writes
   store.close();
 });
 
+test("receipt persistence cannot trust a caller to pre-validate forged evidence", async () => {
+  const { store } = await queuedStore();
+  const claim = store.claimAttempt({
+    worker: "worker-a",
+    leaseSeconds: 300,
+    ...hashes,
+  })!;
+
+  assert.throws(
+    () =>
+      store.recordValidatedReceipt({
+        ...claim,
+        receipt: { forged: true },
+        receiptHash: "f".repeat(64),
+      }),
+    /receipt/i,
+  );
+  assert.equal(store.listApplications()[0]?.status, "applying");
+  assert.equal(store.listAttempts()[0]?.status, "applying");
+  assert.equal(
+    (
+      store
+        .raw()
+        .prepare("SELECT count(*) AS count FROM application_receipts")
+        .get() as { count: number }
+    ).count,
+    0,
+  );
+  store.close();
+});
+
 test("malformed and duplicate receipts cannot create submitted applications", async () => {
   const { store } = await queuedStore(["one", "two"]);
   let firstReceipt: unknown;
