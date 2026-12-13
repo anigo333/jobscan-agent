@@ -38,11 +38,37 @@ export interface AtsWorkflow {
   >;
 }
 
+class WorkflowExecutionTimeoutError extends Error {
+  constructor() {
+    super("workflow execution timed out without terminal evidence");
+    this.name = "WorkflowExecutionTimeoutError";
+  }
+}
+
 export class ApplicationCoordinator {
   constructor(
     readonly store: Store,
     readonly workflow: AtsWorkflow,
+    readonly options: Readonly<{ executionTimeoutMs?: number }> = {},
   ) {}
+
+  async #execute(context: WorkflowContext) {
+    const timeoutMs = this.options.executionTimeoutMs ?? 300_000;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        this.workflow.execute(context),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new WorkflowExecutionTimeoutError()),
+            timeoutMs,
+          );
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
 
   async processNext(
     worker: string,
@@ -57,9 +83,9 @@ export class ApplicationCoordinator {
     const job = this.store.getJob(claim.jobId) as NormalizedJob;
     const context: WorkflowContext = { ...claim, job };
     try {
-      let result = await this.workflow.execute(context);
+      let result = await this.#execute(context);
       if (result.status === "challenge_retry") {
-        result = await this.workflow.execute(context);
+        result = await this.#execute(context);
         if (result.status === "challenge_retry")
           result = {
             status: "automation_blocked",
@@ -90,12 +116,16 @@ export class ApplicationCoordinator {
       });
       return result.status;
     } catch (error) {
-      this.store.finishAttempt(claim.applicationId, "failed_terminal", {
+      const status =
+        error instanceof WorkflowExecutionTimeoutError
+          ? "submission_uncertain"
+          : "failed_terminal";
+      this.store.finishAttempt(claim.applicationId, status, {
         reason: error instanceof Error ? error.message : String(error),
         worker,
         attemptId: claim.attemptId,
       });
-      return "failed_terminal";
+      return status;
     }
   }
 

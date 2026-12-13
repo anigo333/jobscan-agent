@@ -149,6 +149,22 @@ test("attempts persist exact bindings and only validated workflow receipts can s
   store.close();
 });
 
+test("legacy claims cannot bypass the receipt gate with a raw submitted update", async () => {
+  const { store } = await queuedStore();
+  const claim = store.claim("legacy-worker", 300)!;
+
+  assert.throws(
+    () =>
+      store
+        .raw()
+        .prepare("UPDATE applications SET status='submitted' WHERE id=?")
+        .run(claim.applicationId),
+    /submitted.*receipt/i,
+  );
+  assert.equal(store.listApplications()[0]?.status, "applying");
+  store.close();
+});
+
 test("malformed and duplicate receipts cannot create submitted applications", async () => {
   const { store } = await queuedStore(["one", "two"]);
   let firstReceipt: unknown;
@@ -215,7 +231,28 @@ test("missing facts and exhausted challenges block one item while queue continue
   store.close();
 });
 
-test("timeouts and stale leases become uncertain and require reconciliation before retry", async () => {
+test("workflow execution timeout becomes submission uncertain", async () => {
+  const { store } = await queuedStore();
+  const coordinator = new ApplicationCoordinator(
+    store,
+    {
+      name: "greenhouse",
+      execute: async () => await new Promise(() => {}),
+      reconcile: async () => ({ status: "not_submitted" }),
+    },
+    { executionTimeoutMs: 5 },
+  );
+
+  assert.equal(
+    await coordinator.processNext("worker", hashes),
+    "submission_uncertain",
+  );
+  assert.equal(store.listApplications()[0]?.status, "submission_uncertain");
+  assert.equal(store.listAttempts()[0]?.status, "submission_uncertain");
+  store.close();
+});
+
+test("stale leases become uncertain and require reconciliation before retry", async () => {
   const { store } = await queuedStore();
   const claim = store.claimAttempt({
     worker: "worker",

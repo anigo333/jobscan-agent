@@ -65,7 +65,7 @@ test("heartbeat cannot revive an expired lease", async () => {
   db.close();
 });
 
-test("submitted requires nonempty receipt and daily quota is enforced", async () => {
+test("legacy finish cannot submit even with its deprecated evidence file", async () => {
   const { root, db } = await store();
   db.upsertJob(job);
   db.recordEvaluation(job.id, "v1", "eligible", []);
@@ -91,24 +91,15 @@ test("submitted requires nonempty receipt and daily quota is enforced", async ()
       confirmation: "ABC-123",
     }),
   );
-  db.finish(claim.applicationId, "submitted", {
-    evidencePath: receipt,
-    worker: claim.worker,
-    attemptId: claim.attemptId,
-  });
-  assert.ok(db.countSubmittedOn(new Date().toISOString().slice(0, 10)) >= 1);
-  assert.equal(db.listApplications()[0]?.status, "submitted");
   assert.throws(
     () =>
-      db.finish(claim.applicationId, "blocked", {
+      db.finish(claim.applicationId, "submitted", {
+        evidencePath: receipt,
         worker: claim.worker,
         attemptId: claim.attemptId,
       }),
-    /invalid application transition/,
+    /submitted.*receipt/i,
   );
-  assert.throws(
-    () => db.retry(claim.applicationId),
-    /invalid application transition/,
-  );
+  assert.equal(db.listApplications()[0]?.status, "applying");
   db.close();
 });

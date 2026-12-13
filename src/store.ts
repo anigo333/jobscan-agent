@@ -102,7 +102,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS evaluations_frozen_identity_unique
 ON evaluations(job_id,profile_id,profile_version,criteria_version,job_content_hash);
 CREATE UNIQUE INDEX IF NOT EXISTS applications_evaluation_unique
 ON applications(evaluation_id) WHERE evaluation_id IS NOT NULL;
-CREATE TRIGGER IF NOT EXISTS applications_submitted_requires_receipt BEFORE UPDATE OF status ON applications WHEN NEW.status='submitted' AND (OLD.status!='applying' OR EXISTS(SELECT 1 FROM application_attempts a WHERE a.application_id=NEW.id AND a.attempt_id=(SELECT attempt_id FROM applications WHERE id=NEW.id))) AND NOT EXISTS(SELECT 1 FROM application_receipts r WHERE r.application_id=NEW.id AND r.attempt_id=(SELECT attempt_id FROM applications WHERE id=NEW.id)) BEGIN SELECT RAISE(ABORT,'submitted requires validated receipt'); END;
+DROP TRIGGER IF EXISTS applications_submitted_requires_receipt;
+CREATE TRIGGER applications_submitted_requires_receipt BEFORE UPDATE OF status ON applications WHEN NEW.status='submitted' AND NOT EXISTS(SELECT 1 FROM application_receipts r WHERE r.application_id=NEW.id AND r.attempt_id=(SELECT attempt_id FROM applications WHERE id=NEW.id)) BEGIN SELECT RAISE(ABORT,'submitted requires validated receipt'); END;
 CREATE TRIGGER IF NOT EXISTS attempts_no_delete BEFORE DELETE ON application_attempts BEGIN SELECT RAISE(ABORT,'application attempts are immutable history'); END;
 CREATE TRIGGER IF NOT EXISTS receipts_no_update BEFORE UPDATE ON application_receipts BEGIN SELECT RAISE(ABORT,'application receipts are immutable'); END;
 CREATE TRIGGER IF NOT EXISTS receipts_no_delete BEFORE DELETE ON application_receipts BEGIN SELECT RAISE(ABORT,'application receipts are immutable'); END;
