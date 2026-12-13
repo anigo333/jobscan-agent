@@ -419,6 +419,43 @@ test("workflow execution timeout becomes submission uncertain", async () => {
   store.close();
 });
 
+test("workflow execution timeout aborts the losing workflow before later browser actions", async () => {
+  const { store } = await queuedStore();
+  let clicked = false;
+  let observedAbort = false;
+  const coordinator = new ApplicationCoordinator(
+    store,
+    {
+      name: "greenhouse",
+      execute: async (_context, options) => {
+        await new Promise<void>((resolve) => {
+          options.signal.addEventListener(
+            "abort",
+            () => {
+              observedAbort = true;
+              resolve();
+            },
+            { once: true },
+          );
+        });
+        if (!options.signal.aborted) clicked = true;
+        return { status: "failed_terminal", reason: "cancelled" };
+      },
+      reconcile: async () => ({ status: "not_submitted" }),
+    },
+    { executionTimeoutMs: 5 },
+  );
+
+  assert.equal(
+    await coordinator.processNext("worker", hashes),
+    "submission_uncertain",
+  );
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(observedAbort, true);
+  assert.equal(clicked, false);
+  store.close();
+});
+
 test("stale leases become uncertain and require reconciliation before retry", async () => {
   const { store } = await queuedStore();
   const claim = store.claimAttempt({

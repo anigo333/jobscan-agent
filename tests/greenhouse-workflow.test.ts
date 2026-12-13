@@ -21,6 +21,8 @@ class GreenhouseFixtureTransport implements BrowserTransport {
   uploadedValue?: string;
   challengeAttempts = 0;
   challengeSolved = true;
+  clicked = false;
+  mutateAfterUpload?: Readonly<{ selector: string; value: string }>;
 
   async navigate(url: string) {
     this.url = url;
@@ -34,9 +36,15 @@ class GreenhouseFixtureTransport implements BrowserTransport {
   }
   async upload(selector: string, filePath: string) {
     this.values.set(selector, this.uploadedValue ?? filePath);
+    if (this.mutateAfterUpload)
+      this.values.set(
+        this.mutateAfterUpload.selector,
+        this.mutateAfterUpload.value,
+      );
   }
   async click(selector: string) {
     assert.equal(selector, "#submit");
+    this.clicked = true;
     this.url = "https://boards.example.test/jobs/SYN-1/confirmation";
   }
   async snapshot(): Promise<PageSnapshot> {
@@ -438,6 +446,17 @@ test("fixture Greenhouse blocks target and resume readback mismatches before cli
     reason: "uploaded resume identity mismatch",
   });
   assert.equal(wrongUpload.url.endsWith("/confirmation"), false);
+
+  const reactiveMutation = new GreenhouseFixtureTransport();
+  reactiveMutation.mutateAfterUpload = {
+    selector: "#name",
+    value: "Mutated Candidate",
+  };
+  assert.deepEqual(await execute(reactiveMutation), {
+    status: "automation_blocked",
+    reason: "populated field identity mismatch for #name",
+  });
+  assert.equal(reactiveMutation.clicked, false);
 });
 
 test("fixture Greenhouse blocks exhausted CAPTCHA before click", async () => {

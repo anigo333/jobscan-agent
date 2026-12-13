@@ -28,12 +28,26 @@ export class GreenhouseFixtureWorkflow implements AtsWorkflow {
   readonly name = "greenhouse";
   constructor(readonly options: Options) {}
 
-  async #step(action: BrowserAction) {
-    await this.options.heartbeat();
-    return this.options.browser.execute(action);
+  #checkCancelled(signal: AbortSignal) {
+    if (signal.aborted) throw signal.reason ?? new Error("workflow cancelled");
   }
 
-  async execute(context: WorkflowContext): Promise<WorkflowResult> {
+  async #step(action: BrowserAction, signal: AbortSignal) {
+    this.#checkCancelled(signal);
+    await this.options.heartbeat();
+    this.#checkCancelled(signal);
+    const result = await this.options.browser.execute(action);
+    this.#checkCancelled(signal);
+    return result;
+  }
+
+  async execute(
+    context: WorkflowContext,
+    options: Readonly<{ signal: AbortSignal }> = {
+      signal: new AbortController().signal,
+    },
+  ): Promise<WorkflowResult> {
+    const { signal } = options;
     if (this.options.applicationsEnabled !== true)
       return {
         status: "automation_blocked",
@@ -58,6 +72,7 @@ export class GreenhouseFixtureWorkflow implements AtsWorkflow {
 
     try {
       await this.options.heartbeat();
+      this.#checkCancelled(signal);
       await this.options.browser.openAttempt({
         attemptId: context.attemptId,
         profileSnapshot: {
@@ -74,8 +89,12 @@ export class GreenhouseFixtureWorkflow implements AtsWorkflow {
         artifactDirectory: this.options.artifactDirectory ?? "",
         policy: { applicationsEnabled: this.options.applicationsEnabled },
       });
-      await this.#step({ type: "navigate", url: context.job.canonicalUrl });
+      await this.#step(
+        { type: "navigate", url: context.job.canonicalUrl },
+        signal,
+      );
       const identity = await this.options.browser.snapshot();
+      this.#checkCancelled(signal);
       await this.options.heartbeat();
       if (
         identity.url !== context.job.canonicalUrl ||
@@ -90,10 +109,13 @@ export class GreenhouseFixtureWorkflow implements AtsWorkflow {
           reason: "Greenhouse target identity mismatch",
         };
       if (/captcha|recaptcha|hcaptcha/i.test(identity.text)) {
-        const challenge = await this.#step({
-          type: "challenge",
-          text: identity.text,
-        });
+        const challenge = await this.#step(
+          {
+            type: "challenge",
+            text: identity.text,
+          },
+          signal,
+        );
         if (!challenge.ok)
           return {
             status: "automation_blocked",
@@ -130,7 +152,7 @@ export class GreenhouseFixtureWorkflow implements AtsWorkflow {
             policy: { applicationsEnabled: this.options.applicationsEnabled },
           },
         },
-        { signal: new AbortController().signal },
+        { signal },
       );
       const evidenceIds = (generated.output as { evidenceIds?: unknown })
         .evidenceIds;
@@ -141,26 +163,42 @@ export class GreenhouseFixtureWorkflow implements AtsWorkflow {
         throw new MissingAuthoritativeFactError("leadership_evidence");
       const narrative = this.options.answers.narrative(evidenceIds);
 
-      await this.#step({ type: "fill", selector: "#name", value: fullName });
-      await this.#step({ type: "fill", selector: "#email", value: email });
-      await this.#step({
-        type: "fill",
-        selector: "#leadership",
-        value: narrative.text,
-      });
-      await this.#step({
-        type: "upload",
-        selector: "#resume",
-        path: this.options.resumePath,
-      });
-      const uploaded = await this.#step({ type: "read", selector: "#resume" });
-      if (uploaded.observed !== this.options.resumePath)
-        return {
-          status: "automation_blocked",
-          reason: "uploaded resume identity mismatch",
-        };
-      await this.#step({ type: "click", selector: "#submit" });
+      const populatedFields = [
+        ["#name", fullName],
+        ["#email", email],
+        ["#leadership", narrative.text],
+      ] as const;
+      for (const [selector, value] of populatedFields)
+        await this.#step({ type: "fill", selector, value }, signal);
+      await this.#step(
+        {
+          type: "upload",
+          selector: "#resume",
+          path: this.options.resumePath,
+        },
+        signal,
+      );
+      const expectedReadbacks = [
+        ...populatedFields,
+        ["#resume", this.options.resumePath] as const,
+      ];
+      for (const [selector, expected] of expectedReadbacks) {
+        const readback = await this.#step(
+          { type: "read", selector },
+          signal,
+        );
+        if (readback.observed !== expected)
+          return {
+            status: "automation_blocked",
+            reason:
+              selector === "#resume"
+                ? "uploaded resume identity mismatch"
+                : `populated field identity mismatch for ${selector}`,
+          };
+      }
+      await this.#step({ type: "click", selector: "#submit" }, signal);
       const confirmation = await this.options.browser.snapshot();
+      this.#checkCancelled(signal);
       await this.options.heartbeat();
       if (!/application received/i.test(confirmation.text))
         return {

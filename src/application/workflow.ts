@@ -29,7 +29,10 @@ export type WorkflowResult =
 
 export interface AtsWorkflow {
   readonly name: string;
-  execute(context: WorkflowContext): Promise<WorkflowResult>;
+  execute(
+    context: WorkflowContext,
+    options: Readonly<{ signal: AbortSignal }>,
+  ): Promise<WorkflowResult>;
   reconcile(
     context: WorkflowContext,
   ): Promise<
@@ -54,15 +57,17 @@ export class ApplicationCoordinator {
 
   async #execute(context: WorkflowContext) {
     const timeoutMs = this.options.executionTimeoutMs ?? 300_000;
+    const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       return await Promise.race([
-        this.workflow.execute(context),
+        this.workflow.execute(context, { signal: controller.signal }),
         new Promise<never>((_, reject) => {
-          timer = setTimeout(
-            () => reject(new WorkflowExecutionTimeoutError()),
-            timeoutMs,
-          );
+          timer = setTimeout(() => {
+            const error = new WorkflowExecutionTimeoutError();
+            reject(error);
+            controller.abort(error);
+          }, timeoutMs);
         }),
       ]);
     } finally {
