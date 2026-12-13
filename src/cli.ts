@@ -11,6 +11,7 @@ import {
   type Readiness,
 } from "./onboarding/profiles.js";
 import { ResumeStore } from "./resume/artifacts.js";
+import { startLocalServer } from "./server/index.js";
 function option(args: string[], name: string, def?: string) {
   const i = args.indexOf(name);
   return i >= 0 ? args[i + 1] : def;
@@ -52,9 +53,27 @@ async function main() {
     return;
   }
   if (command === "start") {
-    throw new Error(
-      "local service runtime is not implemented yet; use start --check to validate configuration",
+    await loadConfig(home);
+    const host = option(rest, "--host", "127.0.0.1")!;
+    const port = Number(option(rest, "--port", "3210"));
+    if (!Number.isInteger(port) || port < 0 || port > 65535)
+      throw new Error("port must be an integer from 0 through 65535");
+    const service = await startLocalServer(home, {
+      host,
+      port,
+      authToken: process.env.JOBSCAN_AUTH_TOKEN,
+      allowPublicBind: rest.includes("--allow-public-bind"),
+      log: (event) => console.error(JSON.stringify(event)),
+    });
+    console.log(
+      `Jobscan local UI: http://${service.host}:${service.port}/?token=${encodeURIComponent(service.authToken)}`,
     );
+    await new Promise<void>((resolve) => {
+      const shutdown = () => void service.close().then(resolve);
+      process.once("SIGINT", shutdown);
+      process.once("SIGTERM", shutdown);
+    });
+    return;
   }
   if (command === "backup") {
     await backupDatabase(path.join(home, "jobscan.db"), path.resolve(rest[0]!));
