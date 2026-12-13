@@ -537,20 +537,23 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
     const parsed = importSchema.parse(YAML.parse(source));
     const sourceHash = createHash("sha256").update(source).digest("hex");
     const id = hash({ profileId: row.id, sourceHash });
-    const existing = this.db
-      .prepare(
-        "SELECT id,status FROM profile_imports WHERE id=? AND profile_id=?",
-      )
-      .get(id, row.id) as { id: string; status: string } | undefined;
-    if (existing)
-      return {
-        id: existing.id,
-        sourceHash,
-        status: existing.status,
-        count: parsed.facts.length,
-      };
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      this.mutable(this.row(slug));
+      const existing = this.db
+        .prepare(
+          "SELECT id,status FROM profile_imports WHERE id=? AND profile_id=?",
+        )
+        .get(id, row.id) as { id: string; status: string } | undefined;
+      if (existing) {
+        this.db.exec("COMMIT");
+        return {
+          id: existing.id,
+          sourceHash,
+          status: existing.status,
+          count: parsed.facts.length,
+        };
+      }
       this.db
         .prepare("INSERT INTO profile_imports VALUES(?,?,?,?,?,?)")
         .run(
@@ -652,13 +655,14 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
     const actorIdentity = actor?.trim();
     if (!actorIdentity) throw new Error("actor identity is required");
     const row = this.row(slug);
-    const imported = this.db
-      .prepare("SELECT profile_id FROM profile_imports WHERE id=?")
-      .get(importId) as { profile_id: string } | undefined;
-    if (!imported || imported.profile_id !== row.id)
-      throw new Error("import not found for profile");
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      this.mutable(this.row(slug));
+      const imported = this.db
+        .prepare("SELECT profile_id FROM profile_imports WHERE id=?")
+        .get(importId) as { profile_id: string } | undefined;
+      if (!imported || imported.profile_id !== row.id)
+        throw new Error("import not found for profile");
       for (const factId of factIds) {
         const item = this.db
           .prepare(
@@ -846,7 +850,15 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
     slug: string,
     targetRole: string,
     candidatePath: string,
+    resumePath: string,
   ) {
+    const resume = await readFile(resumePath, "utf8");
+    if (!resume.trim()) throw new Error("legacy resume is invalid or empty");
+    if (
+      resume.trim() ===
+      "# Example Candidate\n\nReplace this file with a truthful master resume."
+    )
+      throw new Error("legacy resume contains the setup placeholder");
     const source = candidateSchema.parse(
       YAML.parse(await readFile(candidatePath, "utf8")),
     );

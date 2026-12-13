@@ -360,6 +360,8 @@ test("profile artifacts use private POSIX permissions where supported", async (t
 test("legacy v0.1 candidate migration is explicit and rejects setup placeholders", async () => {
   const { root, profiles } = await profileStore();
   const candidate = path.join(root, "candidate.yaml");
+  const resume = path.join(root, "resume.md");
+  await writeFile(resume, "# Synthetic Candidate\n\nSynthetic experience.\n");
   await writeFile(
     candidate,
     YAML.stringify({
@@ -371,7 +373,7 @@ test("legacy v0.1 candidate migration is explicit and rejects setup placeholders
     }),
   );
   await assert.rejects(
-    profiles.migrateLegacyCandidate("legacy", "Engineering", candidate),
+    profiles.migrateLegacyCandidate("legacy", "Engineering", candidate, resume),
     /placeholder/,
   );
   assert.equal(profiles.list().length, 0);
@@ -392,6 +394,7 @@ test("legacy v0.1 candidate migration is explicit and rejects setup placeholders
     "legacy",
     "Engineering",
     candidate,
+    resume,
   );
   assert.equal(migrated.version, 2);
   assert.equal(profiles.validate("legacy", "apply").ready, true);
@@ -401,6 +404,8 @@ test("legacy v0.1 candidate migration is explicit and rejects setup placeholders
 test("legacy v0.1 migration rejects missing work-authorization authority", async () => {
   const { root, profiles } = await profileStore();
   const candidate = path.join(root, "candidate.yaml");
+  const resume = path.join(root, "resume.md");
+  await writeFile(resume, "# Synthetic Candidate\n\nSynthetic experience.\n");
   await writeFile(
     candidate,
     YAML.stringify({
@@ -416,8 +421,41 @@ test("legacy v0.1 migration rejects missing work-authorization authority", async
   );
 
   await assert.rejects(
-    profiles.migrateLegacyCandidate("legacy", "Engineering", candidate),
+    profiles.migrateLegacyCandidate("legacy", "Engineering", candidate, resume),
     /work authorization countries/,
+  );
+  assert.equal(profiles.list().length, 0);
+  profiles.close();
+});
+
+test("legacy v0.1 migration rejects the exact scaffold resume placeholder", async () => {
+  const { root, profiles } = await profileStore();
+  const candidate = path.join(root, "candidate.yaml");
+  const resume = path.join(root, "resume.md");
+  await writeFile(
+    candidate,
+    YAML.stringify({
+      version: 1,
+      identity: {
+        name: "Synthetic Candidate",
+        email: "candidate@example.test",
+      },
+      workAuthorization: {
+        countries: ["US"],
+        requiresSponsorship: false,
+      },
+      locations: { countries: ["US"], remote: true, relocation: false },
+      approvedAnswers: {},
+    }),
+  );
+  await writeFile(
+    resume,
+    "# Example Candidate\n\nReplace this file with a truthful master resume.\n",
+  );
+
+  await assert.rejects(
+    profiles.migrateLegacyCandidate("legacy", "Engineering", candidate, resume),
+    /resume.*placeholder/,
   );
   assert.equal(profiles.list().length, 0);
   profiles.close();
@@ -570,5 +608,32 @@ test("import disposition is identity-bound, profile-isolated, final, and immutab
       .prepare("DELETE FROM profile_import_items WHERE import_id=?")
       .run(staged.id),
   );
+  profiles.close();
+});
+
+test("archived profiles fail closed before staging or resolving imports", async () => {
+  const { root, profiles } = await profileStore();
+  profiles.create("platform", "Platform Director");
+  const source = path.join(root, "archived-import.yaml");
+  await writeFile(
+    source,
+    YAML.stringify({
+      synthetic: true,
+      facts: [
+        { id: "name", field: "identity.name", value: "Synthetic Candidate" },
+      ],
+    }),
+  );
+  const staged = await profiles.stageImport("platform", source);
+  profiles.archive("platform");
+
+  await assert.rejects(profiles.stageImport("platform", source), /archived/);
+  assert.throws(
+    () => profiles.acceptImport("platform", staged.id, ["name"], "owner:test"),
+    /archived/,
+  );
+  assert.deepEqual(profiles.show("platform").facts, []);
+  assert.equal(profiles.showImport("platform", staged.id).items[0]?.status, "staged");
+  assert.equal(profiles.listImports("platform").length, 1);
   profiles.close();
 });

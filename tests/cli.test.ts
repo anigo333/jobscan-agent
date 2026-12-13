@@ -242,6 +242,53 @@ test("doctor reports model and browser readiness independently without requiring
   assert.ok(result.errors.every((x) => !/hermes/i.test(x)));
 });
 
+test("profile migrate-v0.1 uses setup paths and requires a non-placeholder resume", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "jobscan-profile-migrate-cli-"));
+  assert.equal(run(root, "setup", "--non-interactive").status, 0);
+  await writeFile(
+    path.join(root, "candidate.yaml"),
+    YAML.stringify({
+      version: 1,
+      identity: {
+        name: "Synthetic Candidate",
+        email: "candidate@example.test",
+      },
+      workAuthorization: {
+        countries: ["US"],
+        requiresSponsorship: false,
+      },
+      locations: { countries: ["US"], remote: true, relocation: false },
+      approvedAnswers: {},
+    }),
+  );
+
+  const rejected = run(
+    root,
+    "profile",
+    "migrate-v0.1",
+    "legacy",
+    "--target",
+    "Engineering",
+  );
+  assert.equal(rejected.status, 1);
+  assert.match(rejected.stderr, /resume.*placeholder/);
+
+  await writeFile(
+    path.join(root, "resume.md"),
+    "# Synthetic Candidate\n\nSynthetic experience.\n",
+  );
+  const migrated = run(
+    root,
+    "profile",
+    "migrate-v0.1",
+    "legacy",
+    "--target",
+    "Engineering",
+  );
+  assert.equal(migrated.status, 0, migrated.stderr);
+  assert.match(migrated.stdout, /"version": 2/);
+});
+
 test("profile CLI exposes lifecycle, staging decisions, mutation, and readiness", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "jobscan-profile-cli-"));
   assert.equal(run(root, "setup", "--non-interactive").status, 0);

@@ -214,7 +214,8 @@ async function profileCommand(
       await profiles.migrateLegacyCandidate(
         rest[0]!,
         option(rest, "--target")!,
-        option(rest, "--candidate")!,
+        option(rest, "--candidate", path.join(home, "candidate.yaml"))!,
+        option(rest, "--resume", path.join(home, "resume.md"))!,
       ),
     );
   } else if (action === "import") {
