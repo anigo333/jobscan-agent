@@ -282,6 +282,7 @@ async function profileCommand(
           value: factValue(option(rest, "--value")!),
           authority: "verified",
           provenance: option(rest, "--provenance", "owner")!,
+          ownership: { profile: slug! },
         }),
       );
     else if (mutation === "amend")

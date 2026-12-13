@@ -60,7 +60,7 @@ test("master and exact-job artifacts remain evidence-grounded, immutable, and ve
       company: "Synthetic Systems",
       contentHash: sha256("synthetic job revision 1"),
       requirements: [
-        "40 test regions",
+        "Directed a synthetic platform across 40 test regions.",
         "global platform leadership",
         "Kubernetes",
       ],

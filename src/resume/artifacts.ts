@@ -9,6 +9,11 @@ import {
 import * as path from "node:path";
 import { z } from "zod";
 import { ProfileStore, type ProfileFact } from "../onboarding/profiles.js";
+import {
+  classifyRequirements,
+  resolveEvidenceClaim,
+  selectResumeEvidence,
+} from "./evidence.js";
 
 const jobSchema = z.object({
   id: z.string().regex(/^[A-Za-z0-9._:-]+$/, "invalid job id"),
@@ -111,15 +116,6 @@ function claimText(fact: ProfileFact) {
   return String(fact.value);
 }
 
-function eligibleFacts(slug: string, facts: ProfileFact[]) {
-  return facts.filter(
-    (fact) =>
-      fact.authority === "verified" &&
-      (fact.field === "identity.name" || fact.field.startsWith("resume.")) &&
-      (!fact.ownership || fact.ownership.profile === slug),
-  );
-}
-
 function markdownFor(facts: ProfileFact[], job?: JobEvidence) {
   const name = facts.find((fact) => fact.field === "identity.name");
   const narrative = facts.filter((fact) => fact.field.startsWith("resume."));
@@ -135,42 +131,31 @@ function markdownFor(facts: ProfileFact[], job?: JobEvidence) {
 function auditFor(slug: string, facts: ProfileFact[]) {
   return {
     schemaVersion: 1,
-    claims: facts.map((fact) => ({
-      text: claimText(fact),
-      field: fact.field,
-      evidenceIds: [fact.id],
-      provenance: fact.provenance,
-      ownership: fact.ownership ?? { profile: slug },
-      boundary: "exact",
-      permittedVariants: fact.allowedVariants ?? [],
-    })),
+    claims: facts.map((fact) => {
+      const claim = resolveEvidenceClaim(slug, facts, {
+        evidenceId: fact.id,
+        text: claimText(fact),
+      });
+      return {
+        text: claim.text,
+        field: fact.field,
+        evidenceIds: [claim.evidenceId],
+        provenance: fact.provenance,
+        ownership: fact.ownership,
+        boundary: claim.boundary,
+        permittedVariants: fact.allowedVariants ?? [],
+      };
+    }),
   };
 }
 
-function omissionReport(job: JobEvidence, facts: ProfileFact[]) {
-  const evidence = facts.flatMap((fact) => [
-    claimText(fact),
-    ...(fact.allowedVariants ?? []),
-  ]);
-  const prohibited = facts.flatMap((fact) => fact.prohibitedInferences ?? []);
-  const omissions: Array<{
-    requirement: string;
-    reason: "prohibited_inference" | "unsupported";
-  }> = [];
-  for (const requirement of job.requirements) {
-    const normalized = requirement.toLowerCase();
-    if (
-      evidence.some(
-        (item) =>
-          normalized.includes(item.toLowerCase()) ||
-          item.toLowerCase().includes(normalized),
-      )
-    )
-      continue;
-    if (prohibited.some((item) => normalized.includes(item.toLowerCase())))
-      omissions.push({ requirement, reason: "prohibited_inference" });
-    else omissions.push({ requirement, reason: "unsupported" });
-  }
+function omissionReport(slug: string, job: JobEvidence, facts: ProfileFact[]) {
+  const omissions = classifyRequirements(slug, facts, job.requirements).flatMap(
+    (result) =>
+      result.classification === "supported"
+        ? []
+        : [{ requirement: result.requirement, reason: result.classification }],
+  );
   return { schemaVersion: 1, jobId: job.id, omissions };
 }
 
@@ -207,7 +192,9 @@ export class ResumeStore {
     const audit = JSON.stringify(auditFor(slug, facts), null, 2) + "\n";
     const omissions =
       JSON.stringify(
-        job ? omissionReport(job, facts) : { schemaVersion: 1, omissions: [] },
+        job
+          ? omissionReport(slug, job, facts)
+          : { schemaVersion: 1, omissions: [] },
         null,
         2,
       ) + "\n";
@@ -242,7 +229,7 @@ export class ResumeStore {
     const profile = this.profiles.showVersion(slug, current.version);
     if (!this.profiles.verifyVersion(slug, current.version).valid)
       throw new Error("profile authority is invalid");
-    const facts = eligibleFacts(slug, profile.facts);
+    const facts = selectResumeEvidence(slug, profile.facts);
     if (!facts.some((fact) => fact.field === "identity.name"))
       throw new Error("resume requires verified identity.name evidence");
     return this.writeArtifact(
@@ -268,7 +255,7 @@ export class ResumeStore {
     const profile = this.profiles.showVersion(slug, current.version);
     if (!this.profiles.verifyVersion(slug, current.version).valid)
       throw new Error("profile authority is invalid");
-    const facts = eligibleFacts(slug, profile.facts);
+    const facts = selectResumeEvidence(slug, profile.facts);
     if (!facts.some((fact) => fact.field === "identity.name"))
       throw new Error("resume requires verified identity.name evidence");
     return this.writeArtifact(
