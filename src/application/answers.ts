@@ -71,6 +71,7 @@ export class AuthoritativeAnswers {
     if (
       !Object.hasOwn(this.#facts, key) ||
       fact?.value === undefined ||
+      (typeof fact.value === "string" && fact.value.trim().length === 0) ||
       fact.provenance.trim().length === 0
     )
       return {

@@ -131,6 +131,31 @@ test("answer resolution rejects absent values and ungrounded narratives", () => 
   });
 });
 
+test("answer resolution rejects empty and whitespace-only string facts without rejecting false or zero", () => {
+  const answers = new AuthoritativeAnswers({
+    facts: {
+      empty: { value: "", provenance: "owner-confirmed:synthetic" },
+      whitespace: { value: " \t\n", provenance: "owner-confirmed:synthetic" },
+      false_value: { value: false, provenance: "owner-confirmed:synthetic" },
+      zero_value: { value: 0, provenance: "owner-confirmed:synthetic" },
+    },
+    evidence: {},
+  });
+
+  for (const key of ["empty", "whitespace"]) {
+    assert.deepEqual(answers.resolveFact(key), {
+      status: "blocked_missing_fact",
+      error: {
+        code: "missing_authoritative_fact",
+        key,
+        message: `missing authoritative fact: ${key}`,
+      },
+    });
+  }
+  assert.equal(answers.fact("false_value"), false);
+  assert.equal(answers.fact("zero_value"), 0);
+});
+
 test("receipt validation requires exact identities, hashes, and external confirmation", () => {
   const expected = {
     schemaVersion: 1 as const,

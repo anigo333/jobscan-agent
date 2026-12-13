@@ -240,7 +240,86 @@ test("fixture Greenhouse blocks a missing authoritative fact before browser data
   });
   assert.equal(transport.values.size, 0);
   assert.equal(transport.url.endsWith("/confirmation"), false);
-  assert.equal(transport.closed, true);
+  assert.equal(transport.closed, false);
+});
+
+test("fixture Greenhouse blocks whitespace-only required identity facts before opening the browser", async (t) => {
+  for (const blankKey of ["full_name", "email"] as const) {
+    await t.test(blankKey, async () => {
+      const transport = new GreenhouseFixtureTransport();
+      let opened = false;
+      const browser = new BrowserWorker({
+        backend: "fixture",
+        openTransport: async () => {
+          opened = true;
+          return transport;
+        },
+        maxChallengeAttempts: 1,
+      });
+      const facts = {
+        full_name: {
+          value: "Synthetic Candidate",
+          provenance: "owner-confirmed:synthetic",
+        },
+        email: {
+          value: "candidate@example.test",
+          provenance: "owner-confirmed:synthetic",
+        },
+      };
+      facts[blankKey] = {
+        value: " \t\n",
+        provenance: "owner-confirmed:synthetic",
+      };
+      const result = await new GreenhouseFixtureWorkflow({
+        runtime: new AgentRuntime({
+          provider: {
+            complete: async () => ({
+              content: JSON.stringify({ evidenceIds: ["ev"] }),
+              toolCalls: [],
+              usage: { inputTokens: 1, outputTokens: 1 },
+            }),
+          },
+          tools: [],
+          budget: { maxTurns: 1, maxToolCalls: 0, maxTokens: 10 },
+        }),
+        browser,
+        answers: new AuthoritativeAnswers({
+          facts,
+          evidence: { ev: { id: "ev", text: "Synthetic evidence." } },
+        }),
+        resumePath: "/does/not/matter.pdf",
+        heartbeat: async () => {},
+        applicationsEnabled: true,
+        resumeHash: "a".repeat(64),
+        auditHash: "b".repeat(64),
+        screenshotPath: "/tmp/confirmation.png",
+      }).execute({
+        applicationId: 1,
+        attemptId: context.attemptId,
+        profileId: "synthetic-profile",
+        profileVersion: 3,
+        job: {
+          id: "greenhouse:synthetic:1",
+          provider: "greenhouse",
+          sourceKey: "synthetic",
+          title: "Synthetic Engineer",
+          company: "Synthetic Corp",
+          canonicalUrl: "https://boards.example.test/jobs/SYN-1",
+          requisition: "SYN-1",
+          description: "Synthetic fixture only.",
+          locations: [{ country: "US", remote: true }],
+        },
+      });
+
+      assert.deepEqual(result, {
+        status: "blocked_missing_fact",
+        reason: `missing authoritative fact: ${blankKey}`,
+      });
+      assert.equal(opened, false);
+      assert.equal(transport.clicked, false);
+      assert.equal(transport.url, "about:blank");
+    });
+  }
 });
 
 test("fixture Greenhouse retries a supported challenge and continues after success", async () => {
@@ -483,7 +562,19 @@ test("fixture Greenhouse blocks exhausted CAPTCHA before click", async () => {
       openTransport: async () => transport,
       maxChallengeAttempts: 2,
     }),
-    answers: new AuthoritativeAnswers({ facts: {}, evidence: {} }),
+    answers: new AuthoritativeAnswers({
+      facts: {
+        full_name: {
+          value: "Synthetic Candidate",
+          provenance: "owner-confirmed:synthetic",
+        },
+        email: {
+          value: "candidate@example.test",
+          provenance: "owner-confirmed:synthetic",
+        },
+      },
+      evidence: {},
+    }),
     resumePath,
     heartbeat: async () => {},
     applicationsEnabled: true,

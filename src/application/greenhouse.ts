@@ -71,6 +71,10 @@ export class GreenhouseFixtureWorkflow implements AtsWorkflow {
       };
 
     try {
+      const fullName = this.options.answers.fact("full_name");
+      const email = this.options.answers.fact("email");
+      if (typeof fullName !== "string" || typeof email !== "string")
+        throw new MissingAuthoritativeFactError("full_name or email");
       await this.options.heartbeat();
       this.#checkCancelled(signal);
       await this.options.browser.openAttempt({
@@ -123,10 +127,6 @@ export class GreenhouseFixtureWorkflow implements AtsWorkflow {
           };
       }
 
-      const fullName = this.options.answers.fact("full_name");
-      const email = this.options.answers.fact("email");
-      if (typeof fullName !== "string" || typeof email !== "string")
-        throw new MissingAuthoritativeFactError("full_name or email");
       const generated = await this.options.runtime.run(
         {
           objective:
