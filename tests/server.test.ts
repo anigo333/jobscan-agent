@@ -23,6 +23,20 @@ async function json(response: Response) {
   return (await response.json()) as Record<string, any>;
 }
 
+test("local service rejects a non-loopback bind without explicit configuration", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "jobscan-public-bind-"));
+  await initHome(root);
+
+  await assert.rejects(
+    startLocalServer(root, {
+      host: "0.0.0.0",
+      port: 0,
+      authToken: "synthetic-public-bind-token",
+    }),
+    /non-loopback bind requires explicit public-bind configuration/,
+  );
+});
+
 test("loopback service authenticates state and CSRF-protects explicit onboarding and controls", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "jobscan-server-"));
   await initHome(root);

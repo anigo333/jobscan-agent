@@ -105,6 +105,9 @@ def test_stage8_onboarding_queue_and_receipt_inspection_without_submission():
             page.goto(f"{fixture['origin']}/?token={fixture['token']}")
             page.get_by_role("heading", name="Jobscan local control plane").wait_for()
 
+            assert page.url == f"{fixture['origin']}/"
+            assert fixture["token"] not in page.content()
+
             for dependency in ("model", "browser", "sources"):
                 card = page.locator(f'[data-dependency="{dependency}"]')
                 assert card.get_attribute("data-ready") == "false"
