@@ -68,7 +68,7 @@ const context: AttemptContext = {
   policy: { applicationsEnabled: true },
 };
 
-test("fixture Greenhouse execution uses authoritative answers and returns external confirmation observations", async () => {
+test("fixture Greenhouse execution uses authoritative answers and returns external confirmation observations without claiming submission", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "jobscan-greenhouse-"));
   const resumePath = path.join(root, "synthetic-resume.pdf");
   await writeFile(resumePath, "synthetic resume fixture");
@@ -140,8 +140,8 @@ test("fixture Greenhouse execution uses authoritative answers and returns extern
     },
   });
 
-  assert.equal(result.status, "submitted");
-  if (result.status !== "submitted") return;
+  assert.equal(result.status, "external_confirmation");
+  if (result.status !== "external_confirmation") return;
   assert.deepEqual(result.receipt, {
     schemaVersion: 1,
     jobId: "greenhouse:synthetic:1",
@@ -169,6 +169,139 @@ test("fixture Greenhouse execution uses authoritative answers and returns extern
   assert.equal(transport.values.get("#resume"), resumePath);
   assert.ok(heartbeats.length >= 6);
   assert.equal(transport.closed, true);
+});
+
+test("fixture Greenhouse blocks a missing authoritative fact before browser data entry", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "jobscan-greenhouse-"));
+  const resumePath = path.join(root, "synthetic-resume.pdf");
+  await writeFile(resumePath, "synthetic resume fixture");
+  const transport = new GreenhouseFixtureTransport();
+  const result = await new GreenhouseFixtureWorkflow({
+    runtime: new AgentRuntime({
+      provider: {
+        complete: async () => ({
+          content: JSON.stringify({ evidenceIds: ["ev"] }),
+          toolCalls: [],
+          usage: { inputTokens: 1, outputTokens: 1 },
+        }),
+      },
+      tools: [],
+      budget: { maxTurns: 1, maxToolCalls: 0, maxTokens: 10 },
+    }),
+    browser: new BrowserWorker({
+      backend: "fixture",
+      openTransport: async () => transport,
+      maxChallengeAttempts: 1,
+    }),
+    answers: new AuthoritativeAnswers({
+      facts: {
+        full_name: {
+          value: "Synthetic Candidate",
+          provenance: "owner-confirmed:synthetic",
+        },
+      },
+      evidence: { ev: { id: "ev", text: "Synthetic evidence." } },
+    }),
+    resumePath,
+    heartbeat: async () => {},
+    applicationsEnabled: true,
+    resumeHash: "a".repeat(64),
+    auditHash: "b".repeat(64),
+    screenshotPath: "/tmp/confirmation.png",
+  }).execute({
+    applicationId: 1,
+    attemptId: context.attemptId,
+    profileId: "synthetic-profile",
+    profileVersion: 3,
+    job: {
+      id: "greenhouse:synthetic:1",
+      provider: "greenhouse",
+      sourceKey: "synthetic",
+      title: "Synthetic Engineer",
+      company: "Synthetic Corp",
+      canonicalUrl: "https://boards.example.test/jobs/SYN-1",
+      requisition: "SYN-1",
+      description: "Synthetic fixture only.",
+      locations: [{ country: "US", remote: true }],
+    },
+  });
+
+  assert.deepEqual(result, {
+    status: "blocked_missing_fact",
+    reason: "missing authoritative fact: email",
+  });
+  assert.equal(transport.values.size, 0);
+  assert.equal(transport.url.endsWith("/confirmation"), false);
+  assert.equal(transport.closed, true);
+});
+
+test("fixture Greenhouse retries a supported challenge and continues after success", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "jobscan-greenhouse-"));
+  const resumePath = path.join(root, "synthetic-resume.pdf");
+  await writeFile(resumePath, "synthetic resume fixture");
+  const transport = new GreenhouseFixtureTransport();
+  transport.applicationText += " CAPTCHA";
+  transport.challengeSolved = false;
+  transport.solveChallenge = async () => {
+    transport.challengeAttempts += 1;
+    return transport.challengeAttempts === 2;
+  };
+  const result = await new GreenhouseFixtureWorkflow({
+    runtime: new AgentRuntime({
+      provider: {
+        complete: async () => ({
+          content: JSON.stringify({ evidenceIds: ["ev"] }),
+          toolCalls: [],
+          usage: { inputTokens: 1, outputTokens: 1 },
+        }),
+      },
+      tools: [],
+      budget: { maxTurns: 1, maxToolCalls: 0, maxTokens: 10 },
+    }),
+    browser: new BrowserWorker({
+      backend: "fixture",
+      openTransport: async () => transport,
+      maxChallengeAttempts: 2,
+    }),
+    answers: new AuthoritativeAnswers({
+      facts: {
+        full_name: {
+          value: "Synthetic Candidate",
+          provenance: "owner-confirmed:synthetic",
+        },
+        email: {
+          value: "candidate@example.test",
+          provenance: "owner-confirmed:synthetic",
+        },
+      },
+      evidence: { ev: { id: "ev", text: "Synthetic evidence." } },
+    }),
+    resumePath,
+    heartbeat: async () => {},
+    applicationsEnabled: true,
+    resumeHash: "a".repeat(64),
+    auditHash: "b".repeat(64),
+    screenshotPath: "/tmp/confirmation.png",
+  }).execute({
+    applicationId: 1,
+    attemptId: context.attemptId,
+    profileId: "synthetic-profile",
+    profileVersion: 3,
+    job: {
+      id: "greenhouse:synthetic:1",
+      provider: "greenhouse",
+      sourceKey: "synthetic",
+      title: "Synthetic Engineer",
+      company: "Synthetic Corp",
+      canonicalUrl: "https://boards.example.test/jobs/SYN-1",
+      requisition: "SYN-1",
+      description: "Synthetic fixture only.",
+      locations: [{ country: "US", remote: true }],
+    },
+  });
+
+  assert.equal(result.status, "external_confirmation");
+  assert.equal(transport.challengeAttempts, 2);
 });
 
 test("fixture Greenhouse execution is fail-closed unless applications are explicitly enabled", async () => {

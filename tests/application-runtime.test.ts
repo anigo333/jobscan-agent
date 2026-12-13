@@ -248,7 +248,7 @@ test("attempts persist exact bindings and only validated workflow receipts can s
   const coordinator = new ApplicationCoordinator(store, {
     name: "greenhouse",
     execute: async (context) => ({
-      status: "submitted",
+      status: "external_confirmation",
       receipt: {
         schemaVersion: 1,
         jobId: context.job.id,
@@ -356,9 +356,9 @@ test("malformed and duplicate receipts cannot create submitted applications", as
       };
       if (!firstReceipt) {
         firstReceipt = receipt;
-        return { status: "submitted" as const, receipt };
+        return { status: "external_confirmation" as const, receipt };
       }
-      return { status: "submitted" as const, receipt: firstReceipt };
+      return { status: "external_confirmation" as const, receipt: firstReceipt };
     },
     reconcile: async () => ({ status: "not_submitted" }),
   });

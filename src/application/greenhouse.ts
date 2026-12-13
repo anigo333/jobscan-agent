@@ -168,7 +168,7 @@ export class GreenhouseFixtureWorkflow implements AtsWorkflow {
           reason: "external confirmation not observed",
         };
       return {
-        status: "submitted",
+        status: "external_confirmation",
         receipt: {
           schemaVersion: 1,
           jobId: context.job.id,

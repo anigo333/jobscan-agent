@@ -16,7 +16,7 @@ export type WorkflowContext = Readonly<{
 }>;
 
 export type WorkflowResult =
-  | Readonly<{ status: "submitted"; receipt: unknown }>
+  | Readonly<{ status: "external_confirmation"; receipt: unknown }>
   | Readonly<{
       status:
         | "blocked_missing_fact"
@@ -92,7 +92,7 @@ export class ApplicationCoordinator {
             reason: "challenge retry exhausted",
           };
       }
-      if (result.status === "submitted") {
+      if (result.status === "external_confirmation") {
         const expected: ReceiptIdentity = {
           schemaVersion: 1,
           jobId: job.id,
