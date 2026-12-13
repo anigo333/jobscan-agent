@@ -5,10 +5,84 @@ import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { ProfileStore } from "../src/onboarding/profiles.js";
-import { ResumeStore } from "../src/resume/artifacts.js";
+import { buildResumeModel, ResumeStore } from "../src/resume/artifacts.js";
+import type { ProfileFact } from "../src/onboarding/profiles.js";
 
 const sha256 = (value: Buffer | string) =>
   createHash("sha256").update(value).digest("hex");
+
+test("resume models deterministically derive bounded exact-job claims from the master", () => {
+  const facts: ProfileFact[] = [
+    {
+      id: "scope",
+      field: "resume.experience",
+      value: "Led a synthetic service in four test regions.",
+      authority: "verified",
+      provenance: "review:synthetic",
+      ownership: { profile: "platform" },
+      allowedVariants: [
+        "Directed a synthetic service across four test regions.",
+      ],
+      prohibitedInferences: ["global"],
+    },
+    {
+      id: "name",
+      field: "identity.name",
+      value: "Synthetic Candidate",
+      authority: "verified",
+      provenance: "owner:synthetic",
+      ownership: { profile: "platform" },
+    },
+  ];
+  const master = buildResumeModel("platform", facts);
+  const job = {
+    id: "synthetic-job-model",
+    title: "Platform Director",
+    company: "Synthetic Systems",
+    contentHash: sha256("synthetic model job"),
+    requirements: [
+      "Directed a synthetic service across four test regions.",
+      "global ownership",
+      "Kubernetes",
+    ],
+  };
+  const tailored = buildResumeModel("platform", [...facts].reverse(), job);
+  assert.deepEqual(buildResumeModel("platform", facts, job), tailored);
+  assert.deepEqual(
+    master.claims.map((claim) => [
+      claim.evidenceIds,
+      claim.text,
+      claim.boundary,
+    ]),
+    [
+      [["name"], "Synthetic Candidate", "exact"],
+      [["scope"], "Led a synthetic service in four test regions.", "exact"],
+    ],
+  );
+  assert.deepEqual(
+    tailored.claims.map((claim) => [
+      claim.evidenceIds,
+      claim.text,
+      claim.boundary,
+    ]),
+    [
+      [["name"], "Synthetic Candidate", "exact"],
+      [
+        ["scope"],
+        "Directed a synthetic service across four test regions.",
+        "permitted_variant",
+      ],
+    ],
+  );
+  assert.deepEqual(tailored.omissions, [
+    { requirement: "global ownership", reason: "prohibited_inference" },
+    { requirement: "Kubernetes", reason: "unsupported" },
+  ]);
+  assert.equal(
+    facts[0]!.value,
+    "Led a synthetic service in four test regions.",
+  );
+});
 
 test("master and exact-job artifacts remain evidence-grounded, immutable, and verifiable", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "jobscan-resume-"));
@@ -73,11 +147,26 @@ test("master and exact-job artifacts remain evidence-grounded, immutable, and ve
     audit.claims.map((claim: { evidenceIds: string[] }) => claim.evidenceIds),
     [["candidate-name"], ["platform-scope"]],
   );
-  assert.ok(
-    audit.claims.every(
-      (claim: { ownership: { profile: string }; boundary: string }) =>
-        claim.ownership.profile === "platform" && claim.boundary === "exact",
+  assert.deepEqual(
+    audit.claims.map(
+      (claim: { ownership: { profile: string }; boundary: string }) => [
+        claim.ownership.profile,
+        claim.boundary,
+      ],
     ),
+    [
+      ["platform", "exact"],
+      ["platform", "permitted_variant"],
+    ],
+  );
+  assert.match(
+    await readFile(tailored.markdownPath, "utf8"),
+    /Directed a synthetic platform across 40 test regions\./,
+  );
+  assert.equal(await readFile(master.markdownPath, "utf8"), masterMarkdown);
+  assert.equal(
+    await readFile(master.manifestPath, "utf8"),
+    masterManifestBefore,
   );
   assert.deepEqual(omissions.omissions, [
     {

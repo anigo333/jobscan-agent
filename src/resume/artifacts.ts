@@ -26,6 +26,24 @@ const jobSchema = z.object({
 type JobEvidence = z.infer<typeof jobSchema>;
 type ArtifactKind = "master" | "exact-job";
 
+export type ResumeClaim = {
+  text: string;
+  field: string;
+  evidenceIds: [string];
+  provenance: string;
+  ownership: { profile: string };
+  boundary: "exact" | "permitted_variant";
+  permittedVariants: string[];
+};
+
+export type ResumeModel = {
+  claims: ResumeClaim[];
+  omissions: Array<{
+    requirement: string;
+    reason: "prohibited_inference" | "unsupported";
+  }>;
+};
+
 type StoredJob = {
   id: string;
   title: string;
@@ -116,47 +134,94 @@ function claimText(fact: ProfileFact) {
   return String(fact.value);
 }
 
-function markdownFor(facts: ProfileFact[], job?: JobEvidence) {
+function resumeClaim(
+  slug: string,
+  facts: ProfileFact[],
+  fact: ProfileFact,
+  text: string,
+): ResumeClaim {
+  const resolved = resolveEvidenceClaim(slug, facts, {
+    evidenceId: fact.id,
+    text,
+  });
+  if (!fact.ownership)
+    throw new Error(`resume evidence has no ownership: ${fact.id}`);
+  return {
+    text: resolved.text,
+    field: fact.field,
+    evidenceIds: [resolved.evidenceId],
+    provenance: fact.provenance,
+    ownership: fact.ownership,
+    boundary: resolved.boundary,
+    permittedVariants: fact.allowedVariants ?? [],
+  };
+}
+
+export function buildResumeModel(
+  slug: string,
+  rawFacts: ProfileFact[],
+  job?: JobEvidence,
+): ResumeModel {
+  const facts = selectResumeEvidence(slug, rawFacts);
   const name = facts.find((fact) => fact.field === "identity.name");
+  if (!name) throw new Error("resume requires verified identity.name evidence");
+  const requirements = job
+    ? classifyRequirements(slug, facts, job.requirements)
+    : [];
+  const supportedByEvidence = new Map(
+    requirements.flatMap((result) =>
+      result.classification === "supported"
+        ? result.evidenceIds.map((id) => [id, result.requirement] as const)
+        : [],
+    ),
+  );
   const narrative = facts.filter((fact) => fact.field.startsWith("resume."));
+  const selectedNarrative = job
+    ? narrative.filter((fact) => supportedByEvidence.has(fact.id))
+    : narrative;
+  return {
+    claims: [
+      resumeClaim(slug, facts, name, claimText(name)),
+      ...selectedNarrative.map((fact) =>
+        resumeClaim(
+          slug,
+          facts,
+          fact,
+          supportedByEvidence.get(fact.id) ?? claimText(fact),
+        ),
+      ),
+    ],
+    omissions: requirements.flatMap((result) =>
+      result.classification === "supported"
+        ? []
+        : [{ requirement: result.requirement, reason: result.classification }],
+    ),
+  };
+}
+
+function markdownFor(model: ResumeModel, job?: JobEvidence) {
+  const name = model.claims.find((claim) => claim.field === "identity.name");
+  const narrative = model.claims.filter((claim) =>
+    claim.field.startsWith("resume."),
+  );
   return [
-    `# ${name ? claimText(name) : "Verified candidate"}`,
+    `# ${name?.text ?? "Verified candidate"}`,
     job ? `\n## ${job.title} — ${job.company}` : "",
     narrative.length ? "\n## Evidence-grounded experience" : "",
-    ...narrative.map((fact) => `\n- ${claimText(fact)}`),
+    ...narrative.map((claim) => `\n- ${claim.text}`),
     "",
   ].join("\n");
 }
 
-function auditFor(slug: string, facts: ProfileFact[]) {
+function auditFor(model: ResumeModel) {
   return {
     schemaVersion: 1,
-    claims: facts.map((fact) => {
-      const claim = resolveEvidenceClaim(slug, facts, {
-        evidenceId: fact.id,
-        text: claimText(fact),
-      });
-      return {
-        text: claim.text,
-        field: fact.field,
-        evidenceIds: [claim.evidenceId],
-        provenance: fact.provenance,
-        ownership: fact.ownership,
-        boundary: claim.boundary,
-        permittedVariants: fact.allowedVariants ?? [],
-      };
-    }),
+    claims: model.claims,
   };
 }
 
-function omissionReport(slug: string, job: JobEvidence, facts: ProfileFact[]) {
-  const omissions = classifyRequirements(slug, facts, job.requirements).flatMap(
-    (result) =>
-      result.classification === "supported"
-        ? []
-        : [{ requirement: result.requirement, reason: result.classification }],
-  );
-  return { schemaVersion: 1, jobId: job.id, omissions };
+function omissionReport(job: JobEvidence, model: ResumeModel) {
+  return { schemaVersion: 1, jobId: job.id, omissions: model.omissions };
 }
 
 export class ResumeStore {
@@ -188,13 +253,12 @@ export class ResumeStore {
       throw new Error("resume artifact already exists and is immutable");
     privateDirectory(directory);
     const paths = this.paths(directory);
-    const markdown = markdownFor(facts, job);
-    const audit = JSON.stringify(auditFor(slug, facts), null, 2) + "\n";
+    const model = buildResumeModel(slug, facts, job);
+    const markdown = markdownFor(model, job);
+    const audit = JSON.stringify(auditFor(model), null, 2) + "\n";
     const omissions =
       JSON.stringify(
-        job
-          ? omissionReport(slug, job, facts)
-          : { schemaVersion: 1, omissions: [] },
+        job ? omissionReport(job, model) : { schemaVersion: 1, omissions: [] },
         null,
         2,
       ) + "\n";
