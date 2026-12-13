@@ -23,6 +23,47 @@ const jobSchema = z.object({
   requirements: z.array(z.string().min(1)),
 });
 
+const digestSchema = z.string().regex(/^[a-f0-9]{64}$/);
+const manifestSchema = z
+  .object({
+    schemaVersion: z.literal(1),
+    kind: z.enum(["master", "exact-job"]),
+    profile: z
+      .object({
+        id: z.string().min(1),
+        slug: z.string().min(1),
+        version: z.number().int().positive(),
+        manifestHash: digestSchema,
+      })
+      .strict(),
+    job: jobSchema.optional(),
+    attemptId: z
+      .string()
+      .regex(/^[A-Za-z0-9._-]+$/)
+      .optional(),
+    files: z
+      .object({
+        "claim-audit.json": digestSchema,
+        "omissions.json": digestSchema,
+        "resume.md": digestSchema,
+        "resume.pdf": digestSchema,
+      })
+      .strict(),
+    artifactHash: digestSchema,
+  })
+  .strict()
+  .superRefine((manifest, context) => {
+    const exactJob = manifest.kind === "exact-job";
+    if (
+      exactJob !== Boolean(manifest.job) ||
+      exactJob !== Boolean(manifest.attemptId)
+    )
+      context.addIssue({
+        code: "custom",
+        message: "artifact kind does not match job identity",
+      });
+  });
+
 type JobEvidence = z.infer<typeof jobSchema>;
 type ArtifactKind = "master" | "exact-job";
 
@@ -248,6 +289,7 @@ export class ResumeStore {
     profile: ReturnType<ProfileStore["showVersion"]>,
     facts: ProfileFact[],
     job?: JobEvidence,
+    attemptId?: string,
   ) {
     if (existsSync(directory))
       throw new Error("resume artifact already exists and is immutable");
@@ -267,7 +309,7 @@ export class ResumeStore {
     privateFile(paths.pdfPath, pdf);
     privateFile(paths.claimAuditPath, audit);
     privateFile(paths.omissionsPath, omissions);
-    const manifest = {
+    const manifestIdentity = {
       schemaVersion: 1,
       kind,
       profile: {
@@ -277,12 +319,17 @@ export class ResumeStore {
         manifestHash: profile.manifestHash,
       },
       ...(job && { job }),
+      ...(attemptId && { attemptId }),
       files: {
         "claim-audit.json": sha256(audit),
         "omissions.json": sha256(omissions),
         "resume.md": sha256(markdown),
         "resume.pdf": sha256(pdf),
       },
+    };
+    const manifest = {
+      ...manifestIdentity,
+      artifactHash: sha256(JSON.stringify(manifestIdentity)),
     };
     privateFile(paths.manifestPath, JSON.stringify(manifest, null, 2) + "\n");
     return paths;
@@ -336,6 +383,7 @@ export class ResumeStore {
       profile,
       facts,
       job,
+      attemptId,
     );
   }
 
@@ -384,21 +432,53 @@ export class ResumeStore {
         ? artifact
         : path.join(artifact, "manifest.json");
     const directory = path.dirname(manifestPath);
-    let manifest: { files?: Record<string, string> };
+    let manifest: z.infer<typeof manifestSchema>;
     try {
-      manifest = JSON.parse(
-        readFileSync(manifestPath, "utf8"),
-      ) as typeof manifest;
+      manifest = manifestSchema.parse(
+        JSON.parse(readFileSync(manifestPath, "utf8")),
+      );
     } catch {
       return { valid: false, invalidFiles: ["manifest.json"] };
     }
-    if (
-      !manifest.files ||
-      Object.keys(manifest.files).sort().join(",") !==
-        "claim-audit.json,omissions.json,resume.md,resume.pdf"
-    )
+    const { artifactHash, ...manifestIdentity } = manifest;
+    if (sha256(JSON.stringify(manifestIdentity)) !== artifactHash)
       return { valid: false, invalidFiles: ["manifest.json"] };
-    const invalidFiles = Object.entries(manifest.files ?? {}).flatMap(
+    const expectedDirectory =
+      manifest.kind === "master"
+        ? path.join(
+            this.root,
+            "resumes",
+            manifest.profile.id,
+            "master",
+            String(manifest.profile.version),
+          )
+        : path.join(
+            this.root,
+            "resumes",
+            manifest.profile.id,
+            "jobs",
+            manifest.job!.id,
+            manifest.attemptId!,
+          );
+    try {
+      const authority = this.profiles.showVersion(
+        manifest.profile.slug,
+        manifest.profile.version,
+      );
+      if (
+        path.resolve(directory) !== path.resolve(expectedDirectory) ||
+        authority.profileId !== manifest.profile.id ||
+        authority.manifestHash !== manifest.profile.manifestHash ||
+        !this.profiles.verifyVersion(
+          manifest.profile.slug,
+          manifest.profile.version,
+        ).valid
+      )
+        return { valid: false, invalidFiles: ["manifest.json"] };
+    } catch {
+      return { valid: false, invalidFiles: ["manifest.json"] };
+    }
+    const invalidFiles = Object.entries(manifest.files).flatMap(
       ([name, expected]) => {
         try {
           return sha256(readFileSync(path.join(directory, name))) === expected

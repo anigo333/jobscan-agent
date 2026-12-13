@@ -198,3 +198,81 @@ test("master and exact-job artifacts remain evidence-grounded, immutable, and ve
   assert.deepEqual(invalid.invalidFiles, ["resume.md"]);
   profiles.close();
 });
+
+test("resume verification fails closed on malformed integrity data and substituted artifact identities", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "jobscan-resume-integrity-"));
+  const profiles = new ProfileStore(root);
+  profiles.create("platform", "Platform Director");
+  profiles.addFact("platform", {
+    id: "candidate-name",
+    field: "identity.name",
+    value: "Synthetic Candidate",
+    authority: "verified",
+    provenance: "owner:synthetic",
+    ownership: { profile: "platform" },
+  });
+  profiles.addFact("platform", {
+    id: "platform-scope",
+    field: "resume.experience",
+    value: "Led a synthetic platform.",
+    authority: "verified",
+    provenance: "review:synthetic",
+    ownership: { profile: "platform" },
+  });
+  const resumes = new ResumeStore(root, profiles);
+  const first = await resumes.tailor(
+    "platform",
+    {
+      id: "synthetic-job-a",
+      title: "Platform Director",
+      company: "Synthetic Systems",
+      contentHash: sha256("synthetic job a"),
+      requirements: ["Led a synthetic platform."],
+    },
+    "attempt-a",
+  );
+  const second = await resumes.tailor(
+    "platform",
+    {
+      id: "synthetic-job-b",
+      title: "Platform Director",
+      company: "Synthetic Systems",
+      contentHash: sha256("synthetic job b"),
+      requirements: ["Led a synthetic platform."],
+    },
+    "attempt-b",
+  );
+
+  const firstManifest = await readFile(first.manifestPath, "utf8");
+  const parsed = JSON.parse(firstManifest);
+  assert.match(parsed.artifactHash, /^[a-f0-9]{64}$/);
+  assert.equal((await resumes.verify(first.directory)).valid, true);
+
+  parsed.profile.slug = "substituted";
+  await writeFile(first.manifestPath, JSON.stringify(parsed, null, 2) + "\n");
+  assert.deepEqual(await resumes.verify(first.directory), {
+    valid: false,
+    invalidFiles: ["manifest.json"],
+  });
+
+  await writeFile(
+    first.manifestPath,
+    await readFile(second.manifestPath, "utf8"),
+  );
+  assert.deepEqual(await resumes.verify(first.directory), {
+    valid: false,
+    invalidFiles: ["manifest.json"],
+  });
+
+  const malformed = JSON.parse(firstManifest);
+  malformed.files["resume.pdf"] = "not-a-sha256";
+  await writeFile(
+    first.manifestPath,
+    JSON.stringify(malformed, null, 2) + "\n",
+  );
+  assert.deepEqual(await resumes.verify(first.directory), {
+    valid: false,
+    invalidFiles: ["manifest.json"],
+  });
+  profiles.close();
+});
