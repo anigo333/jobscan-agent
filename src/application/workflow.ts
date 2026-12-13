@@ -43,6 +43,7 @@ export interface AtsWorkflow {
   ): Promise<
     | Readonly<{ status: "submitted"; receipt: unknown }>
     | Readonly<{ status: "not_submitted" }>
+    | Readonly<{ status: "unresolved"; reason: string }>
   >;
 }
 
@@ -187,6 +188,19 @@ export class ApplicationCoordinator {
     return statuses;
   }
 
+  async retry(applicationId: number): Promise<ApplicationStatus> {
+    const application = this.store
+      .listApplications()
+      .find((row) => row.id === applicationId);
+    if (!application) throw new Error("application not found");
+    if (application.status === "submitted") return "submitted";
+    if (application.status === "queued") return "queued";
+    if (application.status === "submission_uncertain")
+      return this.reconcile(applicationId);
+    this.store.retryAttempt(applicationId);
+    return "queued";
+  }
+
   async reconcile(applicationId: number): Promise<ApplicationStatus> {
     const application = this.store
       .listApplications()
@@ -195,6 +209,13 @@ export class ApplicationCoordinator {
       .listAttempts()
       .filter((row) => row.applicationId === applicationId)
       .at(-1);
+    if (application?.status === "submitted" && attempt?.status === "submitted")
+      return "submitted";
+    if (
+      application?.status === "queued" &&
+      attempt?.status === "failed_retryable"
+    )
+      return "queued";
     if (
       !application ||
       !attempt ||
@@ -219,8 +240,12 @@ export class ApplicationCoordinator {
       job,
     };
     const result = await this.workflow.reconcile(context);
+    if (result.status === "unresolved") {
+      this.store.recordUnresolvedReconciliation(applicationId, result.reason);
+      return "submission_uncertain";
+    }
     if (result.status === "not_submitted") {
-      this.store.reconcileNotSubmitted(applicationId);
+      this.store.reconcileNotSubmitted(applicationId, attempt.attemptId);
       return "queued";
     }
     const receipt = validateReceipt(result.receipt, {

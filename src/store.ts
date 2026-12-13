@@ -159,7 +159,7 @@ CREATE TRIGGER attempts_legal_transition BEFORE UPDATE OF status ON application_
 WHEN NOT (
   (OLD.status='applying' AND NEW.status IN ('challenge_retry','submitted','blocked_missing_fact','automation_blocked','failed_retryable','failed_terminal','needs_human','blocked','submission_uncertain')) OR
   (OLD.status='challenge_retry' AND NEW.status IN ('applying','automation_blocked')) OR
-  (OLD.status='submission_uncertain' AND NEW.status='submitted')
+  (OLD.status='submission_uncertain' AND NEW.status IN ('submitted','failed_retryable'))
 )
 BEGIN SELECT RAISE(ABORT,'invalid application attempt transition'); END;
 DROP TRIGGER IF EXISTS attempts_submitted_requires_receipt;
@@ -339,7 +339,7 @@ DROP TABLE applications_v01;`);
       failed_terminal: [],
       needs_human: ["queued"],
       blocked: ["queued"],
-      submission_uncertain: ["queued"],
+      submission_uncertain: ["queued", "submitted"],
     };
     if (!allowed[row.status].includes(status))
       throw new Error(
@@ -1054,20 +1054,72 @@ DROP TABLE applications_v01;`);
       throw error;
     }
   }
-  reconcileNotSubmitted(applicationId: number) {
+  recordUnresolvedReconciliation(applicationId: number, reason: string) {
+    if (!reason.trim()) throw new Error("unresolved reconciliation needs a reason");
     const row = this.db
       .prepare("SELECT job_id,status FROM applications WHERE id=?")
       .get(applicationId) as { job_id: string; status: string } | undefined;
     if (!row || row.status !== "submission_uncertain")
       throw new Error("application is not awaiting reconciliation");
-    this.db
-      .prepare(
-        "UPDATE applications SET status='queued',attempt_id=NULL,reason=NULL,updated_at=? WHERE id=? AND status='submission_uncertain'",
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const updated = this.db
+        .prepare(
+          "UPDATE applications SET reason=?,updated_at=? WHERE id=? AND status='submission_uncertain'",
+        )
+        .run(reason, this.now(), applicationId);
+      if (!updated.changes)
+        throw new Error("application is not awaiting reconciliation");
+      this.event(row.job_id, "application.reconciliation_unresolved", {
+        applicationId,
+        reason,
+      });
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+  reconcileNotSubmitted(applicationId: number, attemptId: string) {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const row = this.db
+        .prepare("SELECT job_id,status,attempt_id FROM applications WHERE id=?")
+        .get(applicationId) as
+        | { job_id: string; status: string; attempt_id: string | null }
+        | undefined;
+      const attempt = this.db
+        .prepare(
+          "SELECT status FROM application_attempts WHERE application_id=? AND attempt_id=?",
+        )
+        .get(applicationId, attemptId) as { status: string } | undefined;
+      if (
+        !row ||
+        row.status !== "submission_uncertain" ||
+        row.attempt_id !== attemptId ||
+        attempt?.status !== "submission_uncertain"
       )
-      .run(this.now(), applicationId);
-    this.event(row.job_id, "application.reconciled_not_submitted", {
-      applicationId,
-    });
+        throw new Error("application is not awaiting reconciliation");
+      const now = this.now();
+      this.db
+        .prepare(
+          "UPDATE applications SET status='queued',attempt_id=NULL,reason=NULL,updated_at=? WHERE id=? AND status='submission_uncertain' AND attempt_id=?",
+        )
+        .run(now, applicationId, attemptId);
+      this.db
+        .prepare(
+          "UPDATE application_attempts SET status='failed_retryable',reason=?,finished_at=? WHERE application_id=? AND attempt_id=? AND status='submission_uncertain'",
+        )
+        .run("reconciliation confirmed not submitted", now, applicationId, attemptId);
+      this.event(row.job_id, "application.reconciled_not_submitted", {
+        applicationId,
+        attemptId,
+      });
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
   recoverExpired(now = new Date()) {
     const rows = this.db

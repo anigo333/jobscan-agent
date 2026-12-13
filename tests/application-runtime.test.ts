@@ -632,8 +632,139 @@ test("stale leases become uncertain and require reconciliation before retry", as
   store.close();
 });
 
+test("retry reconciles an uncertain attempt before any new submission execution", async () => {
+  const { store } = await queuedStore();
+  const claim = store.claimAttempt({
+    worker: "worker",
+    leaseSeconds: 1,
+    now: new Date("2026-12-13T20:00:00.000Z"),
+    ...hashes,
+  })!;
+  store.recoverExpired(new Date("2026-12-13T20:00:02.000Z"));
+  const calls: string[] = [];
+  const coordinator = new ApplicationCoordinator(store, {
+    name: "greenhouse",
+    execute: async () => {
+      calls.push("execute");
+      return { status: "failed_terminal", reason: "synthetic" };
+    },
+    reconcile: async () => {
+      calls.push("reconcile");
+      return { status: "not_submitted" };
+    },
+  });
+
+  assert.equal(await coordinator.retry(claim.applicationId), "queued");
+  assert.equal(await coordinator.retry(claim.applicationId), "queued");
+  assert.deepEqual(calls, ["reconcile"]);
+  assert.equal(store.listApplications()[0]?.status, "queued");
+  assert.equal(store.listAttempts().length, 1);
+  store.close();
+});
+
+test("unresolved reconciliation remains uncertain and cannot become retry eligible", async () => {
+  const { store } = await queuedStore();
+  const claim = store.claimAttempt({
+    worker: "worker",
+    leaseSeconds: 1,
+    now: new Date("2026-12-13T20:00:00.000Z"),
+    ...hashes,
+  })!;
+  store.recoverExpired(new Date("2026-12-13T20:00:02.000Z"));
+  const coordinator = new ApplicationCoordinator(store, {
+    name: "greenhouse",
+    execute: async () => ({ status: "failed_terminal", reason: "unused" }),
+    reconcile: async () => ({
+      status: "unresolved",
+      reason: "authoritative portal status unavailable",
+    }),
+  });
+
+  assert.equal(
+    await coordinator.reconcile(claim.applicationId),
+    "submission_uncertain",
+  );
+  assert.equal(store.listApplications()[0]?.status, "submission_uncertain");
+  assert.match(store.listApplications()[0]?.reason ?? "", /portal status/i);
+  assert.throws(() => store.retryAttempt(claim.applicationId), /reconcil/i);
+  assert.equal(await coordinator.processNext("worker", hashes), undefined);
+  store.close();
+});
+
+test("repeated reconciliation is idempotent after restart persists retry eligibility", async () => {
+  const { store } = await queuedStore();
+  const file = store.file;
+  const claim = store.claimAttempt({
+    worker: "worker",
+    leaseSeconds: 1,
+    now: new Date("2026-12-13T20:00:00.000Z"),
+    ...hashes,
+  })!;
+  store.recoverExpired(new Date("2026-12-13T20:00:02.000Z"));
+  let reconciliations = 0;
+  const coordinator = new ApplicationCoordinator(store, {
+    name: "greenhouse",
+    execute: async () => ({ status: "failed_terminal", reason: "unused" }),
+    reconcile: async () => {
+      reconciliations += 1;
+      return { status: "not_submitted" };
+    },
+  });
+
+  assert.equal(await coordinator.reconcile(claim.applicationId), "queued");
+  store.close();
+  const restartedStore = new Store(file);
+  const restarted = new ApplicationCoordinator(restartedStore, {
+    name: "greenhouse",
+    execute: async () => ({ status: "failed_terminal", reason: "unused" }),
+    reconcile: async () => {
+      reconciliations += 1;
+      return { status: "not_submitted" };
+    },
+  });
+  assert.equal(await restarted.reconcile(claim.applicationId), "queued");
+  assert.equal(reconciliations, 1);
+  assert.equal(restartedStore.listAttempts().length, 1);
+  restartedStore.close();
+});
+
+test("not-submitted reconciliation rolls back atomically at persistence failures", async () => {
+  const { store } = await queuedStore();
+  const claim = store.claimAttempt({
+    worker: "worker",
+    leaseSeconds: 1,
+    now: new Date("2026-12-13T20:00:00.000Z"),
+    ...hashes,
+  })!;
+  store.recoverExpired(new Date("2026-12-13T20:00:02.000Z"));
+  store.raw().exec(`
+    CREATE TRIGGER synthetic_reconciliation_failure
+    BEFORE UPDATE OF status ON application_attempts
+    WHEN OLD.status='submission_uncertain' AND NEW.status='failed_retryable'
+    BEGIN SELECT RAISE(ABORT,'synthetic persistence failure'); END;
+  `);
+
+  assert.throws(
+    () => store.reconcileNotSubmitted(claim.applicationId, claim.attemptId),
+    /synthetic persistence failure/i,
+  );
+  assert.equal(store.listApplications()[0]?.status, "submission_uncertain");
+  assert.equal(
+    (
+      store
+        .raw()
+        .prepare("SELECT attempt_id AS attemptId FROM applications WHERE id=?")
+        .get(claim.applicationId) as { attemptId: string }
+    ).attemptId,
+    claim.attemptId,
+  );
+  assert.equal(store.listAttempts()[0]?.status, "submission_uncertain");
+  store.close();
+});
+
 test("reconciliation-confirmed submission is idempotent across restart", async () => {
   const { store } = await queuedStore();
+  const file = store.file;
   const claim = store.claimAttempt({
     worker: "worker",
     leaseSeconds: 1,
@@ -681,14 +812,27 @@ test("reconciliation-confirmed submission is idempotent across restart", async (
   assert.equal(reconciliations, 1);
   assert.equal(await coordinator.processNext("worker", hashes), undefined);
   assert.equal(reconciliations, 1);
+  store.close();
+  const restartedStore = new Store(file);
+  const restarted = new ApplicationCoordinator(restartedStore, {
+    name: "greenhouse",
+    execute: async () => ({ status: "failed_terminal", reason: "unused" }),
+    reconcile: async () => {
+      reconciliations += 1;
+      return { status: "submitted", receipt };
+    },
+  });
+  assert.equal(await restarted.reconcile(claim.applicationId), "submitted");
+  assert.equal(await restarted.retry(claim.applicationId), "submitted");
+  assert.equal(reconciliations, 1);
   assert.throws(
-    () => store.retryAttempt(claim.applicationId),
+    () => restartedStore.retryAttempt(claim.applicationId),
     /invalid application transition/i,
   );
   assert.equal(
     Number(
       (
-        store
+        restartedStore
           .raw()
           .prepare("SELECT count(*) AS n FROM application_receipts")
           .get() as { n: number }
@@ -696,7 +840,7 @@ test("reconciliation-confirmed submission is idempotent across restart", async (
     ),
     1,
   );
-  store.close();
+  restartedStore.close();
 });
 
 test("uncertain attempts reject reconciliation by a different ATS workflow", async () => {
