@@ -75,6 +75,150 @@ test("named profiles stay isolated and immutable fact amendments retain prior ma
   profiles.close();
 });
 
+test("fact mutations append identity-bound evidence revisions and verifiable profile versions", async () => {
+  const { root, profiles } = await profileStore();
+  const platform = profiles.create("platform", "Platform Director");
+  profiles.create("security", "Security Director");
+  const added = profiles.addFact("platform", {
+    id: "scope",
+    field: "experience.scope",
+    value: "One synthetic service",
+    authority: "verified",
+    provenance: "owner:platform",
+  });
+  const amended = profiles.amendFact(
+    "platform",
+    "scope",
+    "Two synthetic services",
+    "owner:platform-correction",
+  );
+  const superseded = profiles.supersedeFact("platform", "scope", {
+    id: "platform-scope",
+    field: "experience.scope",
+    value: "Three synthetic services",
+    authority: "verified",
+    provenance: "owner:platform-supersession",
+  });
+  assert.equal(added.version, 2);
+  assert.equal(amended.version, 3);
+  assert.equal(superseded.version, 4);
+  assert.equal(
+    profiles.showVersion("platform", 2).facts[0]?.value,
+    "One synthetic service",
+  );
+  assert.equal(
+    profiles.showVersion("platform", 3).facts[0]?.value,
+    "Two synthetic services",
+  );
+  assert.equal(
+    profiles.showVersion("platform", 4).facts[0]?.id,
+    "platform-scope",
+  );
+  assert.equal(profiles.verifyVersion("platform", 2).valid, true);
+  assert.equal(profiles.verifyVersion("platform", 3).valid, true);
+  assert.equal(profiles.verifyVersion("platform", 4).valid, true);
+  assert.deepEqual(profiles.show("security").facts, []);
+  const revisions = profiles
+    .raw()
+    .prepare(
+      "SELECT profile_id,fact_id,revision,state,provenance FROM profile_fact_revisions ORDER BY id",
+    )
+    .all() as Array<Record<string, unknown>>;
+  assert.deepEqual(
+    revisions.map((revision) => ({
+      fact_id: revision.fact_id,
+      revision: revision.revision,
+      state: revision.state,
+      provenance: revision.provenance,
+    })),
+    [
+      {
+        fact_id: "scope",
+        revision: 1,
+        state: "active",
+        provenance: "owner:platform",
+      },
+      {
+        fact_id: "scope",
+        revision: 2,
+        state: "active",
+        provenance: "owner:platform-correction",
+      },
+      {
+        fact_id: "scope",
+        revision: 3,
+        state: "superseded",
+        provenance: "owner:platform-correction",
+      },
+      {
+        fact_id: "platform-scope",
+        revision: 1,
+        state: "active",
+        provenance: "owner:platform-supersession",
+      },
+    ],
+  );
+  assert.ok(revisions.every((revision) => revision.profile_id === platform.id));
+  assert.throws(() =>
+    profiles
+      .raw()
+      .prepare("UPDATE profile_fact_revisions SET value_json='\"tampered\"'")
+      .run(),
+  );
+  assert.throws(
+    () => profiles.amendFact("platform", "missing", "value"),
+    /fact not found/,
+  );
+  assert.throws(
+    () =>
+      profiles.supersedeFact("platform", "platform-scope", {
+        id: "platform-scope",
+        field: "experience.scope",
+        value: "Invalid same-id transition",
+        authority: "verified",
+        provenance: "owner:platform",
+      }),
+    /replacement fact id must differ/,
+  );
+  profiles.archive("platform");
+  assert.throws(
+    () =>
+      profiles.addFact("platform", {
+        id: "archived",
+        field: "experience.archived",
+        value: true,
+        authority: "verified",
+        provenance: "owner:platform",
+      }),
+    /archived profile/,
+  );
+  assert.throws(
+    () => profiles.amendFact("platform", "platform-scope", "blocked"),
+    /archived profile/,
+  );
+  assert.throws(
+    () =>
+      profiles.supersedeFact("platform", "platform-scope", {
+        id: "blocked",
+        field: "experience.scope",
+        value: "Blocked",
+        authority: "verified",
+        provenance: "owner:platform",
+      }),
+    /archived profile/,
+  );
+  await writeFile(
+    path.join(root, "profiles", platform.id, "versions", "2", "manifest.json"),
+    "{}\n",
+  );
+  assert.deepEqual(profiles.verifyVersion("platform", 2), {
+    valid: false,
+    databaseValid: true,
+    artifactValid: false,
+  });
+  profiles.close();
+});
+
 test("activating a profile versions and persists the prior active profile demotion", async () => {
   const { root, profiles } = await profileStore();
   const alpha = profiles.create("alpha", "Alpha Director");

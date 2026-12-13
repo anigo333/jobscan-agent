@@ -181,7 +181,19 @@ async function profileCommand(profiles: ProfileStore, args: string[]) {
     output(profiles.create(rest[0]!, option(rest, "--target")!));
   else if (action === "list") output(profiles.list());
   else if (action === "show") output(profiles.show(rest[0]!));
-  else if (action === "activate") output(profiles.activate(rest[0]!));
+  else if (action === "version") {
+    const [operation, slug, rawVersion] = rest;
+    const version = Number(rawVersion);
+    if (!Number.isInteger(version) || version < 1)
+      throw new Error("profile version must be a positive integer");
+    if (operation === "show") output(profiles.showVersion(slug!, version));
+    else if (operation === "verify") {
+      const result = profiles.verifyVersion(slug!, version);
+      output(result);
+      if (!result.valid) process.exitCode = 1;
+    } else
+      throw new Error(`Unknown profile version command: ${operation ?? ""}`);
+  } else if (action === "activate") output(profiles.activate(rest[0]!));
   else if (action === "archive") output(profiles.archive(rest[0]!));
   else if (action === "validate") {
     const result = profiles.validate(
@@ -226,7 +238,12 @@ async function profileCommand(profiles: ProfileStore, args: string[]) {
       );
     else if (mutation === "amend")
       output(
-        profiles.amendFact(slug!, factId!, factValue(option(rest, "--value")!)),
+        profiles.amendFact(
+          slug!,
+          factId!,
+          factValue(option(rest, "--value")!),
+          option(rest, "--provenance"),
+        ),
       );
     else if (mutation === "supersede")
       output(

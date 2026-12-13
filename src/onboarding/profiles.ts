@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -50,6 +50,7 @@ type FactRow = {
   authority: "verified" | "staged";
   provenance: string;
 };
+type VersionRow = { manifest_hash: string; manifest_json: string };
 
 function stable(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(stable).join(",")}]`;
@@ -88,12 +89,15 @@ export class ProfileStore {
     this.db.exec(`PRAGMA foreign_keys=ON;
 CREATE TABLE IF NOT EXISTS profiles(id TEXT PRIMARY KEY,slug TEXT NOT NULL UNIQUE,target_role TEXT NOT NULL,status TEXT NOT NULL,current_version INTEGER NOT NULL,created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS profile_facts(profile_id TEXT NOT NULL,id TEXT NOT NULL,field TEXT NOT NULL,value_json TEXT NOT NULL,authority TEXT NOT NULL,provenance TEXT NOT NULL,PRIMARY KEY(profile_id,id),FOREIGN KEY(profile_id) REFERENCES profiles(id));
+CREATE TABLE IF NOT EXISTS profile_fact_revisions(id INTEGER PRIMARY KEY,profile_id TEXT NOT NULL,fact_id TEXT NOT NULL,revision INTEGER NOT NULL,field TEXT NOT NULL,value_json TEXT NOT NULL,authority TEXT NOT NULL,provenance TEXT NOT NULL,state TEXT NOT NULL,created_at TEXT NOT NULL,UNIQUE(profile_id,fact_id,revision),FOREIGN KEY(profile_id) REFERENCES profiles(id));
 CREATE TABLE IF NOT EXISTS profile_versions(profile_id TEXT NOT NULL,version INTEGER NOT NULL,manifest_hash TEXT NOT NULL,manifest_json TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(profile_id,version),FOREIGN KEY(profile_id) REFERENCES profiles(id));
 CREATE TABLE IF NOT EXISTS profile_events(id INTEGER PRIMARY KEY,profile_id TEXT NOT NULL,type TEXT NOT NULL,payload_json TEXT NOT NULL,created_at TEXT NOT NULL,FOREIGN KEY(profile_id) REFERENCES profiles(id));
 CREATE TABLE IF NOT EXISTS profile_imports(id TEXT PRIMARY KEY,profile_id TEXT NOT NULL,source_path TEXT NOT NULL,source_hash TEXT NOT NULL,status TEXT NOT NULL,created_at TEXT NOT NULL,FOREIGN KEY(profile_id) REFERENCES profiles(id));
 CREATE TABLE IF NOT EXISTS profile_import_items(import_id TEXT NOT NULL,fact_id TEXT NOT NULL,field TEXT NOT NULL,value_json TEXT NOT NULL,status TEXT NOT NULL,PRIMARY KEY(import_id,fact_id),FOREIGN KEY(import_id) REFERENCES profile_imports(id));
 CREATE TRIGGER IF NOT EXISTS profile_versions_no_update BEFORE UPDATE ON profile_versions BEGIN SELECT RAISE(ABORT,'profile versions are immutable'); END;
 CREATE TRIGGER IF NOT EXISTS profile_versions_no_delete BEFORE DELETE ON profile_versions BEGIN SELECT RAISE(ABORT,'profile versions are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS profile_fact_revisions_no_update BEFORE UPDATE ON profile_fact_revisions BEGIN SELECT RAISE(ABORT,'fact revisions are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS profile_fact_revisions_no_delete BEFORE DELETE ON profile_fact_revisions BEGIN SELECT RAISE(ABORT,'fact revisions are immutable'); END;
 CREATE TRIGGER IF NOT EXISTS profile_events_no_update BEFORE UPDATE ON profile_events BEGIN SELECT RAISE(ABORT,'profile events are immutable'); END;
 CREATE TRIGGER IF NOT EXISTS profile_events_no_delete BEFORE DELETE ON profile_events BEGIN SELECT RAISE(ABORT,'profile events are immutable'); END;
 CREATE TRIGGER IF NOT EXISTS profile_imports_no_delete BEFORE DELETE ON profile_imports BEGIN SELECT RAISE(ABORT,'profile imports are immutable'); END;
@@ -138,6 +142,39 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
         "INSERT INTO profile_events(profile_id,type,payload_json,created_at) VALUES(?,?,?,?)",
       )
       .run(profileId, type, JSON.stringify(payload), this.now());
+  }
+  private mutable(row: ProfileRow) {
+    if (row.status === "archived")
+      throw new Error("cannot mutate an archived profile");
+  }
+  private appendFactRevision(
+    profileId: string,
+    fact: ProfileFact,
+    state: "active" | "superseded",
+  ) {
+    const revision = (
+      this.db
+        .prepare(
+          "SELECT COALESCE(MAX(revision),0)+1 AS revision FROM profile_fact_revisions WHERE profile_id=? AND fact_id=?",
+        )
+        .get(profileId, fact.id) as { revision: number }
+    ).revision;
+    this.db
+      .prepare(
+        "INSERT INTO profile_fact_revisions(profile_id,fact_id,revision,field,value_json,authority,provenance,state,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+      )
+      .run(
+        profileId,
+        fact.id,
+        revision,
+        fact.field,
+        JSON.stringify(fact.value),
+        fact.authority,
+        fact.provenance,
+        state,
+        this.now(),
+      );
+    return revision;
   }
   private snapshot(row: ProfileRow, version: number) {
     const facts = this.facts(row.id);
@@ -241,6 +278,78 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
       facts: this.facts(row.id),
     };
   }
+  showVersion(slug: string, version: number) {
+    const row = this.row(slug);
+    const stored = this.db
+      .prepare(
+        "SELECT manifest_hash,manifest_json FROM profile_versions WHERE profile_id=? AND version=?",
+      )
+      .get(row.id, version) as VersionRow | undefined;
+    if (!stored) throw new Error(`profile version not found: ${version}`);
+    const manifest = JSON.parse(stored.manifest_json) as Record<
+      string,
+      unknown
+    >;
+    if (manifest.profileId !== row.id || manifest.version !== version)
+      throw new Error("profile version identity binding is invalid");
+    return manifest as {
+      schemaVersion: number;
+      profileId: string;
+      slug: string;
+      targetRole: string;
+      status: string;
+      version: number;
+      facts: ProfileFact[];
+      manifestHash: string;
+    };
+  }
+  verifyVersion(slug: string, version: number) {
+    const row = this.row(slug);
+    const stored = this.db
+      .prepare(
+        "SELECT manifest_hash,manifest_json FROM profile_versions WHERE profile_id=? AND version=?",
+      )
+      .get(row.id, version) as VersionRow | undefined;
+    if (!stored) throw new Error(`profile version not found: ${version}`);
+    let databaseValid = false;
+    try {
+      const { manifestHash, ...manifest } = JSON.parse(
+        stored.manifest_json,
+      ) as {
+        manifestHash?: string;
+        profileId?: string;
+        version?: number;
+      } & Record<string, unknown>;
+      databaseValid =
+        manifest.profileId === row.id &&
+        manifest.version === version &&
+        manifestHash === stored.manifest_hash &&
+        hash(manifest) === stored.manifest_hash;
+    } catch {
+      databaseValid = false;
+    }
+    let artifactValid = false;
+    try {
+      artifactValid =
+        readFileSync(
+          path.join(
+            this.profilesRoot,
+            row.id,
+            "versions",
+            String(version),
+            "manifest.json",
+          ),
+          "utf8",
+        ) === stored.manifest_json;
+    } catch {
+      artifactValid = false;
+    }
+    return {
+      valid: databaseValid && artifactValid,
+      databaseValid,
+      artifactValid,
+    };
+  }
   private setStatus(slug: string, status: "active" | "archived") {
     const row = this.row(slug);
     this.db.exec("BEGIN IMMEDIATE");
@@ -288,6 +397,7 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
     if (parsed.authority !== "verified")
       throw new Error("direct facts must be verified explicitly");
     const row = this.row(slug);
+    this.mutable(row);
     this.db.exec("BEGIN IMMEDIATE");
     try {
       this.db
@@ -300,7 +410,12 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
           parsed.authority,
           parsed.provenance,
         );
-      this.event(row.id, "fact.added", { factId: parsed.id });
+      const revision = this.appendFactRevision(row.id, parsed, "active");
+      this.event(row.id, "fact.added", {
+        factId: parsed.id,
+        revision,
+        provenance: parsed.provenance,
+      });
       const result = this.snapshot(row, row.current_version + 1);
       this.db.exec("COMMIT");
       return result;
@@ -309,17 +424,40 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
       throw error;
     }
   }
-  amendFact(slug: string, factId: string, value: ProfileFact["value"]) {
+  amendFact(
+    slug: string,
+    factId: string,
+    value: ProfileFact["value"],
+    provenance?: string,
+  ) {
     const row = this.row(slug);
+    this.mutable(row);
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const result = this.db
+      const current = this.db
         .prepare(
-          "UPDATE profile_facts SET value_json=? WHERE profile_id=? AND id=?",
+          "SELECT id,field,value_json,authority,provenance FROM profile_facts WHERE profile_id=? AND id=?",
         )
-        .run(JSON.stringify(value), row.id, factId);
-      if (!result.changes) throw new Error(`fact not found: ${factId}`);
-      this.event(row.id, "fact.amended", { factId });
+        .get(row.id, factId) as FactRow | undefined;
+      if (!current) throw new Error(`fact not found: ${factId}`);
+      const amended = factSchema.parse({
+        id: current.id,
+        field: current.field,
+        value,
+        authority: current.authority,
+        provenance: provenance?.trim() || current.provenance,
+      });
+      this.db
+        .prepare(
+          "UPDATE profile_facts SET value_json=?,provenance=? WHERE profile_id=? AND id=?",
+        )
+        .run(JSON.stringify(amended.value), amended.provenance, row.id, factId);
+      const revision = this.appendFactRevision(row.id, amended, "active");
+      this.event(row.id, "fact.amended", {
+        factId,
+        revision,
+        provenance: amended.provenance,
+      });
       const version = this.snapshot(row, row.current_version + 1);
       this.db.exec("COMMIT");
       return version;
@@ -330,13 +468,32 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
   }
   supersedeFact(slug: string, factId: string, replacement: ProfileFact) {
     const parsed = factSchema.parse(replacement);
+    if (parsed.authority !== "verified")
+      throw new Error("replacement facts must be verified explicitly");
+    if (parsed.id === factId)
+      throw new Error(
+        "replacement fact id must differ from superseded fact id",
+      );
     const row = this.row(slug);
+    this.mutable(row);
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const removed = this.db
+      const current = this.db
+        .prepare(
+          "SELECT id,field,value_json,authority,provenance FROM profile_facts WHERE profile_id=? AND id=?",
+        )
+        .get(row.id, factId) as FactRow | undefined;
+      if (!current) throw new Error(`fact not found: ${factId}`);
+      const prior = factSchema.parse({
+        id: current.id,
+        field: current.field,
+        value: JSON.parse(current.value_json),
+        authority: current.authority,
+        provenance: current.provenance,
+      });
+      this.db
         .prepare("DELETE FROM profile_facts WHERE profile_id=? AND id=?")
         .run(row.id, factId);
-      if (!removed.changes) throw new Error(`fact not found: ${factId}`);
       this.db
         .prepare("INSERT INTO profile_facts VALUES(?,?,?,?,?,?)")
         .run(
@@ -347,9 +504,22 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
           parsed.authority,
           parsed.provenance,
         );
+      const supersededRevision = this.appendFactRevision(
+        row.id,
+        prior,
+        "superseded",
+      );
+      const replacementRevision = this.appendFactRevision(
+        row.id,
+        parsed,
+        "active",
+      );
       this.event(row.id, "fact.superseded", {
         factId,
         replacementId: parsed.id,
+        supersededRevision,
+        replacementRevision,
+        provenance: parsed.provenance,
       });
       const version = this.snapshot(row, row.current_version + 1);
       this.db.exec("COMMIT");

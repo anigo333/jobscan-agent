@@ -273,6 +273,46 @@ test("profile CLI exposes lifecycle, staging decisions, mutation, and readiness"
     ).status,
     0,
   );
+  assert.equal(
+    run(
+      root,
+      "profile",
+      "fact",
+      "amend",
+      "platform",
+      "name",
+      "--value",
+      "Synthetic Candidate Updated",
+      "--provenance",
+      "owner:correction",
+    ).status,
+    0,
+  );
+  assert.equal(
+    run(
+      root,
+      "profile",
+      "fact",
+      "supersede",
+      "platform",
+      "name",
+      "--id",
+      "preferred-name",
+      "--field",
+      "identity.name",
+      "--value",
+      "Synthetic Candidate",
+      "--provenance",
+      "owner:supersession",
+    ).status,
+    0,
+  );
+  const historical = run(root, "profile", "version", "show", "platform", "4");
+  assert.equal(historical.status, 0, historical.stderr);
+  assert.match(historical.stdout, /Synthetic Candidate Updated/);
+  const verified = run(root, "profile", "version", "verify", "platform", "5");
+  assert.equal(verified.status, 0, verified.stderr);
+  assert.match(verified.stdout, /"valid": true/);
   const imported = path.join(root, "import.yaml");
   await writeFile(
     imported,
