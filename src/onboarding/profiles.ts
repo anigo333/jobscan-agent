@@ -143,6 +143,7 @@ CREATE TRIGGER IF NOT EXISTS profile_events_no_delete BEFORE DELETE ON profile_e
       profileId: row.id,
       slug: row.slug,
       targetRole: row.target_role,
+      status: row.status,
       version,
       facts,
     };
@@ -241,12 +242,25 @@ CREATE TRIGGER IF NOT EXISTS profile_events_no_delete BEFORE DELETE ON profile_e
     const row = this.row(slug);
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      if (status === "active")
+      if (status === "active") {
+        const previouslyActive = this.db
+          .prepare("SELECT * FROM profiles WHERE status='active' AND id<>?")
+          .all(row.id) as ProfileRow[];
         this.db
           .prepare(
             "UPDATE profiles SET status='draft' WHERE status='active' AND id<>?",
           )
           .run(row.id);
+        for (const active of previouslyActive) {
+          this.event(active.id, "profile.deactivated", {
+            activatedProfileId: row.id,
+          });
+          this.snapshot(
+            { ...active, status: "draft" },
+            active.current_version + 1,
+          );
+        }
+      }
       this.db
         .prepare("UPDATE profiles SET status=? WHERE id=?")
         .run(status, row.id);

@@ -75,6 +75,58 @@ test("named profiles stay isolated and immutable fact amendments retain prior ma
   profiles.close();
 });
 
+test("activating a profile versions and persists the prior active profile demotion", async () => {
+  const { root, profiles } = await profileStore();
+  const alpha = profiles.create("alpha", "Alpha Director");
+  const beta = profiles.create("beta", "Beta Director");
+  profiles.activate("alpha");
+  const alphaActive = JSON.parse(
+    await readFile(
+      path.join(root, "profiles", alpha.id, "versions", "2", "manifest.json"),
+      "utf8",
+    ),
+  ) as { status?: string };
+
+  profiles.activate("beta");
+
+  const alphaProfile = YAML.parse(
+    await readFile(path.join(root, "profiles", alpha.id, "profile.yaml"), "utf8"),
+  ) as Record<string, unknown>;
+  const alphaDraft = JSON.parse(
+    await readFile(
+      path.join(root, "profiles", alpha.id, "versions", "3", "manifest.json"),
+      "utf8",
+    ),
+  ) as { status?: string };
+  const betaActive = JSON.parse(
+    await readFile(
+      path.join(root, "profiles", beta.id, "versions", "2", "manifest.json"),
+      "utf8",
+    ),
+  ) as { status?: string };
+  const alphaEvents = profiles
+    .raw()
+    .prepare("SELECT type FROM profile_events WHERE profile_id=? ORDER BY id")
+    .all(alpha.id) as Array<{ type: string }>;
+
+  assert.deepEqual(alphaProfile, {
+    schemaVersion: 1,
+    id: alpha.id,
+    slug: "alpha",
+    targetRole: "Alpha Director",
+    status: "draft",
+    currentVersion: 3,
+  });
+  assert.equal(alphaActive.status, "active");
+  assert.equal(alphaDraft.status, "draft");
+  assert.equal(betaActive.status, "active");
+  assert.equal(profiles.show("alpha").version, 3);
+  assert.equal(profiles.show("alpha").status, "draft");
+  assert.equal(profiles.show("beta").status, "active");
+  assert.ok(alphaEvents.some((event) => event.type === "profile.deactivated"));
+  profiles.close();
+});
+
 test("imports stay staged until explicit fact acceptance and rejection is final", async () => {
   const { root, profiles } = await profileStore();
   profiles.create("platform", "Platform Director");
