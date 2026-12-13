@@ -182,9 +182,12 @@ export class ApplicationCoordinator {
     }>,
     limit: number,
   ) {
-    const statuses: Array<ApplicationStatus | undefined> = [];
-    for (let index = 0; index < limit; index += 1)
-      statuses.push(await this.processNext(worker, bindings));
+    const statuses: ApplicationStatus[] = [];
+    for (let index = 0; index < limit; index += 1) {
+      const status = await this.processNext(worker, bindings);
+      if (status === undefined) break;
+      statuses.push(status);
+    }
     return statuses;
   }
 

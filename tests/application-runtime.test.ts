@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -445,6 +445,25 @@ test("database boundary rejects illegal application and attempt lifecycle writes
   store.close();
 });
 
+test("agent and browser runtimes have no submitted-state persistence authority", async () => {
+  const runtimeSources = await Promise.all(
+    [
+      "src/agent/runtime.ts",
+      "src/agent/providers.ts",
+      "src/browser/runtime.ts",
+      "src/browser/backends.ts",
+    ].map((file) => readFile(file, "utf8")),
+  );
+
+  for (const source of runtimeSources) {
+    assert.doesNotMatch(source, /from ["']\.\.\/store\.js["']/);
+    assert.doesNotMatch(
+      source,
+      /node:sqlite|\bDatabaseSync\b|\bStore\b|application_receipts|UPDATE applications/,
+    );
+  }
+});
+
 test("receipt persistence cannot trust a caller to pre-validate forged evidence", async () => {
   const { store } = await queuedStore();
   const claim = store.claimAttempt({
@@ -551,6 +570,32 @@ test("missing facts and exhausted challenges block one item while queue continue
   ]);
   assert.equal(call, 3);
   assert.equal(store.listApplications()[2]?.status, "queued");
+  store.close();
+});
+
+test("queue drain continues after a blocked item and stops when the queue is empty", async () => {
+  const { store } = await queuedStore(["one", "two"]);
+  let call = 0;
+  const coordinator = new ApplicationCoordinator(store, {
+    name: "greenhouse",
+    execute: async () => {
+      call += 1;
+      return call === 1
+        ? { status: "blocked_missing_fact", reason: "missing fact" }
+        : { status: "failed_terminal", reason: "synthetic terminal failure" };
+    },
+    reconcile: async () => ({ status: "not_submitted" }),
+  });
+
+  assert.deepEqual(await coordinator.drain("worker", hashes, 10), [
+    "blocked_missing_fact",
+    "failed_terminal",
+  ]);
+  assert.equal(call, 2);
+  assert.deepEqual(
+    store.listApplications().map((row) => row.status),
+    ["blocked_missing_fact", "failed_terminal"],
+  );
   store.close();
 });
 
