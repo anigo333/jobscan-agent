@@ -16,6 +16,11 @@ class GreenhouseFixtureTransport implements BrowserTransport {
   readonly values = new Map<string, string>();
   url = "about:blank";
   closed = false;
+  applicationText =
+    "Synthetic Corp | Synthetic Engineer | Requisition SYN-1 | Synthetic Greenhouse application";
+  uploadedValue?: string;
+  challengeAttempts = 0;
+  challengeSolved = true;
 
   async navigate(url: string) {
     this.url = url;
@@ -28,7 +33,7 @@ class GreenhouseFixtureTransport implements BrowserTransport {
     return this.values.get(selector) ?? null;
   }
   async upload(selector: string, filePath: string) {
-    this.values.set(selector, filePath);
+    this.values.set(selector, this.uploadedValue ?? filePath);
   }
   async click(selector: string) {
     assert.equal(selector, "#submit");
@@ -39,9 +44,7 @@ class GreenhouseFixtureTransport implements BrowserTransport {
     return {
       url: this.url,
       title: confirmed ? "Application received" : "Synthetic Engineer",
-      text: confirmed
-        ? "Application received"
-        : "Synthetic Greenhouse application",
+      text: confirmed ? "Application received" : this.applicationText,
       controls: [...this.values].map(([selector, value]) => ({
         selector,
         value,
@@ -49,7 +52,8 @@ class GreenhouseFixtureTransport implements BrowserTransport {
     };
   }
   async solveChallenge() {
-    return true;
+    this.challengeAttempts += 1;
+    return this.challengeSolved;
   }
   async close() {
     this.closed = true;
@@ -102,7 +106,14 @@ test("fixture Greenhouse execution uses authoritative answers and returns extern
       },
     }),
     resumePath,
-    heartbeat: async () => heartbeats.push("beat"),
+    heartbeat: async () => {
+      heartbeats.push("beat");
+    },
+    applicationsEnabled: true,
+    resumeHash: "a".repeat(64),
+    auditHash: "b".repeat(64),
+    screenshotPath: "/tmp/synthetic-attempt/confirmation.png",
+    now: () => new Date("2026-12-13T20:00:00.000Z"),
   });
 
   const result = await workflow.execute({
@@ -123,10 +134,26 @@ test("fixture Greenhouse execution uses authoritative answers and returns extern
     },
   });
 
-  assert.equal(result.status, "external_confirmation");
-  if (result.status !== "external_confirmation") return;
-  assert.equal(result.confirmation.text, "Application received");
-  assert.equal(result.confirmation.url.endsWith("/confirmation"), true);
+  assert.equal(result.status, "submitted");
+  if (result.status !== "submitted") return;
+  assert.deepEqual(result.receipt, {
+    schemaVersion: 1,
+    jobId: "greenhouse:synthetic:1",
+    profileId: "synthetic-profile",
+    profileVersion: 3,
+    attemptId: context.attemptId,
+    company: "Synthetic Corp",
+    role: "Synthetic Engineer",
+    requisition: "SYN-1",
+    canonicalUrl: "https://boards.example.test/jobs/SYN-1",
+    confirmationText: "Application received",
+    submittedAt: "2026-12-13T20:00:00.000Z",
+    receiptUrl: "https://boards.example.test/jobs/SYN-1/confirmation",
+    screenshotPath: "/tmp/synthetic-attempt/confirmation.png",
+    resumeHash: "a".repeat(64),
+    auditHash: "b".repeat(64),
+  });
+  assert.equal(workflow.name, "greenhouse");
   assert.equal(transport.values.get("#name"), "Synthetic Candidate");
   assert.equal(transport.values.get("#email"), "candidate@example.test");
   assert.equal(
@@ -136,4 +163,190 @@ test("fixture Greenhouse execution uses authoritative answers and returns extern
   assert.equal(transport.values.get("#resume"), resumePath);
   assert.ok(heartbeats.length >= 6);
   assert.equal(transport.closed, true);
+});
+
+test("fixture Greenhouse execution is fail-closed unless applications are explicitly enabled", async () => {
+  const transport = new GreenhouseFixtureTransport();
+  let opened = false;
+  const browser = new BrowserWorker({
+    backend: "fixture",
+    openTransport: async () => {
+      opened = true;
+      return transport;
+    },
+    maxChallengeAttempts: 2,
+  });
+  const runtime = new AgentRuntime({
+    provider: {
+      complete: async () => ({
+        content: JSON.stringify({ evidenceIds: ["ev-leadership"] }),
+        toolCalls: [],
+        usage: { inputTokens: 1, outputTokens: 1 },
+      }),
+    },
+    tools: [],
+    budget: { maxTurns: 1, maxToolCalls: 0, maxTokens: 10 },
+  });
+  const workflow = new GreenhouseFixtureWorkflow({
+    runtime,
+    browser,
+    answers: new AuthoritativeAnswers({ facts: {}, evidence: {} }),
+    resumePath: "/does/not/matter.pdf",
+    heartbeat: async () => {},
+    resumeHash: "a".repeat(64),
+    auditHash: "b".repeat(64),
+    screenshotPath: "/tmp/confirmation.png",
+  });
+
+  const result = await workflow.execute({
+    applicationId: 1,
+    attemptId: context.attemptId,
+    profileId: "synthetic-profile",
+    profileVersion: 3,
+    job: {
+      id: "greenhouse:synthetic:1",
+      provider: "greenhouse",
+      sourceKey: "synthetic",
+      title: "Synthetic Engineer",
+      company: "Synthetic Corp",
+      canonicalUrl: "https://boards.example.test/jobs/SYN-1",
+      requisition: "SYN-1",
+      description: "Synthetic fixture only.",
+      locations: [{ country: "US", remote: true }],
+    },
+  });
+
+  assert.deepEqual(result, {
+    status: "automation_blocked",
+    reason: "applications are disabled",
+  });
+  assert.equal(opened, false);
+});
+
+test("fixture Greenhouse blocks target and resume readback mismatches before click", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "jobscan-greenhouse-"));
+  const resumePath = path.join(root, "synthetic-resume.pdf");
+  await writeFile(resumePath, "synthetic resume fixture");
+  const execute = async (transport: GreenhouseFixtureTransport) => {
+    const workflow = new GreenhouseFixtureWorkflow({
+      runtime: new AgentRuntime({
+        provider: {
+          complete: async () => ({
+            content: JSON.stringify({ evidenceIds: ["ev"] }),
+            toolCalls: [],
+            usage: { inputTokens: 1, outputTokens: 1 },
+          }),
+        },
+        tools: [],
+        budget: { maxTurns: 1, maxToolCalls: 0, maxTokens: 10 },
+      }),
+      browser: new BrowserWorker({
+        backend: "fixture",
+        openTransport: async () => transport,
+        maxChallengeAttempts: 1,
+      }),
+      answers: new AuthoritativeAnswers({
+        facts: {
+          full_name: "Synthetic Candidate",
+          email: "candidate@example.test",
+        },
+        evidence: { ev: { id: "ev", text: "Synthetic evidence." } },
+      }),
+      resumePath,
+      heartbeat: async () => {},
+      applicationsEnabled: true,
+      resumeHash: "a".repeat(64),
+      auditHash: "b".repeat(64),
+      screenshotPath: "/tmp/confirmation.png",
+    });
+    return workflow.execute({
+      applicationId: 1,
+      attemptId: context.attemptId,
+      profileId: "synthetic-profile",
+      profileVersion: 3,
+      job: {
+        id: "greenhouse:synthetic:1",
+        provider: "greenhouse",
+        sourceKey: "synthetic",
+        title: "Synthetic Engineer",
+        company: "Synthetic Corp",
+        canonicalUrl: "https://boards.example.test/jobs/SYN-1",
+        requisition: "SYN-1",
+        description: "Synthetic fixture only.",
+        locations: [{ country: "US", remote: true }],
+      },
+    });
+  };
+
+  const wrongTarget = new GreenhouseFixtureTransport();
+  wrongTarget.applicationText = "Other Corp | Other Role | Requisition OTHER-1";
+  assert.deepEqual(await execute(wrongTarget), {
+    status: "automation_blocked",
+    reason: "Greenhouse target identity mismatch",
+  });
+  assert.equal(wrongTarget.url.endsWith("/confirmation"), false);
+
+  const wrongUpload = new GreenhouseFixtureTransport();
+  wrongUpload.uploadedValue = "/tmp/wrong-resume.pdf";
+  assert.deepEqual(await execute(wrongUpload), {
+    status: "automation_blocked",
+    reason: "uploaded resume identity mismatch",
+  });
+  assert.equal(wrongUpload.url.endsWith("/confirmation"), false);
+});
+
+test("fixture Greenhouse blocks exhausted CAPTCHA before click", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "jobscan-greenhouse-"));
+  const resumePath = path.join(root, "synthetic-resume.pdf");
+  await writeFile(resumePath, "synthetic resume fixture");
+  const transport = new GreenhouseFixtureTransport();
+  transport.applicationText += " CAPTCHA";
+  transport.challengeSolved = false;
+  const result = await new GreenhouseFixtureWorkflow({
+    runtime: new AgentRuntime({
+      provider: {
+        complete: async () => ({
+          content: "{}",
+          toolCalls: [],
+          usage: { inputTokens: 1, outputTokens: 1 },
+        }),
+      },
+      tools: [],
+      budget: { maxTurns: 1, maxToolCalls: 0, maxTokens: 10 },
+    }),
+    browser: new BrowserWorker({
+      backend: "fixture",
+      openTransport: async () => transport,
+      maxChallengeAttempts: 2,
+    }),
+    answers: new AuthoritativeAnswers({ facts: {}, evidence: {} }),
+    resumePath,
+    heartbeat: async () => {},
+    applicationsEnabled: true,
+    resumeHash: "a".repeat(64),
+    auditHash: "b".repeat(64),
+    screenshotPath: "/tmp/confirmation.png",
+  }).execute({
+    applicationId: 1,
+    attemptId: context.attemptId,
+    profileId: "synthetic-profile",
+    profileVersion: 3,
+    job: {
+      id: "greenhouse:synthetic:1",
+      provider: "greenhouse",
+      sourceKey: "synthetic",
+      title: "Synthetic Engineer",
+      company: "Synthetic Corp",
+      canonicalUrl: "https://boards.example.test/jobs/SYN-1",
+      requisition: "SYN-1",
+      description: "Synthetic fixture only.",
+      locations: [{ country: "US", remote: true }],
+    },
+  });
+  assert.deepEqual(result, {
+    status: "automation_blocked",
+    reason: "captcha challenge exhausted after 2 attempts",
+  });
+  assert.equal(transport.challengeAttempts, 2);
+  assert.equal(transport.url.endsWith("/confirmation"), false);
 });

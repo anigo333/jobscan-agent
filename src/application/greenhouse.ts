@@ -1,25 +1,14 @@
 import type { AgentRuntime } from "../agent/runtime.js";
-import type {
-  BrowserAction,
-  BrowserWorker,
-  PageSnapshot,
-} from "../browser/runtime.js";
+import type { BrowserAction, BrowserWorker } from "../browser/runtime.js";
 import {
   AuthoritativeAnswers,
   MissingAuthoritativeFactError,
 } from "./answers.js";
-import type { WorkflowContext } from "./workflow.js";
-
-export type GreenhouseWorkflowResult =
-  | Readonly<{
-      status: "external_confirmation";
-      confirmation: Readonly<{ text: string; url: string }>;
-      snapshot: PageSnapshot;
-    }>
-  | Readonly<{
-      status: "blocked_missing_fact" | "automation_blocked";
-      reason: string;
-    }>;
+import type {
+  AtsWorkflow,
+  WorkflowContext,
+  WorkflowResult,
+} from "./workflow.js";
 
 type Options = Readonly<{
   runtime: AgentRuntime;
@@ -28,9 +17,15 @@ type Options = Readonly<{
   resumePath: string;
   heartbeat: () => Promise<void>;
   applicationsEnabled?: boolean;
+  resumeHash: string;
+  auditHash: string;
+  screenshotPath: string;
+  artifactDirectory?: string;
+  now?: () => Date;
 }>;
 
-export class GreenhouseFixtureWorkflow {
+export class GreenhouseFixtureWorkflow implements AtsWorkflow {
+  readonly name = "greenhouse";
   constructor(readonly options: Options) {}
 
   async #step(action: BrowserAction) {
@@ -38,8 +33,8 @@ export class GreenhouseFixtureWorkflow {
     return this.options.browser.execute(action);
   }
 
-  async execute(context: WorkflowContext): Promise<GreenhouseWorkflowResult> {
-    if (this.options.applicationsEnabled === false)
+  async execute(context: WorkflowContext): Promise<WorkflowResult> {
+    if (this.options.applicationsEnabled !== true)
       return {
         status: "automation_blocked",
         reason: "applications are disabled",
@@ -69,16 +64,26 @@ export class GreenhouseFixtureWorkflow {
           profileId: context.profileId,
           profileVersion: context.profileVersion,
         },
-        jobEvaluation: { jobId: context.job.id },
-        artifactDirectory: "",
-        policy: { applicationsEnabled: true },
+        jobEvaluation: {
+          jobId: context.job.id,
+          company: context.job.company,
+          role: context.job.title,
+          requisition: context.job.requisition,
+          canonicalUrl: context.job.canonicalUrl,
+        },
+        artifactDirectory: this.options.artifactDirectory ?? "",
+        policy: { applicationsEnabled: this.options.applicationsEnabled },
       });
       await this.#step({ type: "navigate", url: context.job.canonicalUrl });
       const identity = await this.options.browser.snapshot();
       await this.options.heartbeat();
       if (
         identity.url !== context.job.canonicalUrl ||
-        !identity.title.includes(context.job.title)
+        !identity.title.includes(context.job.title) ||
+        !identity.text.includes(context.job.company) ||
+        !identity.text.includes(context.job.title) ||
+        !context.job.requisition ||
+        !identity.text.includes(context.job.requisition)
       )
         return {
           status: "automation_blocked",
@@ -110,10 +115,19 @@ export class GreenhouseFixtureWorkflow {
           },
           context: {
             attemptId: context.attemptId,
-            profileSnapshot: {},
-            jobEvaluation: { jobId: context.job.id },
-            artifactDirectory: "",
-            policy: { applicationsEnabled: true },
+            profileSnapshot: {
+              profileId: context.profileId,
+              profileVersion: context.profileVersion,
+            },
+            jobEvaluation: {
+              jobId: context.job.id,
+              company: context.job.company,
+              role: context.job.title,
+              requisition: context.job.requisition,
+              canonicalUrl: context.job.canonicalUrl,
+            },
+            artifactDirectory: this.options.artifactDirectory ?? "",
+            policy: { applicationsEnabled: this.options.applicationsEnabled },
           },
         },
         { signal: new AbortController().signal },
@@ -139,6 +153,12 @@ export class GreenhouseFixtureWorkflow {
         selector: "#resume",
         path: this.options.resumePath,
       });
+      const uploaded = await this.#step({ type: "read", selector: "#resume" });
+      if (uploaded.observed !== this.options.resumePath)
+        return {
+          status: "automation_blocked",
+          reason: "uploaded resume identity mismatch",
+        };
       await this.#step({ type: "click", selector: "#submit" });
       const confirmation = await this.options.browser.snapshot();
       await this.options.heartbeat();
@@ -148,9 +168,24 @@ export class GreenhouseFixtureWorkflow {
           reason: "external confirmation not observed",
         };
       return {
-        status: "external_confirmation",
-        confirmation: { text: confirmation.text, url: confirmation.url },
-        snapshot: confirmation,
+        status: "submitted",
+        receipt: {
+          schemaVersion: 1,
+          jobId: context.job.id,
+          profileId: context.profileId,
+          profileVersion: context.profileVersion,
+          attemptId: context.attemptId,
+          company: context.job.company,
+          role: context.job.title,
+          requisition: context.job.requisition,
+          canonicalUrl: context.job.canonicalUrl,
+          confirmationText: confirmation.text,
+          submittedAt: (this.options.now?.() ?? new Date()).toISOString(),
+          receiptUrl: confirmation.url,
+          screenshotPath: this.options.screenshotPath,
+          resumeHash: this.options.resumeHash,
+          auditHash: this.options.auditHash,
+        },
       };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -163,5 +198,9 @@ export class GreenhouseFixtureWorkflow {
     } finally {
       await this.options.browser.close();
     }
+  }
+
+  async reconcile(): Promise<Readonly<{ status: "not_submitted" }>> {
+    return { status: "not_submitted" };
   }
 }

@@ -15,7 +15,7 @@ export type WorkflowContext = Readonly<{
   job: NormalizedJob;
 }>;
 
-type WorkflowResult =
+export type WorkflowResult =
   | Readonly<{ status: "submitted"; receipt: unknown }>
   | Readonly<{
       status:
