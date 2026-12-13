@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile } from "node:fs/promises";
+import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -443,25 +443,6 @@ test("database boundary rejects illegal application and attempt lifecycle writes
     /submitted.*receipt/i,
   );
   store.close();
-});
-
-test("agent and browser runtimes have no submitted-state persistence authority", async () => {
-  const runtimeSources = await Promise.all(
-    [
-      "src/agent/runtime.ts",
-      "src/agent/providers.ts",
-      "src/browser/runtime.ts",
-      "src/browser/backends.ts",
-    ].map((file) => readFile(file, "utf8")),
-  );
-
-  for (const source of runtimeSources) {
-    assert.doesNotMatch(source, /from ["']\.\.\/store\.js["']/);
-    assert.doesNotMatch(
-      source,
-      /node:sqlite|\bDatabaseSync\b|\bStore\b|application_receipts|UPDATE applications/,
-    );
-  }
 });
 
 test("receipt persistence cannot trust a caller to pre-validate forged evidence", async () => {

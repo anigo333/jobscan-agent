@@ -831,7 +831,8 @@ DROP TABLE applications_v01;`);
         );
     }
     const n = this.now(now);
-    this.db.exec("BEGIN IMMEDIATE");
+    const ownsTransaction = !this.db.isTransaction;
+    if (ownsTransaction) this.db.exec("BEGIN IMMEDIATE");
     try {
       const x = this.db
         .prepare(
@@ -856,9 +857,9 @@ DROP TABLE applications_v01;`);
         worker: o.worker,
         attemptId: o.attemptId,
       });
-      this.db.exec("COMMIT");
+      if (ownsTransaction) this.db.exec("COMMIT");
     } catch (error) {
-      this.db.exec("ROLLBACK");
+      if (ownsTransaction) this.db.exec("ROLLBACK");
       throw error;
     }
   }
@@ -868,12 +869,28 @@ DROP TABLE applications_v01;`);
     o: { reason?: string; worker: string; attemptId: string },
     now = new Date(),
   ) {
-    this.finish(applicationId, status, o, now);
-    this.db
-      .prepare(
-        "UPDATE application_attempts SET status=?,finished_at=?,reason=? WHERE attempt_id=? AND worker=? AND status='applying'",
-      )
-      .run(status, this.now(now), o.reason ?? null, o.attemptId, o.worker);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.finish(applicationId, status, o, now);
+      const attempt = this.db
+        .prepare(
+          "UPDATE application_attempts SET status=?,finished_at=?,reason=? WHERE application_id=? AND attempt_id=? AND worker=? AND status='applying'",
+        )
+        .run(
+          status,
+          this.now(now),
+          o.reason ?? null,
+          applicationId,
+          o.attemptId,
+          o.worker,
+        );
+      if (!attempt.changes)
+        throw new Error("active application attempt changed");
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
   private validateAttemptReceipt(input: {
     applicationId: number;
@@ -1110,7 +1127,12 @@ DROP TABLE applications_v01;`);
         .prepare(
           "UPDATE application_attempts SET status='failed_retryable',reason=?,finished_at=? WHERE application_id=? AND attempt_id=? AND status='submission_uncertain'",
         )
-        .run("reconciliation confirmed not submitted", now, applicationId, attemptId);
+        .run(
+          "reconciliation confirmed not submitted",
+          now,
+          applicationId,
+          attemptId,
+        );
       this.event(row.job_id, "application.reconciled_not_submitted", {
         applicationId,
         attemptId,
