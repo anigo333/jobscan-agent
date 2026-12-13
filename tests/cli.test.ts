@@ -277,6 +277,7 @@ test("profile CLI exposes lifecycle, staging decisions, mutation, and readiness"
   await writeFile(
     imported,
     YAML.stringify({
+      synthetic: true,
       facts: [
         {
           id: "email",
@@ -289,6 +290,29 @@ test("profile CLI exposes lifecycle, staging decisions, mutation, and readiness"
   const staged = run(root, "profile", "import", "platform", imported);
   assert.equal(staged.status, 0, staged.stderr);
   const importId = JSON.parse(staged.stdout).id as string;
+  const inspected = run(
+    root,
+    "profile",
+    "import",
+    "show",
+    "platform",
+    importId,
+  );
+  assert.equal(inspected.status, 0, inspected.stderr);
+  assert.match(inspected.stdout, /"status": "staged"/);
+  assert.match(inspected.stdout, /candidate@example\.test/);
+  const missingActor = run(
+    root,
+    "profile",
+    "import",
+    "accept",
+    "platform",
+    importId,
+    "--facts",
+    "email",
+  );
+  assert.equal(missingActor.status, 1);
+  assert.match(missingActor.stderr, /actor identity is required/);
   assert.equal(
     run(
       root,
@@ -299,6 +323,8 @@ test("profile CLI exposes lifecycle, staging decisions, mutation, and readiness"
       importId,
       "--facts",
       "email",
+      "--actor",
+      "owner:platform",
     ).status,
     0,
   );

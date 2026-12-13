@@ -202,12 +202,16 @@ async function profileCommand(profiles: ProfileStore, args: string[]) {
     const [decision, slug, importId] = rest;
     if (decision === "accept" || decision === "reject") {
       const factIds = option(rest, "--facts")?.split(",").filter(Boolean) ?? [];
+      const actor = option(rest, "--actor")!;
       output(
         decision === "accept"
-          ? profiles.acceptImport(slug!, importId!, factIds)
-          : profiles.rejectImport(slug!, importId!, factIds),
+          ? profiles.acceptImport(slug!, importId!, factIds, actor)
+          : profiles.rejectImport(slug!, importId!, factIds, actor),
       );
-    } else output(await profiles.stageImport(decision!, slug!));
+    } else if (decision === "show")
+      output(profiles.showImport(slug!, importId!));
+    else if (decision === "list") output(profiles.listImports(slug!));
+    else output(await profiles.stageImport(decision!, slug!));
   } else if (action === "fact") {
     const [mutation, slug, factId] = rest;
     if (mutation === "add")

@@ -90,7 +90,10 @@ test("activating a profile versions and persists the prior active profile demoti
   profiles.activate("beta");
 
   const alphaProfile = YAML.parse(
-    await readFile(path.join(root, "profiles", alpha.id, "profile.yaml"), "utf8"),
+    await readFile(
+      path.join(root, "profiles", alpha.id, "profile.yaml"),
+      "utf8",
+    ),
   ) as Record<string, unknown>;
   const alphaDraft = JSON.parse(
     await readFile(
@@ -134,6 +137,7 @@ test("imports stay staged until explicit fact acceptance and rejection is final"
   await writeFile(
     importFile,
     YAML.stringify({
+      synthetic: true,
       facts: [
         { id: "name", field: "identity.name", value: "Synthetic Candidate" },
         {
@@ -147,17 +151,18 @@ test("imports stay staged until explicit fact acceptance and rejection is final"
   const staged = await profiles.stageImport("platform", importFile);
   assert.deepEqual(profiles.show("platform").facts, []);
   assert.equal(profiles.listImports("platform")[0]?.status, "staged");
-  profiles.acceptImport("platform", staged.id, ["name"]);
+  profiles.acceptImport("platform", staged.id, ["name"], "owner:platform");
   assert.equal(profiles.show("platform").facts[0]?.authority, "verified");
   assert.equal(
     profiles.listImports("platform")[0]?.status,
     "partially_accepted",
   );
-  profiles.rejectImport("platform", staged.id, ["email"]);
+  profiles.rejectImport("platform", staged.id, ["email"], "owner:platform");
   assert.equal(profiles.listImports("platform")[0]?.status, "resolved");
   assert.throws(
-    () => profiles.acceptImport("platform", staged.id, ["email"]),
-    /rejected/,
+    () =>
+      profiles.acceptImport("platform", staged.id, ["email"], "owner:platform"),
+    /already resolved/,
   );
   profiles.close();
 });
@@ -271,5 +276,155 @@ test("legacy v0.1 migration rejects missing work-authorization authority", async
     /work authorization countries/,
   );
   assert.equal(profiles.list().length, 0);
+  profiles.close();
+});
+
+test("synthetic imports stage deterministically for inspection without becoming authoritative", async () => {
+  const { root, profiles } = await profileStore();
+  profiles.create("platform", "Platform Director");
+  assert.throws(
+    () =>
+      profiles.addFact("platform", {
+        id: "bypass",
+        field: "identity.name",
+        value: "Unreviewed Candidate",
+        authority: "staged",
+        provenance: "bypass",
+      }),
+    /verified explicitly/,
+  );
+  const source = path.join(root, "synthetic-import.yaml");
+  await writeFile(
+    source,
+    YAML.stringify({
+      synthetic: true,
+      facts: [
+        {
+          id: "identity-name",
+          field: "identity.name",
+          value: "Synthetic Candidate",
+        },
+      ],
+    }),
+  );
+
+  const first = await profiles.stageImport("platform", source);
+  const second = await profiles.stageImport("platform", source);
+  assert.equal(first.id, second.id);
+  assert.deepEqual(profiles.showImport("platform", first.id), {
+    id: first.id,
+    profileId: profiles.show("platform").id,
+    sourceHash: first.sourceHash,
+    status: "staged",
+    items: [
+      {
+        factId: "identity-name",
+        field: "identity.name",
+        value: "Synthetic Candidate",
+        status: "staged",
+      },
+    ],
+  });
+  assert.deepEqual(profiles.show("platform").facts, []);
+  assert.deepEqual(profiles.validate("platform", "resume"), {
+    ready: false,
+    missing: ["identity.name"],
+  });
+  await assert.rejects(
+    profiles.stageImport("missing", source),
+    /profile not found/,
+  );
+  const malformed = path.join(root, "malformed-import.yaml");
+  await writeFile(
+    malformed,
+    YAML.stringify({
+      facts: [{ id: "unsafe", field: "identity.name", value: "Unsafe" }],
+    }),
+  );
+  await assert.rejects(
+    profiles.stageImport("platform", malformed),
+    /synthetic/,
+  );
+  profiles.close();
+});
+
+test("import disposition is identity-bound, profile-isolated, final, and immutable", async () => {
+  const { root, profiles } = await profileStore();
+  profiles.create("platform", "Platform Director");
+  profiles.create("security", "Security Director");
+  const source = path.join(root, "disposition-import.yaml");
+  await writeFile(
+    source,
+    YAML.stringify({
+      synthetic: true,
+      facts: [
+        { id: "name", field: "identity.name", value: "Synthetic Candidate" },
+        {
+          id: "email",
+          field: "identity.email",
+          value: "candidate@example.test",
+        },
+      ],
+    }),
+  );
+  const staged = await profiles.stageImport("platform", source);
+
+  assert.throws(
+    () => profiles.acceptImport("platform", staged.id, ["name"], ""),
+    /actor identity is required/,
+  );
+  assert.throws(
+    () =>
+      profiles.acceptImport("security", staged.id, ["name"], "owner:security"),
+    /import not found for profile/,
+  );
+  profiles.acceptImport("platform", staged.id, ["name"], "owner:platform");
+  profiles.rejectImport("platform", staged.id, ["email"], "owner:platform");
+  assert.throws(
+    () =>
+      profiles.rejectImport("platform", staged.id, ["email"], "owner:platform"),
+    /already resolved/,
+  );
+  const events = profiles
+    .raw()
+    .prepare(
+      "SELECT type,payload_json FROM profile_events WHERE profile_id=? AND type LIKE 'import.%' ORDER BY id",
+    )
+    .all(profiles.show("platform").id) as Array<{
+    type: string;
+    payload_json: string;
+  }>;
+  assert.deepEqual(
+    events.map((event) => ({
+      type: event.type,
+      ...JSON.parse(event.payload_json),
+    })),
+    [
+      {
+        type: "import.staged",
+        importId: staged.id,
+        sourceHash: staged.sourceHash,
+        count: 2,
+      },
+      {
+        type: "import.accepted",
+        importId: staged.id,
+        factIds: ["name"],
+        actor: "owner:platform",
+      },
+      {
+        type: "import.rejected",
+        importId: staged.id,
+        factIds: ["email"],
+        actor: "owner:platform",
+      },
+    ],
+  );
+  assert.throws(() =>
+    profiles
+      .raw()
+      .prepare("DELETE FROM profile_import_items WHERE import_id=?")
+      .run(staged.id),
+  );
   profiles.close();
 });

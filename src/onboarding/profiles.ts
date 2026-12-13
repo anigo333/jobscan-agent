@@ -18,6 +18,7 @@ const factSchema = z.object({
   provenance: z.string().min(1),
 });
 const importSchema = z.object({
+  synthetic: z.literal(true),
   facts: z.array(
     z.object({
       id: z.string().min(1),
@@ -94,7 +95,9 @@ CREATE TABLE IF NOT EXISTS profile_import_items(import_id TEXT NOT NULL,fact_id 
 CREATE TRIGGER IF NOT EXISTS profile_versions_no_update BEFORE UPDATE ON profile_versions BEGIN SELECT RAISE(ABORT,'profile versions are immutable'); END;
 CREATE TRIGGER IF NOT EXISTS profile_versions_no_delete BEFORE DELETE ON profile_versions BEGIN SELECT RAISE(ABORT,'profile versions are immutable'); END;
 CREATE TRIGGER IF NOT EXISTS profile_events_no_update BEFORE UPDATE ON profile_events BEGIN SELECT RAISE(ABORT,'profile events are immutable'); END;
-CREATE TRIGGER IF NOT EXISTS profile_events_no_delete BEFORE DELETE ON profile_events BEGIN SELECT RAISE(ABORT,'profile events are immutable'); END;`);
+CREATE TRIGGER IF NOT EXISTS profile_events_no_delete BEFORE DELETE ON profile_events BEGIN SELECT RAISE(ABORT,'profile events are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS profile_imports_no_delete BEFORE DELETE ON profile_imports BEGIN SELECT RAISE(ABORT,'profile imports are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON profile_import_items BEGIN SELECT RAISE(ABORT,'profile import items are immutable'); END;`);
   }
 
   raw() {
@@ -361,7 +364,20 @@ CREATE TRIGGER IF NOT EXISTS profile_events_no_delete BEFORE DELETE ON profile_e
     const row = this.row(slug);
     const source = await readFile(sourcePath, "utf8");
     const parsed = importSchema.parse(YAML.parse(source));
-    const id = randomUUID();
+    const sourceHash = createHash("sha256").update(source).digest("hex");
+    const id = hash({ profileId: row.id, sourceHash });
+    const existing = this.db
+      .prepare(
+        "SELECT id,status FROM profile_imports WHERE id=? AND profile_id=?",
+      )
+      .get(id, row.id) as { id: string; status: string } | undefined;
+    if (existing)
+      return {
+        id: existing.id,
+        sourceHash,
+        status: existing.status,
+        count: parsed.facts.length,
+      };
     this.db.exec("BEGIN IMMEDIATE");
     try {
       this.db
@@ -370,7 +386,7 @@ CREATE TRIGGER IF NOT EXISTS profile_events_no_delete BEFORE DELETE ON profile_e
           id,
           row.id,
           path.resolve(sourcePath),
-          createHash("sha256").update(source).digest("hex"),
+          sourceHash,
           "staged",
           this.now(),
         );
@@ -387,10 +403,20 @@ CREATE TRIGGER IF NOT EXISTS profile_events_no_delete BEFORE DELETE ON profile_e
         );
       this.event(row.id, "import.staged", {
         importId: id,
+        sourceHash,
         count: parsed.facts.length,
       });
+      privateFile(
+        path.join(this.profilesRoot, row.id, "source-documents", `${id}.yaml`),
+        source,
+      );
       this.db.exec("COMMIT");
-      return { id, status: "staged", count: parsed.facts.length };
+      return {
+        id,
+        sourceHash,
+        status: "staged",
+        count: parsed.facts.length,
+      };
     } catch (error) {
       this.db.exec("ROLLBACK");
       throw error;
@@ -410,14 +436,50 @@ CREATE TRIGGER IF NOT EXISTS profile_events_no_delete BEFORE DELETE ON profile_e
       createdAt: string;
     }>;
   }
+  showImport(slug: string, importId: string) {
+    const row = this.row(slug);
+    const imported = this.db
+      .prepare(
+        "SELECT id,profile_id,source_hash,status FROM profile_imports WHERE id=? AND profile_id=?",
+      )
+      .get(importId, row.id) as
+      | { id: string; profile_id: string; source_hash: string; status: string }
+      | undefined;
+    if (!imported) throw new Error("import not found for profile");
+    const items = this.db
+      .prepare(
+        "SELECT fact_id,field,value_json,status FROM profile_import_items WHERE import_id=? ORDER BY fact_id",
+      )
+      .all(importId) as Array<{
+      fact_id: string;
+      field: string;
+      value_json: string;
+      status: string;
+    }>;
+    return {
+      id: imported.id,
+      profileId: imported.profile_id,
+      sourceHash: imported.source_hash,
+      status: imported.status,
+      items: items.map((item) => ({
+        factId: item.fact_id,
+        field: item.field,
+        value: JSON.parse(item.value_json) as ProfileFact["value"],
+        status: item.status,
+      })),
+    };
+  }
   private resolveImport(
     slug: string,
     importId: string,
     factIds: string[],
     decision: "accepted" | "rejected",
+    actor?: string,
   ) {
     if (!factIds.length)
       throw new Error("at least one staged fact id is required");
+    const actorIdentity = actor?.trim();
+    if (!actorIdentity) throw new Error("actor identity is required");
     const row = this.row(slug);
     const imported = this.db
       .prepare("SELECT profile_id FROM profile_imports WHERE id=?")
@@ -434,8 +496,6 @@ CREATE TRIGGER IF NOT EXISTS profile_events_no_delete BEFORE DELETE ON profile_e
           .get(importId, factId) as
           { field: string; value_json: string; status: string } | undefined;
         if (!item) throw new Error(`import fact not found: ${factId}`);
-        if (item.status === "rejected")
-          throw new Error(`import fact was rejected: ${factId}`);
         if (item.status !== "staged")
           throw new Error(`import fact already resolved: ${factId}`);
         if (decision === "accepted")
@@ -477,7 +537,11 @@ CREATE TRIGGER IF NOT EXISTS profile_events_no_delete BEFORE DELETE ON profile_e
       this.db
         .prepare("UPDATE profile_imports SET status=? WHERE id=?")
         .run(status, importId);
-      this.event(row.id, `import.${decision}`, { importId, factIds });
+      this.event(row.id, `import.${decision}`, {
+        importId,
+        factIds,
+        actor: actorIdentity,
+      });
       let version;
       if (decision === "accepted")
         version = this.snapshot(row, row.current_version + 1);
@@ -488,11 +552,21 @@ CREATE TRIGGER IF NOT EXISTS profile_events_no_delete BEFORE DELETE ON profile_e
       throw error;
     }
   }
-  acceptImport(slug: string, importId: string, factIds: string[]) {
-    return this.resolveImport(slug, importId, factIds, "accepted");
+  acceptImport(
+    slug: string,
+    importId: string,
+    factIds: string[],
+    actor?: string,
+  ) {
+    return this.resolveImport(slug, importId, factIds, "accepted", actor);
   }
-  rejectImport(slug: string, importId: string, factIds: string[]) {
-    return this.resolveImport(slug, importId, factIds, "rejected");
+  rejectImport(
+    slug: string,
+    importId: string,
+    factIds: string[],
+    actor?: string,
+  ) {
+    return this.resolveImport(slug, importId, factIds, "rejected", actor);
   }
 
   validate(slug: string, purpose: Readiness) {
