@@ -70,8 +70,9 @@ def test_stage8_onboarding_queue_and_receipt_inspection_without_submission():
 
             assert page.get_by_text("Synthetic title matched", exact=True).is_visible()
             assert page.get_by_text("queued", exact=True).is_visible()
-            assert page.get_by_text("No attempts yet.", exact=True).is_visible()
-            assert page.get_by_text("No validated receipts yet.", exact=True).is_visible()
+            assert page.get_by_text("automation_blocked", exact=True).first.is_visible()
+            assert page.get_by_text("synthetic authentication checkpoint", exact=True).first.is_visible()
+            assert page.get_by_text(fixture["receiptHash"], exact=True).is_visible()
             assert "Applications are off" in page.locator("#application-status").inner_text()
 
             page.get_by_label("Daily application quota").fill("3")
@@ -79,10 +80,31 @@ def test_stage8_onboarding_queue_and_receipt_inspection_without_submission():
             page.get_by_role("button", name="Save quotas").click()
             page.get_by_text("Quotas saved.", exact=True).wait_for()
 
-            page.on("dialog", lambda dialog: dialog.dismiss())
+            page.on("dialog", lambda dialog: dialog.accept("ENABLE APPLICATIONS"))
             page.get_by_role("button", name="Enable applications", exact=True).click()
-            page.get_by_text("Enablement cancelled.", exact=True).wait_for()
-            assert "Applications are off" in page.locator("#application-status").inner_text()
+            page.get_by_text("Applications enabled.", exact=True).wait_for()
+            page.locator("#application-status", has_text="Applications are enabled").wait_for()
+            page.get_by_role("button", name="Disable applications", exact=True).click()
+            page.get_by_text("Applications disabled.", exact=True).wait_for()
+            page.locator("#application-status", has_text="Applications are off").wait_for()
+
+            page.get_by_role("button", name="Create database backup", exact=True).click()
+            page.get_by_text("Backup created:", exact=False).wait_for()
+            assert list(pathlib.Path(fixture["root"]).joinpath("backups").glob("jobscan-*.db"))
+
+            generated = [
+                pathlib.Path(fixture["root"]) / "resumes" / "profile" / "resume.md",
+                pathlib.Path(fixture["root"]) / "applications" / "job" / "receipt.json",
+                pathlib.Path(fixture["root"]) / "browser" / "sessions" / "state.json",
+            ]
+            for artifact in generated:
+                artifact.parent.mkdir(parents=True, exist_ok=True)
+                artifact.write_text("synthetic", encoding="utf-8")
+            page.get_by_label("Deletion scope").select_option("generated-artifacts")
+            page.get_by_label("Type DELETE to confirm").fill("DELETE")
+            page.get_by_role("button", name="Delete selected scope", exact=True).click()
+            page.get_by_text("Deleted scope: generated-artifacts", exact=True).wait_for()
+            assert all(not artifact.exists() for artifact in generated)
 
             page.screenshot(path=ARTIFACTS / "stage8-ui.png", full_page=True)
             assert not console_errors

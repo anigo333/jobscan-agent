@@ -260,6 +260,7 @@ export async function startLocalServer(root: string, options: ServerOptions = {}
           concurrent: z.number().int().positive(),
         }).parse(await body(request));
         await writeConfig(root, (value) => {
+          value.maxApplicationsPerDay = input.daily;
           value.application.maxApplicationsPerDay = input.daily;
           value.application.maxConcurrent = input.concurrent;
         });
@@ -277,8 +278,10 @@ export async function startLocalServer(root: string, options: ServerOptions = {}
       }
       if (method === "POST" && url.pathname === "/api/control/delete") {
         const input = z.object({ scope: z.enum(["generated-artifacts", "backups"]), confirmation: z.literal("DELETE") }).parse(await body(request));
-        const target = input.scope === "backups" ? path.join(root, "backups") : path.join(root, "artifacts");
-        await rm(target, { recursive: true, force: true });
+        const targets = input.scope === "backups"
+          ? [path.join(root, "backups")]
+          : [path.join(root, "resumes"), path.join(root, "applications"), path.join(root, "browser", "sessions")];
+        await Promise.all(targets.map((target) => rm(target, { recursive: true, force: true })));
         send(response, status = 200, { deleted: input.scope });
         return;
       }

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, stat } from "node:fs/promises";
+import { access, mkdir, mkdtemp, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { initHome, loadConfig } from "../src/config.js";
@@ -150,6 +150,7 @@ test("loopback service authenticates state and CSRF-protects explicit onboarding
     );
     assert.equal((await loadConfig(root)).application.maxApplicationsPerDay, 3);
     assert.equal((await loadConfig(root)).application.maxConcurrent, 2);
+    assert.equal((await loadConfig(root)).maxApplicationsPerDay, 3);
 
     const backup = await json(
       await fetch(`${origin}/api/control/backup`, {
@@ -160,6 +161,23 @@ test("loopback service authenticates state and CSRF-protects explicit onboarding
     );
     assert.equal(backup.scope, "database");
     assert.equal((await stat(backup.path as string)).mode & 0o777, 0o600);
+
+    for (const relative of ["resumes/profile/master/1/resume.md", "applications/job/attempt/audit.json", "browser/sessions/session.json"]) {
+      const artifact = path.join(root, relative);
+      await mkdir(path.dirname(artifact), { recursive: true });
+      await writeFile(artifact, "synthetic private artifact");
+    }
+    const deletion = await json(
+      await fetch(`${origin}/api/control/delete`, {
+        method: "POST",
+        headers: mutationHeaders,
+        body: JSON.stringify({ scope: "generated-artifacts", confirmation: "DELETE" }),
+      }),
+    );
+    assert.equal(deletion.deleted, "generated-artifacts");
+    for (const relative of ["resumes", "applications", "browser/sessions"]) {
+      await assert.rejects(access(path.join(root, relative)));
+    }
 
     const ui = await fetch(`${origin}/`, { headers });
     assert.equal(ui.status, 200);
