@@ -83,7 +83,29 @@ async function main() {
       const [action] = rest;
       if (action === "build")
         output(await resumes.buildMaster(option(rest, "--profile")!));
-      else if (action === "verify") {
+      else if (action === "tailor") {
+        const db = new Store(path.join(home, "jobscan.db"), { readOnly: true });
+        try {
+          const jobId = option(rest, "--job")!;
+          const job = db.getJob(jobId);
+          if (!job) throw new Error(`job not found: ${jobId}`);
+          output(
+            await resumes.tailorStoredJob(option(rest, "--profile")!, job),
+          );
+        } finally {
+          db.close();
+        }
+      } else if (action === "show") {
+        const db = new Store(path.join(home, "jobscan.db"), { readOnly: true });
+        try {
+          const jobId = option(rest, "--job")!;
+          const job = db.getJob(jobId);
+          if (!job) throw new Error(`job not found: ${jobId}`);
+          output(await resumes.showStoredJob(option(rest, "--profile")!, job));
+        } finally {
+          db.close();
+        }
+      } else if (action === "verify") {
         const result = await resumes.verify(option(rest, "--artifact")!);
         output(result);
         if (!result.valid) process.exitCode = 1;

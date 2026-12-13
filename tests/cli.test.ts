@@ -636,3 +636,107 @@ test("resume CLI builds and verifies an immutable master artifact", async () => 
   assert.equal(verified.status, 0, verified.stderr);
   assert.equal(JSON.parse(verified.stdout).valid, true);
 });
+
+test("resume CLI tailors a persisted job and shows its exact artifact", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "jobscan-tailor-cli-"));
+  assert.equal(
+    run(root, "profile", "create", "platform", "--target", "Platform Director")
+      .status,
+    0,
+  );
+  assert.equal(
+    run(
+      root,
+      "profile",
+      "fact",
+      "add",
+      "platform",
+      "--id",
+      "name",
+      "--field",
+      "identity.name",
+      "--value",
+      "Synthetic Candidate",
+    ).status,
+    0,
+  );
+  const db = new Store(path.join(root, "jobscan.db"));
+  db.upsertJob({
+    id: "fixture:platform:1",
+    provider: "fixture",
+    sourceKey: "platform",
+    title: "Platform Director",
+    company: "Synthetic Systems",
+    canonicalUrl: "https://example.test/jobs/platform-1",
+    description: "Lead synthetic distributed systems.\nKubernetes required.",
+    locations: [],
+  });
+  db.close();
+
+  const tailored = run(
+    root,
+    "resume",
+    "tailor",
+    "--profile",
+    "platform",
+    "--job",
+    "fixture:platform:1",
+  );
+  assert.equal(tailored.status, 0, tailored.stderr);
+  const artifact = JSON.parse(tailored.stdout) as {
+    directory: string;
+    manifestPath: string;
+  };
+  const manifest = JSON.parse(await readFile(artifact.manifestPath, "utf8"));
+  assert.equal(manifest.kind, "exact-job");
+  assert.equal(manifest.job.id, "fixture:platform:1");
+  assert.match(manifest.job.contentHash, /^[a-f0-9]{64}$/);
+
+  const repeated = run(
+    root,
+    "resume",
+    "tailor",
+    "--profile",
+    "platform",
+    "--job",
+    "fixture:platform:1",
+  );
+  assert.equal(repeated.status, 0, repeated.stderr);
+  assert.deepEqual(JSON.parse(repeated.stdout), artifact);
+
+  const shown = run(
+    root,
+    "resume",
+    "show",
+    "--profile",
+    "platform",
+    "--job",
+    "fixture:platform:1",
+  );
+  assert.equal(shown.status, 0, shown.stderr);
+  assert.deepEqual(JSON.parse(shown.stdout), artifact);
+
+  const changedDb = new Store(path.join(root, "jobscan.db"));
+  changedDb.upsertJob({
+    id: "fixture:platform:1",
+    provider: "fixture",
+    sourceKey: "platform",
+    title: "Platform Director",
+    company: "Synthetic Systems",
+    canonicalUrl: "https://example.test/jobs/platform-1",
+    description: "Changed synthetic job content.",
+    locations: [],
+  });
+  changedDb.close();
+  const stale = run(
+    root,
+    "resume",
+    "show",
+    "--profile",
+    "platform",
+    "--job",
+    "fixture:platform:1",
+  );
+  assert.equal(stale.status, 1);
+  assert.match(stale.stderr, /artifact not found/);
+});

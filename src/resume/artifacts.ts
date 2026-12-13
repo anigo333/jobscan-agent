@@ -21,8 +21,38 @@ const jobSchema = z.object({
 type JobEvidence = z.infer<typeof jobSchema>;
 type ArtifactKind = "master" | "exact-job";
 
+type StoredJob = {
+  id: string;
+  title: string;
+  company: string;
+  canonicalUrl: string;
+  requisition?: string;
+  description: string;
+};
+
 function sha256(value: string | Buffer) {
   return createHash("sha256").update(value).digest("hex");
+}
+
+export function evidenceForStoredJob(job: StoredJob): JobEvidence {
+  const content = {
+    id: job.id,
+    title: job.title,
+    company: job.company,
+    canonicalUrl: job.canonicalUrl,
+    requisition: job.requisition,
+    description: job.description,
+  };
+  return jobSchema.parse({
+    id: job.id,
+    title: job.title,
+    company: job.company,
+    contentHash: sha256(JSON.stringify(content)),
+    requirements: job.description
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean),
+  });
 }
 
 function privateDirectory(directory: string) {
@@ -256,6 +286,45 @@ export class ResumeStore {
       facts,
       job,
     );
+  }
+
+  async tailorStoredJob(slug: string, storedJob: StoredJob) {
+    const job = evidenceForStoredJob(storedJob);
+    const profile = this.profiles.show(slug);
+    const attemptId = `v${profile.version}-${job.contentHash.slice(0, 16)}`;
+    const existing = path.join(
+      this.root,
+      "resumes",
+      profile.id,
+      "jobs",
+      job.id,
+      attemptId,
+    );
+    if (existsSync(existing)) {
+      const verified = await this.verify(existing);
+      if (!verified.valid)
+        throw new Error("existing resume artifact failed verification");
+      return this.paths(existing);
+    }
+    return this.tailor(slug, job, attemptId);
+  }
+
+  async showStoredJob(slug: string, storedJob: StoredJob) {
+    const job = evidenceForStoredJob(storedJob);
+    const profile = this.profiles.show(slug);
+    const directory = path.join(
+      this.root,
+      "resumes",
+      profile.id,
+      "jobs",
+      job.id,
+      `v${profile.version}-${job.contentHash.slice(0, 16)}`,
+    );
+    if (!existsSync(directory))
+      throw new Error("resume artifact not found for profile and job");
+    const verified = await this.verify(directory);
+    if (!verified.valid) throw new Error("resume artifact failed verification");
+    return this.paths(directory);
   }
 
   async verify(artifact: string) {
