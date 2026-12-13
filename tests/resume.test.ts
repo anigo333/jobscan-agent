@@ -276,3 +276,35 @@ test("resume verification fails closed on malformed integrity data and substitut
   });
   profiles.close();
 });
+
+test("resume artifact identity rejects path traversal segments", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "jobscan-resume-paths-"));
+  const profiles = new ProfileStore(root);
+  profiles.create("platform", "Platform Director");
+  profiles.addFact("platform", {
+    id: "candidate-name",
+    field: "identity.name",
+    value: "Synthetic Candidate",
+    authority: "verified",
+    provenance: "owner:synthetic",
+    ownership: { profile: "platform" },
+  });
+  const resumes = new ResumeStore(root, profiles);
+  const job = {
+    id: "synthetic-job",
+    title: "Platform Director",
+    company: "Synthetic Systems",
+    contentHash: sha256("synthetic path test"),
+    requirements: [],
+  };
+
+  await assert.rejects(
+    resumes.tailor("platform", { ...job, id: ".." }, "attempt-a"),
+    /invalid job id/,
+  );
+  await assert.rejects(
+    resumes.tailor("platform", job, ".."),
+    /invalid attempt id/,
+  );
+  profiles.close();
+});

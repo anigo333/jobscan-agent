@@ -16,7 +16,10 @@ import {
 } from "./evidence.js";
 
 const jobSchema = z.object({
-  id: z.string().regex(/^[A-Za-z0-9._:-]+$/, "invalid job id"),
+  id: z
+    .string()
+    .regex(/^[A-Za-z0-9._:-]+$/, "invalid job id")
+    .refine((id) => id !== "." && id !== "..", "invalid job id"),
   title: z.string().min(1),
   company: z.string().min(1),
   contentHash: z.string().regex(/^[a-f0-9]{64}$/),
@@ -360,7 +363,11 @@ export class ResumeStore {
 
   async tailor(slug: string, rawJob: JobEvidence, attemptId: string) {
     const job = jobSchema.parse(rawJob);
-    if (!/^[A-Za-z0-9._-]+$/.test(attemptId))
+    if (
+      !/^[A-Za-z0-9._-]+$/.test(attemptId) ||
+      attemptId === "." ||
+      attemptId === ".."
+    )
       throw new Error("invalid attempt id");
     const current = this.profiles.show(slug);
     const profile = this.profiles.showVersion(slug, current.version);
