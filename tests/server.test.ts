@@ -138,6 +138,18 @@ test("loopback service authenticates state and CSRF-protects explicit onboarding
       200,
     );
     assert.equal((await loadConfig(root)).application.enabled, true);
+    assert.equal(
+      (
+        await fetch(`${origin}/api/settings/quotas`, {
+          method: "PUT",
+          headers: mutationHeaders,
+          body: JSON.stringify({ daily: 3, concurrent: 2 }),
+        })
+      ).status,
+      200,
+    );
+    assert.equal((await loadConfig(root)).application.maxApplicationsPerDay, 3);
+    assert.equal((await loadConfig(root)).application.maxConcurrent, 2);
 
     const backup = await json(
       await fetch(`${origin}/api/control/backup`, {
@@ -153,12 +165,12 @@ test("loopback service authenticates state and CSRF-protects explicit onboarding
     assert.equal(ui.status, 200);
     const html = await ui.text();
     for (const label of [
-      "Setup & readiness",
+      "Setup &amp; readiness",
       "Profile onboarding",
-      "Resume provenance",
+      "Resume provenance preview",
       "Scan reasons",
-      "Queue, attempts & receipts",
-      "Settings & controls",
+      "Queue, attempts, blockers &amp; receipts",
+      "Settings &amp; controls",
     ]) assert.match(html, new RegExp(label));
     assert.match(html, /id="fact"/);
     assert.match(html, /name="profileSlug"/);
@@ -166,6 +178,7 @@ test("loopback service authenticates state and CSRF-protects explicit onboarding
 
     const appScript = await (await fetch(`${origin}/app.js`)).text();
     assert.match(appScript, /api\/profiles\/.*\/facts/);
+    assert.match(appScript, /api\/settings\/quotas/);
     assert.match(appScript, /api\/control\/delete/);
 
     const combinedLogs = logs.join("\n");

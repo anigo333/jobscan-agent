@@ -8,6 +8,7 @@ import { configSchema, loadConfig } from "../config.js";
 import { backupDatabase, doctor } from "../ops.js";
 import { ProfileStore } from "../onboarding/profiles.js";
 import { Store } from "../store.js";
+import { APP_JS, UI } from "./ui.js";
 
 type Dependency = { ready: boolean; detail: string };
 type Diagnostics = {
@@ -60,7 +61,7 @@ function page(response: ServerResponse) {
     "content-type": "text/html; charset=utf-8",
     "cache-control": "no-store",
     "x-content-type-options": "nosniff",
-    "content-security-policy": "default-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'",
+    "content-security-policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'",
   });
   response.end(UI);
 }
@@ -189,6 +190,12 @@ export async function startLocalServer(root: string, options: ServerOptions = {}
         response.end(APP_JS);
         return;
       }
+      if (method === "GET" && url.pathname === "/favicon.ico") {
+        status = 204;
+        response.writeHead(status, { "cache-control": "no-store" });
+        response.end();
+        return;
+      }
       const queryToken = url.searchParams.get("token") ?? undefined;
       const bearer = request.headers.authorization?.replace(/^Bearer\s+/i, "");
       if (!safeEqual(bearer ?? queryToken, authToken)) {
@@ -247,6 +254,18 @@ export async function startLocalServer(root: string, options: ServerOptions = {}
         send(response, status = 200, { enabled: input.enabled });
         return;
       }
+      if (method === "PUT" && url.pathname === "/api/settings/quotas") {
+        const input = z.object({
+          daily: z.number().int().nonnegative(),
+          concurrent: z.number().int().positive(),
+        }).parse(await body(request));
+        await writeConfig(root, (value) => {
+          value.application.maxApplicationsPerDay = input.daily;
+          value.application.maxConcurrent = input.concurrent;
+        });
+        send(response, status = 200, input);
+        return;
+      }
       if (method === "POST" && url.pathname === "/api/control/backup") {
         const input = z.object({ scope: z.literal("database") }).parse(await body(request));
         const directory = path.join(root, "backups");
@@ -285,7 +304,3 @@ export async function startLocalServer(root: string, options: ServerOptions = {}
     close: () => new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve())),
   };
 }
-
-const UI = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Jobscan local control plane</title><style>body{font:16px system-ui;max-width:70rem;margin:auto;padding:1rem;background:#f7f8fa;color:#17202a}section{background:white;border:1px solid #dfe4ea;border-radius:.5rem;padding:1rem;margin:1rem 0}button,input,select{min-height:44px;margin:.25rem;padding:.5rem}pre{white-space:pre-wrap;overflow-wrap:anywhere}.error{color:#a00}</style></head><body><h1>Jobscan local control plane</h1><p id="status">Loading authenticated local state…</p><section><h2>Setup & readiness</h2><pre id="setup"></pre></section><section><h2>Profile onboarding</h2><form id="profile"><input name="slug" placeholder="profile-slug" required><input name="targetRole" placeholder="Target role" required><button>Create profile</button></form><form id="fact"><input name="profileSlug" placeholder="profile-slug" required><input name="id" placeholder="fact-id" required><input name="field" placeholder="field (for example identity.name)" required><input name="value" placeholder="value" required><input name="provenance" value="owner:web" required><button>Add verified fact</button></form><pre id="profiles"></pre></section><section><h2>Resume provenance</h2><pre id="resume"></pre></section><section><h2>Scan reasons</h2><pre id="scans"></pre></section><section><h2>Queue, attempts & receipts</h2><pre id="applications"></pre></section><section><h2>Settings & controls</h2><button id="enable">Enable applications explicitly</button><button id="backup">Create database backup</button><form id="delete"><select name="scope"><option value="generated-artifacts">Generated artifacts</option><option value="backups">Backups</option></select><input name="confirmation" placeholder="Type DELETE to confirm" required><button>Delete selected scope</button></form><pre id="settings"></pre></section><script src="/app.js"></script></body></html>`;
-
-const APP_JS = `const el=id=>document.getElementById(id),q=new URLSearchParams(location.search),token=q.get('token')||sessionStorage.getItem('jobscan-token');if(q.get('token')){sessionStorage.setItem('jobscan-token',q.get('token'));history.replaceState({},'',location.pathname)}const headers={authorization:'Bearer '+token};let csrf;const mutationHeaders=()=>({'content-type':'application/json','x-csrf-token':csrf});async function api(url,options={}){const r=await fetch(url,{...options,headers:{...headers,...options.headers}});if(!r.ok)throw new Error((await r.json()).error);return r.json()}async function refresh(){csrf=(await api('/api/session')).csrfToken;const s=await api('/api/state');el('status').textContent='Authenticated; applications '+(s.settings.application.enabled?'enabled':'disabled');el('setup').textContent=JSON.stringify(s.setup,null,2);el('profiles').textContent=JSON.stringify(s.profiles,null,2);el('resume').textContent=JSON.stringify(s.resumePreview,null,2);el('scans').textContent=JSON.stringify(s.scanResults,null,2);el('applications').textContent=JSON.stringify({queue:s.queue,attempts:s.attempts,blockers:s.blockers,receipts:s.receipts},null,2);el('settings').textContent=JSON.stringify({settings:s.settings,controls:s.controls},null,2)}el('profile').addEventListener('submit',async e=>{e.preventDefault();const f=new FormData(el('profile'));await api('/api/profiles',{method:'POST',headers:mutationHeaders(),body:JSON.stringify({slug:f.get('slug'),targetRole:f.get('targetRole')})});el('profile').reset();await refresh()});el('fact').addEventListener('submit',async e=>{e.preventDefault();const f=new FormData(el('fact')),slug=encodeURIComponent(String(f.get('profileSlug')));await api('/api/profiles/'+slug+'/facts',{method:'POST',headers:mutationHeaders(),body:JSON.stringify({id:f.get('id'),field:f.get('field'),value:f.get('value'),provenance:f.get('provenance')})});el('fact').reset();await refresh()});el('enable').onclick=async()=>{if(confirm('Enable autonomous applications allowed by policy?')){await api('/api/settings/application',{method:'PUT',headers:mutationHeaders(),body:JSON.stringify({enabled:true,confirmation:'ENABLE APPLICATIONS'})});await refresh()}};el('backup').onclick=async()=>{await api('/api/control/backup',{method:'POST',headers:mutationHeaders(),body:JSON.stringify({scope:'database'})});await refresh()};el('delete').addEventListener('submit',async e=>{e.preventDefault();const f=new FormData(el('delete'));await api('/api/control/delete',{method:'POST',headers:mutationHeaders(),body:JSON.stringify({scope:f.get('scope'),confirmation:f.get('confirmation')})});el('delete').reset();await refresh()});refresh().catch(e=>{el('status').textContent=e.message;el('status').className='error'})`;
