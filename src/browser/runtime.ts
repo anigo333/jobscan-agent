@@ -29,6 +29,7 @@ export type BrowserAction =
     }>
   | Readonly<{ type: "read"; selector: string }>
   | Readonly<{ type: "upload"; selector: string; path: string }>
+  | Readonly<{ type: "click"; selector: string }>
   | Readonly<{ type: "challenge"; text: string }>;
 
 export type BrowserResult = Readonly<{
@@ -63,6 +64,7 @@ export interface BrowserTransport {
   fill(selector: string, value: string): Promise<void>;
   read(selector: string): Promise<string | null>;
   upload(selector: string, filePath: string): Promise<void>;
+  click?(selector: string): Promise<void>;
   snapshot(): Promise<PageSnapshot>;
   solveChallenge(): Promise<boolean>;
   close(): Promise<void>;
@@ -131,6 +133,11 @@ export class BrowserWorker {
       case "upload":
         await access(action.path);
         await transport.upload(action.selector, action.path);
+        return { ok: true };
+      case "click":
+        if (!transport.click)
+          throw new Error("browser backend does not support click");
+        await transport.click(action.selector);
         return { ok: true };
       case "challenge": {
         const challenge = classifyChallenge(action.text);
