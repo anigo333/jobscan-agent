@@ -1,14 +1,32 @@
 import { createHash } from "node:crypto";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { createReceipt } from "../../src/application/receipts.js";
 import { initHome } from "../../src/config.js";
+import { ProfileStore } from "../../src/onboarding/profiles.js";
 import { startLocalServer } from "../../src/server/index.js";
 import { Store } from "../../src/store.js";
 
 const root = await mkdtemp(path.join(tmpdir(), "jobscan-stage8-browser-"));
 await initHome(root);
+const profiles = new ProfileStore(root);
+profiles.create("review", "Synthetic Review Director");
+const importPath = path.join(root, "synthetic-import.yaml");
+await writeFile(importPath, `synthetic: true
+facts:
+  - id: accept-name
+    field: identity.name
+    value: Synthetic Accepted Name
+  - id: edit-email
+    field: identity.email
+    value: before@example.test
+  - id: reject-note
+    field: profile.note
+    value: Synthetic rejected note
+`);
+const stagedImport = await profiles.stageImport("review", importPath);
+profiles.close();
 const store = new Store(path.join(root, "jobscan.db"));
 const job = {
   id: "fixture:greenhouse:stage8-browser",
@@ -128,6 +146,7 @@ console.log(JSON.stringify({
   token: service.authToken,
   root,
   receiptHash,
+  importId: stagedImport.id,
 }));
 
 const shutdown = () => void service.close().then(() => process.exit(0));

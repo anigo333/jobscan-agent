@@ -83,12 +83,24 @@ test("loopback service authenticates state and CSRF-protects explicit onboarding
       (
         await fetch(`${origin}/api/profiles`, {
           method: "POST",
+          headers: { "content-type": "application/json" },
+          body,
+        })
+      ).status,
+      401,
+    );
+    assert.equal((await json(await fetch(`${origin}/api/state`, { headers }))).profiles.length, 0);
+    assert.equal(
+      (
+        await fetch(`${origin}/api/profiles`, {
+          method: "POST",
           headers: { ...headers, "content-type": "application/json" },
           body,
         })
       ).status,
       403,
     );
+    assert.equal((await json(await fetch(`${origin}/api/state`, { headers }))).profiles.length, 0);
     const mutationHeaders = {
       ...headers,
       "content-type": "application/json",

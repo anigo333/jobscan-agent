@@ -43,9 +43,44 @@ def test_stage8_authenticated_onboarding_exposes_staged_fact_review_controls():
             artifact = ARTIFACTS / "stage8-onboarding-review-red.png"
             page.screenshot(path=artifact, full_page=True)
 
-            assert page.get_by_role("button", name="Accept staged fact").is_visible()
-            assert page.get_by_role("button", name="Edit staged fact").is_visible()
-            assert page.get_by_role("button", name="Reject staged fact").is_visible()
+            accepted = page.locator('[data-fact-id="accept-name"]')
+            edited = page.locator('[data-fact-id="edit-email"]')
+            rejected = page.locator('[data-fact-id="reject-note"]')
+            accepted.get_by_role("button", name="Accept staged fact").wait_for()
+            assert accepted.get_by_role("button", name="Accept staged fact").is_visible()
+            assert edited.get_by_role("button", name="Edit staged fact").is_visible()
+            assert rejected.get_by_role("button", name="Reject staged fact").is_visible()
+
+            accepted.get_by_role("button", name="Accept staged fact").click()
+            page.get_by_text("Staged fact accepted.", exact=True).wait_for()
+            page.get_by_text("Synthetic Accepted Name", exact=True).wait_for()
+
+            page.on("dialog", lambda dialog: dialog.accept("after@example.test"))
+            edited.get_by_role("button", name="Edit staged fact").click()
+            page.get_by_text("Staged fact edited and accepted.", exact=True).wait_for()
+            page.get_by_text("after@example.test", exact=True).wait_for()
+
+            rejected.get_by_role("button", name="Reject staged fact").click()
+            page.get_by_text("Staged fact rejected.", exact=True).wait_for()
+
+            state = page.evaluate(
+                """async ({token}) => {
+                    const response = await fetch('/api/state', {
+                        headers: {authorization: `Bearer ${token}`},
+                    });
+                    return response.json();
+                }""",
+                {"token": fixture["token"]},
+            )
+            review = next(profile for profile in state["profiles"] if profile["slug"] == "review")
+            facts = {fact["id"]: fact for fact in review["facts"]}
+            assert facts["accept-name"]["provenance"] == f"import:{fixture['importId']}"
+            assert facts["edit-email"]["value"] == "after@example.test"
+            assert facts["edit-email"]["provenance"] == f"import:{fixture['importId']}"
+            assert "reject-note" not in facts
+            assert state["stagedImports"][0]["status"] == "resolved"
+            assert all(item["status"] != "staged" for item in state["stagedImports"][0]["items"])
+            page.screenshot(path=ARTIFACTS / "stage8-onboarding-review-green.png", full_page=True)
             browser.close()
     finally:
         process.terminate()

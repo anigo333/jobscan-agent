@@ -36,6 +36,14 @@ const factSchema = z.object({
   value: z.union([z.string(), z.boolean(), z.number(), z.array(z.string())]),
   provenance: z.string().min(1).default("owner:web"),
 });
+const stagedFactDecisionSchema = z.discriminatedUnion("decision", [
+  z.object({ decision: z.literal("accept") }),
+  z.object({ decision: z.literal("reject") }),
+  z.object({
+    decision: z.literal("edit"),
+    value: z.union([z.string().min(1), z.boolean(), z.number(), z.array(z.string())]),
+  }),
+]);
 
 function safeEqual(actual: string | undefined, expected: string) {
   if (!actual) return false;
@@ -100,9 +108,16 @@ function readState(root: string) {
       ).all().map((row: any) => ({ ...row, receipt: JSON.parse(row.receipt) }));
       const blockers = queue.filter((item) => /blocked|failed|human|uncertain/.test(item.status));
       const allProfiles = profiles.list() as Array<{ slug: string }>;
+      const stagedImports = allProfiles.flatMap((item) =>
+        profiles.listImports(item.slug).map((imported) => ({
+          profileSlug: item.slug,
+          ...profiles.showImport(item.slug, imported.id),
+        })),
+      );
       return {
         setup,
         profiles: allProfiles.map((item) => profiles.show(item.slug)),
+        stagedImports,
         resumePreview: allProfiles.map((item) => {
           const profile = profiles.show(item.slug);
           return {
@@ -240,6 +255,22 @@ export async function startLocalServer(root: string, options: ServerOptions = {}
             authority: "verified",
             ownership: { profile: decodeURIComponent(factMatch[1]!) },
           }));
+        } finally { profiles.close(); }
+        return;
+      }
+      const stagedFactMatch = url.pathname.match(/^\/api\/profiles\/([^/]+)\/imports\/([^/]+)\/facts\/([^/]+)$/);
+      if (method === "PUT" && stagedFactMatch) {
+        const [profileSlug, importId, factId] = stagedFactMatch.slice(1).map((part) => decodeURIComponent(part!));
+        const input = stagedFactDecisionSchema.parse(await body(request));
+        const profiles = new ProfileStore(root);
+        try {
+          if (input.decision === "reject") {
+            send(response, status = 200, profiles.rejectImport(profileSlug!, importId!, [factId!], "owner:web"));
+          } else {
+            const result = profiles.acceptImport(profileSlug!, importId!, [factId!], "owner:web");
+            if (input.decision === "edit") profiles.amendFact(profileSlug!, factId!, input.value);
+            send(response, status = 200, result);
+          }
         } finally { profiles.close(); }
         return;
       }
