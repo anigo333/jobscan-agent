@@ -21,7 +21,9 @@ const candidate: Candidate = {
   approvedAnswers: {},
 };
 const config: Config = {
-  version: 1,
+  version: 2,
+  ai: { provider: "unconfigured", model: "" },
+  browser: { backend: "unconfigured", headless: true },
   maxApplicationsPerDay: 2,
   sources: [
     { provider: "ok", key: "one", options: {}, enabled: true },
@@ -42,11 +44,23 @@ const config: Config = {
   },
   application: {
     enabled: true,
-    autoSubmit: false,
+    mode: "autonomous",
+    maxApplicationsPerDay: 2,
+    maxConcurrent: 1,
+    allowedAdapters: ["greenhouse"],
+    receiptRequired: true,
+    captcha: {
+      mode: "autonomous",
+      maxAttempts: 3,
+      onFailure: "automation_blocked",
+    },
+    unknownRequiredAnswer: { action: "blocked_missing_fact" },
+    authentication: { action: "automation_blocked" },
+    legalControl: { action: "blocked_missing_fact" },
     resumeSource: "resume.md",
     candidateProfile: "candidate.yaml",
-    hermesCommand: "hermes",
   },
+  integrations: { hermes: { enabled: false } },
 };
 const ok: SourceAdapter = {
   name: "ok",

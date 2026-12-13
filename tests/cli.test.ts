@@ -1,12 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { Store } from "../src/store.js";
 import { backupDatabase, restoreDatabase, doctor } from "../src/ops.js";
+import { loadConfig } from "../src/config.js";
+import * as YAML from "yaml";
 
 const run = (root: string, ...args: string[]) =>
   spawnSync(
@@ -14,6 +16,72 @@ const run = (root: string, ...args: string[]) =>
     ["--import", "tsx", "src/cli.ts", "--home", root, ...args],
     { cwd: process.cwd(), encoding: "utf8" },
   );
+
+test("setup creates a standalone v2 config with applications and Hermes disabled", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "jobscan-setup-"));
+  const result = run(root, "setup", "--non-interactive");
+  assert.equal(result.status, 0, result.stderr);
+  const config = YAML.parse(
+    await readFile(path.join(root, "config.yaml"), "utf8"),
+  );
+  assert.equal(config.version, 2);
+  assert.equal(config.application.enabled, false);
+  assert.equal(config.integrations.hermes.enabled, false);
+  assert.ok(config.ai);
+  assert.ok(config.browser);
+});
+
+test("loading a valid v1 config migrates it transactionally and deterministically", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "jobscan-migrate-"));
+  assert.equal(run(root, "init").status, 0);
+  const configPath = path.join(root, "config.yaml");
+  const v1 = {
+    version: 1,
+    maxApplicationsPerDay: 3,
+    sources: [],
+    criteria: {
+      includeTitles: ["Engineering"],
+      excludeTitles: [],
+      countries: ["US"],
+      remote: true,
+      relocation: false,
+      currency: "USD",
+      postedWithinDays: 30,
+      excludedCompanies: [],
+      requiredKeywords: [],
+      excludedKeywords: [],
+      requireWorkAuthorizationMatch: true,
+    },
+    application: {
+      enabled: false,
+      autoSubmit: false,
+      resumeSource: "./resume.md",
+      candidateProfile: "./candidate.yaml",
+      hermesCommand: "legacy-only",
+    },
+  };
+  await writeFile(configPath, YAML.stringify(v1));
+  const first = await loadConfig(root);
+  const firstText = await readFile(configPath, "utf8");
+  const second = await loadConfig(root);
+  assert.deepEqual(second, first);
+  assert.equal(await readFile(configPath, "utf8"), firstText);
+  assert.equal(first.version, 2);
+  assert.equal(first.application.maxApplicationsPerDay, 3);
+  assert.equal(first.integrations.hermes.enabled, false);
+  assert.doesNotMatch(firstText, /hermesCommand|legacy-only/);
+});
+
+test("invalid v1 config is left byte-for-byte unchanged", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "jobscan-migrate-invalid-"));
+  const configPath = path.join(root, "config.yaml");
+  const invalid = "version: 1\ncriteria: invalid\n";
+  await writeFile(configPath, invalid);
+  await assert.rejects(loadConfig(root));
+  assert.equal(await readFile(configPath, "utf8"), invalid);
+  assert.deepEqual(await readdir(root), ["config.yaml"]);
+});
+
 test("CLI init, doctor and status work on a fresh home", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "jobscan-cli-"));
   const initialized = run(root, "init");
@@ -28,6 +96,17 @@ test("CLI init, doctor and status work on a fresh home", async () => {
   assert.match(status.stdout, /"jobs": 0/);
   assert.equal((await stat(path.join(root, "jobscan.db"))).mode & 0o777, 0o600);
 });
+
+test("start exposes a non-interactive runtime seam without spawning Hermes", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "jobscan-start-"));
+  assert.equal(run(root, "setup", "--non-interactive").status, 0);
+  const result = run(root, "start", "--check");
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /"service": "jobscan"/);
+  assert.match(result.stdout, /"bind": "127\.0\.0\.1"/);
+  assert.doesNotMatch(result.stdout + result.stderr, /spawn|hermes/i);
+});
+
 test("backup and restore preserve persisted state", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "jobscan-backup-"));
   const dbPath = path.join(root, "jobscan.db");
@@ -125,23 +204,40 @@ test("run dry-run does not migrate a legacy database", async () => {
   );
 });
 
-test("doctor fails closed on placeholder candidate and missing hermes for enabled applications", async () => {
+test("doctor reports model and browser readiness independently without requiring Hermes", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "jobscan-doctor-"));
   run(root, "init");
   const config = path.join(root, "config.yaml");
-  const text = await (
-    await import("node:fs/promises")
-  ).readFile(config, "utf8");
+  const parsed = YAML.parse(await readFile(config, "utf8"));
+  parsed.ai = { provider: "synthetic", model: "fixture-model" };
+  parsed.browser = { backend: "synthetic", headless: true };
+  await writeFile(config, YAML.stringify(parsed));
   await writeFile(
-    config,
-    text
-      .replace("enabled: false", "enabled: true")
-      .replace(
-        "hermesCommand: hermes",
-        "hermesCommand: definitely-missing-command",
-      ),
+    path.join(root, "candidate.yaml"),
+    YAML.stringify({
+      version: 1,
+      identity: { name: "Synthetic Person", email: "synthetic@example.test" },
+      workAuthorization: { countries: ["US"], requiresSponsorship: false },
+      locations: { countries: ["US"], remote: true, relocation: false },
+      approvedAnswers: {},
+    }),
   );
-  const result = await doctor(root);
+  const result = await doctor(root, {
+    model: async () => ({ ready: true, detail: "synthetic model probe" }),
+    browser: async () => ({
+      ready: false,
+      detail: "synthetic browser unavailable",
+    }),
+  });
   assert.equal(result.ok, false);
-  assert.ok(result.errors.some((x) => /candidate|hermes/i.test(x)));
+  assert.deepEqual(result.checks.model, {
+    ready: true,
+    detail: "synthetic model probe",
+  });
+  assert.deepEqual(result.checks.browser, {
+    ready: false,
+    detail: "synthetic browser unavailable",
+  });
+  assert.equal(result.checks.hermes.required, false);
+  assert.ok(result.errors.every((x) => !/hermes/i.test(x)));
 });

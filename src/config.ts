@@ -1,4 +1,12 @@
-import { mkdir, writeFile, chmod, access, readFile } from "node:fs/promises";
+import {
+  mkdir,
+  writeFile,
+  chmod,
+  access,
+  readFile,
+  rename,
+  rm,
+} from "node:fs/promises";
 import * as path from "node:path";
 import * as YAML from "yaml";
 import { z } from "zod";
@@ -17,19 +25,16 @@ export const criteriaSchema = z.object({
   excludedKeywords: z.array(z.string()).default([]),
   requireWorkAuthorizationMatch: z.boolean().default(true),
 });
-export const configSchema = z.object({
+const sourceSchema = z.object({
+  provider: z.string(),
+  key: z.string(),
+  options: z.record(z.string(), z.unknown()).default({}),
+  enabled: z.boolean().default(true),
+});
+const v1ConfigSchema = z.object({
   version: z.literal(1),
   maxApplicationsPerDay: z.number().int().nonnegative().default(5),
-  sources: z
-    .array(
-      z.object({
-        provider: z.string(),
-        key: z.string(),
-        options: z.record(z.string(), z.unknown()).default({}),
-        enabled: z.boolean().default(true),
-      }),
-    )
-    .default([]),
+  sources: z.array(sourceSchema).default([]),
   criteria: criteriaSchema,
   application: z.object({
     enabled: z.boolean().default(false),
@@ -37,6 +42,50 @@ export const configSchema = z.object({
     resumeSource: z.string(),
     candidateProfile: z.string(),
     hermesCommand: z.string().default("hermes"),
+  }),
+});
+export const configSchema = z.object({
+  version: z.literal(2),
+  activeProfile: z.string().optional(),
+  ai: z.object({
+    provider: z.string().default("unconfigured"),
+    model: z.string().default(""),
+    baseUrl: z.string().optional(),
+    apiKey: z.string().optional(),
+  }),
+  browser: z.object({
+    backend: z.string().default("unconfigured"),
+    headless: z.boolean().default(true),
+  }),
+  maxApplicationsPerDay: z.number().int().nonnegative().default(5),
+  sources: z.array(sourceSchema).default([]),
+  criteria: criteriaSchema,
+  application: z.object({
+    enabled: z.boolean().default(false),
+    mode: z.literal("autonomous").default("autonomous"),
+    maxApplicationsPerDay: z.number().int().nonnegative().default(5),
+    maxConcurrent: z.number().int().positive().default(1),
+    allowedAdapters: z.array(z.string()).default(["greenhouse"]),
+    receiptRequired: z.literal(true).default(true),
+    captcha: z.object({
+      mode: z.literal("autonomous").default("autonomous"),
+      maxAttempts: z.number().int().nonnegative().default(3),
+      onFailure: z.literal("automation_blocked").default("automation_blocked"),
+    }),
+    unknownRequiredAnswer: z.object({
+      action: z.literal("blocked_missing_fact").default("blocked_missing_fact"),
+    }),
+    authentication: z.object({
+      action: z.literal("automation_blocked").default("automation_blocked"),
+    }),
+    legalControl: z.object({
+      action: z.literal("blocked_missing_fact").default("blocked_missing_fact"),
+    }),
+    resumeSource: z.string().default("./resume.md"),
+    candidateProfile: z.string().default("./candidate.yaml"),
+  }),
+  integrations: z.object({
+    hermes: z.object({ enabled: z.boolean().default(false) }),
   }),
 });
 export const candidateSchema = z.object({
@@ -59,7 +108,9 @@ export type Config = z.infer<typeof configSchema>;
 export type Criteria = z.infer<typeof criteriaSchema>;
 export type Candidate = z.infer<typeof candidateSchema>;
 const neutralConfig = {
-  version: 1,
+  version: 2,
+  ai: { provider: "unconfigured", model: "" },
+  browser: { backend: "unconfigured", headless: true },
   maxApplicationsPerDay: 5,
   sources: [],
   criteria: {
@@ -77,11 +128,23 @@ const neutralConfig = {
   },
   application: {
     enabled: false,
-    autoSubmit: false,
+    mode: "autonomous",
+    maxApplicationsPerDay: 5,
+    maxConcurrent: 1,
+    allowedAdapters: ["greenhouse"],
+    receiptRequired: true,
+    captcha: {
+      mode: "autonomous",
+      maxAttempts: 3,
+      onFailure: "automation_blocked",
+    },
+    unknownRequiredAnswer: { action: "blocked_missing_fact" },
+    authentication: { action: "automation_blocked" },
+    legalControl: { action: "blocked_missing_fact" },
     resumeSource: "./resume.md",
     candidateProfile: "./candidate.yaml",
-    hermesCommand: "hermes",
   },
+  integrations: { hermes: { enabled: false } },
 };
 const neutralCandidate = {
   version: 1,
@@ -115,10 +178,40 @@ export async function initHome(root: string) {
     mode: 0o700,
   });
 }
-export async function loadConfig(root: string) {
-  return configSchema.parse(
-    YAML.parse(await readFile(path.join(root, "config.yaml"), "utf8")),
-  );
+export function migrateV1Config(input: unknown): Config {
+  const old = v1ConfigSchema.parse(input);
+  return configSchema.parse({
+    ...neutralConfig,
+    maxApplicationsPerDay: old.maxApplicationsPerDay,
+    sources: old.sources,
+    criteria: old.criteria,
+    application: {
+      ...neutralConfig.application,
+      enabled: old.application.enabled,
+      maxApplicationsPerDay: old.maxApplicationsPerDay,
+      resumeSource: old.application.resumeSource,
+      candidateProfile: old.application.candidateProfile,
+    },
+  });
+}
+export async function loadConfig(root: string, options = { migrate: true }) {
+  const configPath = path.join(root, "config.yaml");
+  const parsed: unknown = YAML.parse(await readFile(configPath, "utf8"));
+  if ((parsed as { version?: unknown })?.version !== 1)
+    return configSchema.parse(parsed);
+  const migrated = migrateV1Config(parsed);
+  if (options.migrate) {
+    const temp = `${configPath}.migrate-${process.pid}`;
+    try {
+      await writeFile(temp, YAML.stringify(migrated), { mode: 0o600 });
+      configSchema.parse(YAML.parse(await readFile(temp, "utf8")));
+      await rename(temp, configPath);
+      await chmod(configPath, 0o600);
+    } finally {
+      await rm(temp, { force: true });
+    }
+  }
+  return migrated;
 }
 export async function loadCandidate(root: string, file?: string) {
   const p = file ?? path.join(root, "candidate.yaml");

@@ -5,7 +5,6 @@ import { initHome, loadCandidate, loadConfig } from "./config.js";
 import { Store, ApplicationStatusSchema } from "./store.js";
 import { scan } from "./scanner.js";
 import { backupDatabase, doctor, restoreDatabase } from "./ops.js";
-import { buildHermesPrompt, runClaim } from "./runner.js";
 function option(args: string[], name: string, def?: string) {
   const i = args.indexOf(name);
   return i >= 0 ? args[i + 1] : def;
@@ -26,11 +25,13 @@ async function main() {
     (x, i) => x !== "--home" && args[i - 1] !== "--home",
   );
   const [command, ...rest] = filtered;
-  if (command === "init") {
+  if (command === "init" || command === "setup") {
     await initHome(home);
     const db = new Store(path.join(home, "jobscan.db"));
     db.close();
-    console.log(`Jobscan initialized at ${home}`);
+    console.log(
+      `Jobscan ${command === "setup" ? "setup complete" : "initialized"} at ${home}`,
+    );
     return;
   }
   if (command === "doctor") {
@@ -38,6 +39,16 @@ async function main() {
     output(result);
     if (!result.ok) process.exitCode = 1;
     return;
+  }
+  if (command === "start" && rest.includes("--check")) {
+    await loadConfig(home);
+    output({ service: "jobscan", bind: "127.0.0.1", ready: true });
+    return;
+  }
+  if (command === "start") {
+    throw new Error(
+      "local service runtime is not implemented yet; use start --check to validate configuration",
+    );
   }
   if (command === "backup") {
     await backupDatabase(path.join(home, "jobscan.db"), path.resolve(rest[0]!));
@@ -147,54 +158,9 @@ async function apply(
     });
     return;
   }
-  db.recoverExpired();
-  const today = new Date().toISOString().slice(0, 10);
-  let launched = 0;
-  while (db.countSubmittedOn(today) + launched < config.maxApplicationsPerDay) {
-    const claim = db.claim(`worker-${process.pid}`, 35 * 60);
-    if (!claim) break;
-    const job = db.getJob(claim.jobId);
-    if (!job) throw new Error("claimed job missing");
-    const outputDir = path.join(
-      home,
-      "applications",
-      claim.jobId.replace(/[^a-zA-Z0-9._-]/g, "_"),
-    );
-    const prompt = buildHermesPrompt({
-      job,
-      resumePath: path.resolve(home, config.application.resumeSource),
-      candidatePath: path.resolve(home, config.application.candidateProfile),
-      outputDir,
-      callbackCommand: [
-        "jobscan",
-        "--home",
-        home,
-        "application",
-        "finish",
-        claim.jobId,
-        "--worker",
-        claim.worker,
-        "--attempt",
-        claim.attemptId,
-      ],
-      autoSubmit: config.application.autoSubmit,
-    });
-    await runClaim(db, claim, {
-      command: config.application.hermesCommand,
-      args: [
-        "chat",
-        "--skills",
-        "resume-tailoring,job-applications",
-        "--query",
-        prompt,
-        "--quiet",
-        "--source",
-        "tool",
-      ],
-      timeoutMs: 30 * 60_000,
-    });
-    launched++;
-  }
+  throw new Error(
+    "built-in application runtime is not implemented; no external worker was launched",
+  );
 }
 main().catch((e) => {
   console.error(e instanceof Error ? e.message : e);

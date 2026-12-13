@@ -31,7 +31,7 @@ test("init creates private neutral configuration and resume scaffold", async () 
     (await stat(path.join(root, "config.yaml"))).mode & 0o777,
     0o600,
   );
-  assert.equal((await loadConfig(root)).version, 1);
+  assert.equal((await loadConfig(root)).version, 2);
   assert.match(
     await readFile(path.join(root, "candidate.yaml"), "utf8"),
     /candidate@example\.com/,

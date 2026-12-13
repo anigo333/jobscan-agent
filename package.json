@@ -1,12 +1,12 @@
 {
   "name": "jobscan-agent",
   "version": "0.1.0",
-  "description": "Privacy-first deterministic job scanner and receipt-backed Hermes application queue",
+  "description": "Privacy-first standalone job scanner and receipt-backed application agent",
   "keywords": [
     "jobs",
     "job-search",
     "automation",
-    "hermes-agent",
+    "job-application-agent",
     "sqlite",
     "self-hosted"
   ],

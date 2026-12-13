@@ -1,6 +1,5 @@
 import { mkdir, rename, access, rm, chmod } from "node:fs/promises";
 import * as path from "node:path";
-import { spawnSync } from "node:child_process";
 import { loadCandidate, loadConfig } from "./config.js";
 export async function backupDatabase(source: string, destination: string) {
   await access(source);
@@ -48,16 +47,50 @@ export async function restoreDatabase(source: string, destination: string) {
   await rename(temp, destination);
   await chmod(destination, 0o600);
 }
-export async function doctor(root: string) {
+type Diagnostic = { ready: boolean; detail: string };
+type DiagnosticProbes = {
+  model: (
+    config: Awaited<ReturnType<typeof loadConfig>>,
+  ) => Promise<Diagnostic>;
+  browser: (
+    config: Awaited<ReturnType<typeof loadConfig>>,
+  ) => Promise<Diagnostic>;
+};
+const defaultProbes: DiagnosticProbes = {
+  model: async (config) => ({
+    ready: false,
+    detail:
+      config.ai.provider === "unconfigured"
+        ? "model provider is not configured"
+        : `no diagnostic adapter is available for ${config.ai.provider}`,
+  }),
+  browser: async (config) => ({
+    ready: false,
+    detail:
+      config.browser.backend === "unconfigured"
+        ? "browser backend is not configured"
+        : `no diagnostic adapter is available for ${config.browser.backend}`,
+  }),
+};
+export async function doctor(
+  root: string,
+  probes: DiagnosticProbes = defaultProbes,
+) {
   const errors: string[] = [];
   const warnings: string[] = [];
+  const checks: {
+    model?: Diagnostic;
+    browser?: Diagnostic;
+    hermes: { required: false; enabled?: boolean };
+  } = { hermes: { required: false } };
   let config;
   try {
     config = await loadConfig(root);
   } catch (e) {
     errors.push(`config: ${e instanceof Error ? e.message : e}`);
-    return { ok: false, errors, warnings };
+    return { ok: false, errors, warnings, checks };
   }
+  checks.hermes.enabled = config.integrations.hermes.enabled;
   let candidate;
   try {
     candidate = await loadCandidate(root, config.application.candidateProfile);
@@ -71,11 +104,17 @@ export async function doctor(root: string) {
   } catch {
     errors.push("resume source is missing");
   }
-  if (config.application.enabled) {
-    const r = spawnSync(config.application.hermesCommand, ["--version"], {
-      encoding: "utf8",
-    });
-    if (r.error || r.status !== 0) errors.push("Hermes command is unavailable");
-  }
-  return { ok: errors.length === 0, errors, warnings, node: process.version };
+  [checks.model, checks.browser] = await Promise.all([
+    probes.model(config),
+    probes.browser(config),
+  ]);
+  if (!checks.model.ready) errors.push(`model: ${checks.model.detail}`);
+  if (!checks.browser.ready) errors.push(`browser: ${checks.browser.detail}`);
+  return {
+    ok: errors.length === 0,
+    errors,
+    warnings,
+    checks,
+    node: process.version,
+  };
 }
