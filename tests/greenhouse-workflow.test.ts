@@ -95,8 +95,14 @@ test("fixture Greenhouse execution uses authoritative answers and returns extern
     browser,
     answers: new AuthoritativeAnswers({
       facts: {
-        full_name: "Synthetic Candidate",
-        email: "candidate@example.test",
+        full_name: {
+          value: "Synthetic Candidate",
+          provenance: "owner-confirmed:synthetic",
+        },
+        email: {
+          value: "candidate@example.test",
+          provenance: "owner-confirmed:synthetic",
+        },
       },
       evidence: {
         leadership: {
@@ -247,8 +253,14 @@ test("fixture Greenhouse blocks target and resume readback mismatches before cli
       }),
       answers: new AuthoritativeAnswers({
         facts: {
-          full_name: "Synthetic Candidate",
-          email: "candidate@example.test",
+          full_name: {
+            value: "Synthetic Candidate",
+            provenance: "owner-confirmed:synthetic",
+          },
+          email: {
+            value: "candidate@example.test",
+            provenance: "owner-confirmed:synthetic",
+          },
         },
         evidence: { ev: { id: "ev", text: "Synthetic evidence." } },
       }),

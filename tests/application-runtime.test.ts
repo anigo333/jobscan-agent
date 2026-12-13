@@ -15,7 +15,12 @@ import type { NormalizedJob } from "../src/sources.js";
 
 test("authoritative answers block missing facts and ground narratives in evidence ids", () => {
   const answers = new AuthoritativeAnswers({
-    facts: { work_authorized_us: true },
+    facts: {
+      work_authorized_us: {
+        value: true,
+        provenance: "owner-confirmed:synthetic",
+      },
+    },
     evidence: {
       leadership: {
         id: "ev-leadership",
@@ -34,6 +39,96 @@ test("authoritative answers block missing facts and ground narratives in evidenc
     evidenceIds: ["ev-leadership"],
   });
   assert.throws(() => answers.narrative(["missing-evidence"]), /evidence/i);
+});
+
+test("answer resolution returns ATS-consumable resolved and blocking states", () => {
+  const answers = new AuthoritativeAnswers({
+    facts: {
+      work_authorized_us: {
+        value: true,
+        provenance: "owner-confirmed:synthetic",
+      },
+    },
+    evidence: {
+      leadership: {
+        id: "ev-leadership",
+        text: "Led a synthetic platform team.",
+      },
+    },
+  });
+
+  assert.deepEqual(answers.resolveFact("work_authorized_us"), {
+    status: "resolved",
+    answer: {
+      kind: "fact",
+      key: "work_authorized_us",
+      value: true,
+      provenance: "owner-confirmed:synthetic",
+    },
+  });
+  assert.deepEqual(answers.resolveFact("requires_sponsorship"), {
+    status: "blocked_missing_fact",
+    error: {
+      code: "missing_authoritative_fact",
+      key: "requires_sponsorship",
+      message: "missing authoritative fact: requires_sponsorship",
+    },
+  });
+  assert.deepEqual(answers.resolveNarrative(["ev-leadership"]), {
+    status: "resolved",
+    answer: {
+      kind: "narrative",
+      text: "Led a synthetic platform team.",
+      evidenceIds: ["ev-leadership"],
+    },
+  });
+  assert.deepEqual(answers.resolveNarrative(["missing-evidence"]), {
+    status: "blocked_missing_fact",
+    error: {
+      code: "missing_authoritative_evidence",
+      evidenceIds: ["missing-evidence"],
+      message: "authoritative evidence not found: missing-evidence",
+    },
+  });
+});
+
+test("answer resolution rejects absent values and ungrounded narratives", () => {
+  const answers = new AuthoritativeAnswers({
+    facts: {
+      missing_value: {
+        value: undefined,
+        provenance: "owner-confirmed:synthetic",
+      },
+    },
+    evidence: {
+      blank: { id: "ev-blank", text: "   " },
+    },
+  });
+
+  assert.deepEqual(answers.resolveFact("missing_value"), {
+    status: "blocked_missing_fact",
+    error: {
+      code: "missing_authoritative_fact",
+      key: "missing_value",
+      message: "missing authoritative fact: missing_value",
+    },
+  });
+  assert.deepEqual(answers.resolveNarrative([]), {
+    status: "blocked_missing_fact",
+    error: {
+      code: "missing_authoritative_evidence",
+      evidenceIds: [],
+      message: "narrative requires authoritative evidence",
+    },
+  });
+  assert.deepEqual(answers.resolveNarrative(["ev-blank"]), {
+    status: "blocked_missing_fact",
+    error: {
+      code: "missing_authoritative_evidence",
+      evidenceIds: ["ev-blank"],
+      message: "authoritative evidence not found: ev-blank",
+    },
+  });
 });
 
 test("receipt validation requires exact identities, hashes, and external confirmation", () => {
