@@ -176,6 +176,20 @@ export class AgentRuntime {
           "malformed_output",
           "Model returned malformed usage or tool calls",
         );
+      if (
+        response.toolCalls.some(
+          (call) =>
+            !call ||
+            typeof call.id !== "string" ||
+            call.id.length === 0 ||
+            typeof call.name !== "string" ||
+            call.name.length === 0,
+        )
+      )
+        throw new AgentRuntimeError(
+          "malformed_output",
+          "Model returned malformed tool call identity",
+        );
       tokens += response.usage.inputTokens + response.usage.outputTokens;
       if (tokens > this.#budget.maxTokens)
         throw new AgentRuntimeError(

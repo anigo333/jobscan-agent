@@ -299,6 +299,7 @@ test("runtime fails closed on adversarial model responses", async (t) => {
 
   await t.test("unknown policy tools are rejected without leaking secrets", async () => {
     const redactionValue = "synthetic-sensitive-suffix";
+    let allowedToolExecuted = false;
     const runtime = new AgentRuntime({
       provider: {
         complete: async () => ({
@@ -313,7 +314,17 @@ test("runtime fails closed on adversarial model responses", async (t) => {
           usage: { inputTokens: 1, outputTokens: 1 },
         }),
       },
-      tools: [],
+      tools: [
+        {
+          name: "inspect",
+          description: "inspect",
+          inputSchema: {},
+          execute: async () => {
+            allowedToolExecuted = true;
+            return { ok: true };
+          },
+        },
+      ],
       budget: { maxTurns: 1, maxToolCalls: 1, maxTokens: 10 },
       secrets: [redactionValue],
     });
@@ -325,6 +336,38 @@ test("runtime fails closed on adversarial model responses", async (t) => {
         error.message.includes("[REDACTED]") &&
         !error.message.includes(redactionValue),
     );
+    assert.equal(allowedToolExecuted, false);
+  });
+
+  await t.test("malformed tool call identities are rejected before execution", async () => {
+    let executed = false;
+    const runtime = new AgentRuntime({
+      provider: {
+        complete: async () => ({
+          content: null,
+          toolCalls: [{ id: "", name: "inspect", input: {} }],
+          usage: { inputTokens: 1, outputTokens: 1 },
+        }),
+      },
+      tools: [
+        {
+          name: "inspect",
+          description: "inspect",
+          inputSchema: {},
+          execute: async () => {
+            executed = true;
+            return { ok: true };
+          },
+        },
+      ],
+      budget: { maxTurns: 1, maxToolCalls: 1, maxTokens: 10 },
+    });
+    await assert.rejects(
+      execute(runtime),
+      (error: unknown) =>
+        error instanceof AgentRuntimeError && error.code === "malformed_output",
+    );
+    assert.equal(executed, false);
   });
 });
 

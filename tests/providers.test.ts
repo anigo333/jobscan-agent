@@ -217,4 +217,24 @@ test("provider adapters reject HTTP failures and malformed tool arguments", asyn
       /Malformed OpenAI-compatible response/,
     );
   });
+  await t.test("malformed Anthropic body", async () => {
+    const fixture = injected({ content: "not-an-array", usage: {} });
+    const provider = new AnthropicProvider({
+      baseUrl: "https://synthetic.test/",
+      model: "x",
+      apiKey: "key",
+      fetch: fixture.fetcher,
+    });
+    await assert.rejects(provider.complete(request), /Malformed Anthropic response/);
+  });
+  await t.test("malformed Gemini body", async () => {
+    const fixture = injected({ candidates: [], usageMetadata: {} });
+    const provider = new GeminiProvider({
+      baseUrl: "https://synthetic.test/",
+      model: "x",
+      apiKey: "key",
+      fetch: fixture.fetcher,
+    });
+    await assert.rejects(provider.complete(request), /Malformed Gemini response/);
+  });
 });
