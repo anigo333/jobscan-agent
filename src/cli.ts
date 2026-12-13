@@ -215,6 +215,18 @@ function factValue(value: string): ProfileFact["value"] {
   return value;
 }
 
+function stringListOption(args: string[], name: string) {
+  const value = option(args, name);
+  if (value === undefined) return undefined;
+  const parsed: unknown = JSON.parse(value);
+  if (
+    !Array.isArray(parsed) ||
+    !parsed.every((item) => typeof item === "string" && item.length > 0)
+  )
+    throw new Error(`${name} must be a JSON array of non-empty strings`);
+  return parsed;
+}
+
 async function profileCommand(
   profiles: ProfileStore,
   args: string[],
@@ -283,6 +295,11 @@ async function profileCommand(
           authority: "verified",
           provenance: option(rest, "--provenance", "owner")!,
           ownership: { profile: slug! },
+          allowedVariants: stringListOption(rest, "--allowed-variants"),
+          prohibitedInferences: stringListOption(
+            rest,
+            "--prohibited-inferences",
+          ),
         }),
       );
     else if (mutation === "amend")
