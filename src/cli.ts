@@ -69,7 +69,7 @@ async function main() {
   if (command === "profile") {
     const profiles = new ProfileStore(home);
     try {
-      await profileCommand(profiles, rest);
+      await profileCommand(profiles, rest, home);
     } finally {
       profiles.close();
     }
@@ -175,7 +175,11 @@ function factValue(value: string): ProfileFact["value"] {
   return value;
 }
 
-async function profileCommand(profiles: ProfileStore, args: string[]) {
+async function profileCommand(
+  profiles: ProfileStore,
+  args: string[],
+  home: string,
+) {
   const [action, ...rest] = args;
   if (action === "create")
     output(profiles.create(rest[0]!, option(rest, "--target")!));
@@ -196,9 +200,12 @@ async function profileCommand(profiles: ProfileStore, args: string[]) {
   } else if (action === "activate") output(profiles.activate(rest[0]!));
   else if (action === "archive") output(profiles.archive(rest[0]!));
   else if (action === "validate") {
-    const result = profiles.validate(
+    const purpose = option(rest, "--for") as Readiness;
+    const config = await loadConfig(home);
+    const result = profiles.readiness(
       rest[0]!,
-      option(rest, "--for") as Readiness,
+      purpose,
+      config.application.enabled,
     );
     output(result);
     if (!result.ready) process.exitCode = 1;

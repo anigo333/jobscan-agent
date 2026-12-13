@@ -384,3 +384,169 @@ test("profile CLI exposes lifecycle, staging decisions, mutation, and readiness"
     /"status": "archived"/,
   );
 });
+
+test("profile readiness reports current authority, staged evidence, isolation, lifecycle, and application enablement", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "jobscan-readiness-cli-"));
+  assert.equal(run(root, "setup", "--non-interactive").status, 0);
+  assert.equal(
+    run(root, "profile", "create", "platform", "--target", "Platform Director")
+      .status,
+    0,
+  );
+  assert.equal(
+    run(root, "profile", "create", "security", "--target", "Security Director")
+      .status,
+    0,
+  );
+  assert.equal(run(root, "profile", "activate", "platform").status, 0);
+  const source = path.join(root, "readiness-import.yaml");
+  await writeFile(
+    source,
+    YAML.stringify({
+      synthetic: true,
+      facts: [
+        { id: "name", field: "identity.name", value: "Synthetic Candidate" },
+        {
+          id: "email",
+          field: "identity.email",
+          value: "candidate@example.test",
+        },
+        { id: "authorized", field: "legal.work_authorized", value: true },
+        {
+          id: "sponsorship",
+          field: "legal.requires_sponsorship",
+          value: false,
+        },
+      ],
+    }),
+  );
+  const staged = run(root, "profile", "import", "platform", source);
+  assert.equal(staged.status, 0, staged.stderr);
+  const importId = JSON.parse(staged.stdout).id as string;
+  assert.equal(
+    run(
+      root,
+      "profile",
+      "import",
+      "accept",
+      "platform",
+      importId,
+      "--facts",
+      "name",
+      "--actor",
+      "owner:platform",
+    ).status,
+    0,
+  );
+
+  const resume = run(
+    root,
+    "profile",
+    "validate",
+    "platform",
+    "--for",
+    "resume",
+  );
+  assert.equal(resume.status, 0, resume.stderr);
+  const resumeReport = JSON.parse(resume.stdout);
+  assert.equal(resumeReport.ready, true);
+  assert.equal(resumeReport.profile.slug, "platform");
+  assert.equal(resumeReport.profile.status, "active");
+  assert.equal(resumeReport.profile.version, 3);
+  assert.equal(resumeReport.authority.valid, true);
+  assert.deepEqual(resumeReport.acceptedAuthority, ["identity.name"]);
+  assert.deepEqual(
+    resumeReport.stagedUnverified.map((item: { field: string }) => item.field),
+    ["identity.email", "legal.requires_sponsorship", "legal.work_authorized"],
+  );
+
+  const applyBlocked = run(
+    root,
+    "profile",
+    "validate",
+    "platform",
+    "--for",
+    "apply",
+  );
+  assert.equal(applyBlocked.status, 1);
+  const blockedReport = JSON.parse(applyBlocked.stdout);
+  assert.deepEqual(blockedReport.missingAuthoritativeFacts, ["identity.email"]);
+  assert.deepEqual(blockedReport.missingConfirmedAnswers, [
+    "legal.requires_sponsorship",
+    "legal.work_authorized",
+  ]);
+  assert.equal(blockedReport.application.enabled, false);
+  assert.ok(blockedReport.blockers.includes("applications_disabled"));
+  assert.ok(blockedReport.blockers.includes("missing_authoritative_facts"));
+  assert.ok(blockedReport.blockers.includes("missing_confirmed_answers"));
+
+  const isolated = run(
+    root,
+    "profile",
+    "validate",
+    "security",
+    "--for",
+    "resume",
+  );
+  assert.equal(isolated.status, 1);
+  assert.deepEqual(JSON.parse(isolated.stdout).acceptedAuthority, []);
+
+  assert.equal(
+    run(
+      root,
+      "profile",
+      "import",
+      "accept",
+      "platform",
+      importId,
+      "--facts",
+      "email,authorized,sponsorship",
+      "--actor",
+      "owner:platform",
+    ).status,
+    0,
+  );
+  const configPath = path.join(root, "config.yaml");
+  const config = YAML.parse(await readFile(configPath, "utf8"));
+  config.application.enabled = true;
+  await writeFile(configPath, YAML.stringify(config));
+  const applyReady = run(
+    root,
+    "profile",
+    "validate",
+    "platform",
+    "--for",
+    "apply",
+  );
+  assert.equal(applyReady.status, 0, applyReady.stderr);
+  const readyReport = JSON.parse(applyReady.stdout);
+  assert.equal(readyReport.ready, true);
+  assert.equal(readyReport.profile.version, 4);
+  assert.notEqual(
+    readyReport.profile.manifestHash,
+    resumeReport.profile.manifestHash,
+  );
+  assert.deepEqual(readyReport.stagedUnverified, []);
+
+  assert.equal(run(root, "profile", "archive", "platform").status, 0);
+  const archived = run(
+    root,
+    "profile",
+    "validate",
+    "platform",
+    "--for",
+    "scan",
+  );
+  assert.equal(archived.status, 1);
+  assert.ok(JSON.parse(archived.stdout).blockers.includes("profile_archived"));
+  const unknown = run(
+    root,
+    "profile",
+    "validate",
+    "unknown",
+    "--for",
+    "resume",
+  );
+  assert.equal(unknown.status, 1);
+  assert.match(unknown.stderr, /profile not found: unknown/);
+});

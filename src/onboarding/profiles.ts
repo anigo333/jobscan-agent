@@ -34,6 +34,7 @@ const importSchema = z.object({
 });
 export type ProfileFact = z.infer<typeof factSchema>;
 export type Readiness = "resume" | "scan" | "apply";
+const readinessPurposes: Readiness[] = ["resume", "scan", "apply"];
 
 type ProfileRow = {
   id: string;
@@ -758,6 +759,87 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
     };
     const missing = required[purpose].filter((field) => !fields.has(field));
     return { ready: missing.length === 0, missing };
+  }
+
+  readiness(slug: string, purpose: Readiness, applicationEnabled = false) {
+    if (!readinessPurposes.includes(purpose))
+      throw new Error("readiness purpose must be resume, scan, or apply");
+    const profile = this.show(slug);
+    const acceptedAuthority = [
+      ...new Set(
+        profile.facts
+          .filter((fact) => fact.authority === "verified")
+          .map((fact) => fact.field),
+      ),
+    ].sort();
+    const accepted = new Set(acceptedAuthority);
+    const factualRequirements: Record<Readiness, string[]> = {
+      resume: ["identity.name"],
+      scan: [],
+      apply: ["identity.name", "identity.email"],
+    };
+    const confirmedAnswerRequirements: Record<Readiness, string[]> = {
+      resume: [],
+      scan: [],
+      apply: ["legal.requires_sponsorship", "legal.work_authorized"],
+    };
+    const missingAuthoritativeFacts = factualRequirements[purpose].filter(
+      (field) => !accepted.has(field),
+    );
+    const missingConfirmedAnswers = confirmedAnswerRequirements[purpose].filter(
+      (field) => !accepted.has(field),
+    );
+    const stagedUnverified = (
+      this.db
+        .prepare(
+          `SELECT i.id AS import_id,item.fact_id,item.field,item.status
+             FROM profile_imports i
+             JOIN profile_import_items item ON item.import_id=i.id
+            WHERE i.profile_id=? AND item.status='staged'
+            ORDER BY item.field,item.fact_id`,
+        )
+        .all(profile.id) as Array<{
+        import_id: string;
+        fact_id: string;
+        field: string;
+        status: string;
+      }>
+    ).map((item) => ({
+      importId: item.import_id,
+      factId: item.fact_id,
+      field: item.field,
+      status: item.status,
+      authority: "staged" as const,
+    }));
+    const authority = this.verifyVersion(slug, profile.version);
+    const blockers: string[] = [];
+    if (profile.status === "archived") blockers.push("profile_archived");
+    if (!authority.valid) blockers.push("invalid_profile_authority");
+    if (missingAuthoritativeFacts.length)
+      blockers.push("missing_authoritative_facts");
+    if (missingConfirmedAnswers.length)
+      blockers.push("missing_confirmed_answers");
+    if (purpose === "apply" && !applicationEnabled)
+      blockers.push("applications_disabled");
+    return {
+      purpose,
+      ready: blockers.length === 0,
+      profile: {
+        id: profile.id,
+        slug: profile.slug,
+        status: profile.status,
+        version: profile.version,
+        manifestHash: profile.manifestHash,
+      },
+      authority,
+      acceptedAuthority,
+      stagedUnverified,
+      missingAuthoritativeFacts,
+      missingConfirmedAnswers,
+      missing: [...missingAuthoritativeFacts, ...missingConfirmedAnswers],
+      application: { enabled: applicationEnabled },
+      blockers,
+    };
   }
 
   async migrateLegacyCandidate(
