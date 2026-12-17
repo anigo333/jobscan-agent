@@ -10,6 +10,11 @@ import {
   type PageSnapshot,
 } from "../src/browser/runtime.js";
 import {
+  diagnosticJson,
+  type PageObservation,
+  type PageControlObservation,
+} from "../src/browser/transport-protocol.js";
+import {
   CamofoxBackend,
   PlaywrightBackend,
   diagnoseBrowserBackends,
@@ -71,6 +76,160 @@ class FixtureTransport implements BrowserTransport {
     this.events.push("close");
   }
 }
+
+class LiveControlFixtureTransport extends FixtureTransport {
+  readonly controls: readonly PageControlObservation[] = [
+    {
+      kind: "text",
+      locator: { strategy: "test-id", value: "full-name" },
+      label: "Full name",
+      required: true,
+      visible: true,
+      disabled: false,
+    },
+    {
+      kind: "textarea",
+      locator: { strategy: "name", value: "leadership" },
+      label: "Leadership evidence",
+      required: false,
+      visible: true,
+      disabled: false,
+    },
+    {
+      kind: "select",
+      locator: { strategy: "id", value: "region" },
+      label: "Region",
+      required: true,
+      visible: true,
+      disabled: false,
+      options: [
+        { id: "region-wa", label: "Washington", selected: true },
+        { id: "region-or", label: "Oregon", selected: false },
+      ],
+    },
+    {
+      kind: "radio",
+      locator: { strategy: "name", value: "work-mode" },
+      label: "Remote",
+      required: true,
+      visible: true,
+      disabled: false,
+      checked: true,
+    },
+    {
+      kind: "checkbox-group",
+      locator: { strategy: "aria", value: "skills" },
+      label: "Skills",
+      required: true,
+      visible: true,
+      disabled: false,
+      options: [{ id: "skill-ts", label: "TypeScript", selected: true }],
+    },
+    {
+      kind: "file",
+      locator: { strategy: "id", value: "resume" },
+      label: "Resume",
+      required: true,
+      visible: true,
+      disabled: false,
+      uploadedFile: { name: "synthetic-resume.pdf", size: 17 },
+    },
+    {
+      kind: "hidden",
+      locator: { strategy: "name", value: "flow-token" },
+      label: null,
+      required: false,
+      visible: false,
+      disabled: false,
+    },
+    {
+      kind: "submit",
+      locator: { strategy: "role", value: "button:submit" },
+      label: "Submit application",
+      required: false,
+      visible: true,
+      disabled: true,
+    },
+  ];
+  readonly observation: PageObservation = {
+    url: "https://jobs.example.test/apply",
+    title: "Synthetic application",
+    redactedText: "Application for [REDACTED]",
+    formPresent: true,
+    submitControlPresent: true,
+    validationErrors: ["Resume is required"],
+    network: [
+      {
+        method: "POST",
+        redactedUrl: "https://jobs.example.test/[REDACTED]",
+        status: 422,
+      },
+    ],
+    screenshots: ["before-submit.png"],
+    uploadedFiles: [
+      { locatorId: "id:resume", name: "synthetic-resume.pdf", size: 17 },
+    ],
+  };
+  async discoverControls() {
+    return this.controls;
+  }
+  async observePage() {
+    return this.observation;
+  }
+  async captureScreenshot() {
+    return { name: "before-submit.png", bytes: Buffer.from("synthetic image") };
+  }
+  async readUploadedFile() {
+    return { name: "synthetic-resume.pdf", size: 17 };
+  }
+}
+
+test("BrowserWorker control discovery represents live controls and redacted observations", async () => {
+  const transport = new LiveControlFixtureTransport();
+  const worker = new BrowserWorker({
+    backend: "fixture",
+    openTransport: async () => transport,
+    maxChallengeAttempts: 1,
+  });
+  await worker.openAttempt(attempt("attempt-controls"));
+  assert.deepEqual(await worker.discoverControls(), transport.controls);
+  assert.deepEqual(await worker.observePage(), transport.observation);
+  assert.deepEqual(await worker.captureScreenshot("before-submit.png"), {
+    name: "before-submit.png",
+    bytes: Buffer.from("synthetic image"),
+  });
+  assert.deepEqual(
+    await worker.readUploadedFile({ strategy: "id", value: "resume" }),
+    { name: "synthetic-resume.pdf", size: 17 },
+  );
+
+  const serialized = diagnosticJson({
+    observation: transport.observation,
+    controls: transport.controls,
+    value: "raw field value",
+    credential: "verification-token",
+    verificationCode: "123456",
+    cookie: "session=private",
+    path: "/private/candidate/resume.pdf",
+    contents: "private file contents",
+    callbackUrl:
+      "https://user:pass@jobs.example.test/callback?code=private#fragment",
+  });
+  for (const secret of [
+    "raw field value",
+    "verification-token",
+    "123456",
+    "session=private",
+    "/private/candidate/resume.pdf",
+    "private file contents",
+    "user:pass",
+    "code=private",
+    "fragment",
+  ])
+    assert.equal(serialized.includes(secret), false);
+  assert.match(serialized, /\[REDACTED\]/);
+  await worker.close();
+});
 
 test("BrowserWorker navigates, re-reads identity and reactive fields, uploads, snapshots, and shuts down", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "jobscan-browser-"));

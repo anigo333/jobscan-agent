@@ -1,5 +1,12 @@
 import { access } from "node:fs/promises";
 import type { AttemptContext } from "../agent/runtime.js";
+import type {
+  PageControlObservation,
+  PageObservation,
+  ScreenshotCapture,
+  StableLocator,
+  UploadedFileReadback,
+} from "./transport-protocol.js";
 
 export type BrowserSession = Readonly<{
   attemptId: string;
@@ -66,6 +73,12 @@ export interface BrowserTransport {
   upload(selector: string, filePath: string): Promise<void>;
   click?(selector: string): Promise<void>;
   snapshot(): Promise<PageSnapshot>;
+  discoverControls?(): Promise<readonly PageControlObservation[]>;
+  observePage?(): Promise<PageObservation>;
+  captureScreenshot?(name: string): Promise<ScreenshotCapture>;
+  readUploadedFile?(
+    locator: StableLocator,
+  ): Promise<UploadedFileReadback | null>;
   solveChallenge(): Promise<boolean>;
   close(): Promise<void>;
 }
@@ -168,6 +181,38 @@ export class BrowserWorker {
 
   async snapshot(): Promise<PageSnapshot> {
     return this.#active().snapshot();
+  }
+
+  async discoverControls(): Promise<readonly PageControlObservation[]> {
+    const transport = this.#active();
+    if (!transport.discoverControls)
+      throw new Error("browser backend does not support control discovery");
+    return transport.discoverControls();
+  }
+
+  async observePage(): Promise<PageObservation> {
+    const transport = this.#active();
+    if (!transport.observePage)
+      throw new Error("browser backend does not support page observation");
+    return transport.observePage();
+  }
+
+  async captureScreenshot(name: string): Promise<ScreenshotCapture> {
+    const transport = this.#active();
+    if (!transport.captureScreenshot)
+      throw new Error("browser backend does not support screenshots");
+    return transport.captureScreenshot(name);
+  }
+
+  async readUploadedFile(
+    locator: StableLocator,
+  ): Promise<UploadedFileReadback | null> {
+    const transport = this.#active();
+    if (!transport.readUploadedFile)
+      throw new Error(
+        "browser backend does not support uploaded-file readback",
+      );
+    return transport.readUploadedFile(locator);
   }
 
   async close(): Promise<void> {
