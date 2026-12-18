@@ -15,6 +15,7 @@ export const stableLocatorSchema = z
   .object({
     strategy: z.enum(["test-id", "id", "name", "aria", "role", "css"]),
     value: z.string().min(1),
+    frame: z.string().min(1).max(512).optional(),
   })
   .strict();
 
@@ -55,6 +56,11 @@ export const pageControlObservationSchema = z
     visible: z.boolean(),
     disabled: z.boolean(),
     checked: z.boolean().optional(),
+    groupName: z.string().min(1).max(512).optional(),
+    groupLabel: z.string().min(1).max(512).optional(),
+    inputType: z.string().min(1).max(64).optional(),
+    placeholder: z.string().max(512).optional(),
+    widget: z.enum(["native", "react-select"]).optional(),
     options: z.array(optionSchema).max(200).optional(),
     uploadedFile: uploadedFileSchema.optional(),
   })

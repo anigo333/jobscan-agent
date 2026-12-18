@@ -1,0 +1,150 @@
+import { z } from "zod";
+import type { PageControlObservation } from "../../browser/transport-protocol.js";
+
+export const adapterReadinessTiers = [
+  "declared",
+  "fixture-tested",
+  "browser-exercised",
+  "live-canary",
+  "production-ready",
+] as const;
+
+const operationReadinessSchema = z
+  .object({
+    detection: z.boolean(),
+    applicationSurface: z.boolean(),
+    targetVerification: z.boolean(),
+    controlNormalization: z.boolean(),
+    challengeClassification: z.boolean(),
+    submissionClassification: z.boolean(),
+    receiptObservation: z.boolean(),
+    reconciliation: z.boolean(),
+  })
+  .strict();
+
+export const adapterReadinessSchema = z
+  .object({
+    tier: z.enum(adapterReadinessTiers),
+    evidence: z.array(z.string().min(1)).max(50),
+    missingGates: z.array(z.string().min(1)).max(50),
+    operations: operationReadinessSchema,
+  })
+  .strict();
+
+export const detectionInputSchema = z
+  .object({
+    url: z.url().max(2048),
+    dom: z
+      .object({
+        frameUrls: z.array(z.url().max(2048)).max(20),
+        markers: z.array(z.string().min(1).max(256)).max(50),
+      })
+      .strict(),
+  })
+  .strict();
+
+export type DetectionInput = z.infer<typeof detectionInputSchema>;
+export type DetectionResult = Readonly<{
+  matched: boolean;
+  confidence: "none" | "url-and-dom";
+  evidence: readonly string[];
+}>;
+
+export type ApplicationSurface =
+  | Readonly<{
+      status: "located";
+      url: string;
+      kind: "direct" | "embedded" | "branded-wrapper";
+      finalOrigin: string;
+    }>
+  | Readonly<{ status: "unsupported"; reason: string }>;
+
+export type JobIdentity = Readonly<{
+  company: string;
+  title: string;
+  requisition: string;
+  canonicalUrl: string;
+}>;
+
+export type TargetObservation = Readonly<{
+  finalUrl: string;
+  company: string | null;
+  title: string | null;
+  requisition: string | null;
+  active: boolean;
+  formPresent: boolean;
+  applyControlPresent: boolean;
+  surfaceKind: "direct" | "embedded" | "branded-wrapper";
+}>;
+
+export type TargetCheck =
+  | Readonly<{ status: "verified"; identity: JobIdentity; finalUrl: string }>
+  | Readonly<{
+      status: "mismatch" | "inactive" | "missing-apply-control" | "unsupported";
+      reason: string;
+    }>;
+
+export type NormalizedControl = PageControlObservation &
+  Readonly<{
+    semantic?: "phone" | "privacy" | "consent" | "resume" | "cover-letter" | "captcha";
+    widget?: "native" | "react-select";
+    groupId?: string;
+  }>;
+
+export type PageClassificationObservation = Readonly<{
+  url: string;
+  textSignals: readonly string[];
+  formPresent: boolean;
+  submitControlPresent: boolean;
+}>;
+
+export type SubmitObservation = PageClassificationObservation &
+  Readonly<{ submitClicked: boolean; responseStatus?: number }>;
+
+export type ChallengeClassification = Readonly<{
+  kind: "none" | "captcha" | "authentication" | "legal" | "unknown";
+}>;
+
+export type SubmissionClassification = Readonly<{
+  kind: "not-submitted" | "rejected" | "uncertain" | "receipt-candidate";
+  reason?: string;
+}>;
+
+export type ReceiptObservation = Readonly<{
+  confirmationText: string;
+  receiptUrl: string;
+}>;
+
+export type ReconciliationContext = Readonly<{
+  expected: JobIdentity;
+  observation?: PageClassificationObservation;
+}>;
+
+export type ReconciliationResult =
+  | Readonly<{ status: "submitted"; receipt: ReceiptObservation }>
+  | Readonly<{ status: "not-submitted" }>
+  | Readonly<{ status: "unresolved" | "unsupported"; reason: string }>;
+
+export interface AtsAdapter {
+  readonly id: string;
+  readonly readiness: z.infer<typeof adapterReadinessSchema>;
+  detect(input: DetectionInput): Promise<DetectionResult>;
+  locateApplication(input: DetectionInput): Promise<ApplicationSurface>;
+  verifyTarget(
+    observation: TargetObservation,
+    expected: JobIdentity,
+  ): Promise<TargetCheck>;
+  normalizeControls(
+    controls: readonly PageControlObservation[],
+  ): Promise<readonly NormalizedControl[]>;
+  classifyChallenge(
+    observation: PageClassificationObservation,
+  ): Promise<ChallengeClassification>;
+  classifySubmission(
+    observation: SubmitObservation,
+  ): Promise<SubmissionClassification>;
+  observeReceipt(
+    observation: PageClassificationObservation,
+  ): Promise<ReceiptObservation | undefined>;
+  reconcile(context: ReconciliationContext): Promise<ReconciliationResult>;
+}

@@ -2,7 +2,13 @@ import { access } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { chromium, type Browser, type Locator, type Page } from "playwright";
+import {
+  chromium,
+  type Browser,
+  type Frame,
+  type Locator,
+  type Page,
+} from "playwright";
 import type { BrowserDiagnostic } from "./backends.js";
 import type { BrowserTransport, PageSnapshot } from "./runtime.js";
 import {
@@ -98,22 +104,33 @@ function attributeSelector(name: string, value: string) {
 }
 
 function locatorFromStable(page: Page, locator: StableLocator): Locator {
+  const scope = locator.frame ? page.frameLocator(locator.frame) : page;
   switch (locator.strategy) {
     case "test-id":
-      return page.getByTestId(locator.value);
+      return scope.getByTestId(locator.value);
     case "id":
-      return page.locator(attributeSelector("id", locator.value));
+      return scope.locator(attributeSelector("id", locator.value));
     case "name":
-      return page.locator(attributeSelector("name", locator.value));
+      return scope.locator(attributeSelector("name", locator.value));
     case "aria":
-      return page.getByLabel(locator.value);
+      return scope.getByLabel(locator.value);
     case "role": {
       const [role, name] = locator.value.split(":", 2);
-      return page.getByRole(role as never, name ? { name } : undefined);
+      return scope.getByRole(role as never, name ? { name } : undefined);
     }
     case "css":
-      return page.locator(locator.value);
+      return scope.locator(locator.value);
   }
+}
+
+async function frameSelector(frame: Frame): Promise<string | undefined> {
+  if (frame === frame.page().mainFrame()) return undefined;
+  const element = await frame.frameElement();
+  const id = await element.getAttribute("id");
+  if (id) return `iframe${attributeSelector("id", id)}`;
+  const name = await element.getAttribute("name");
+  if (name) return `iframe${attributeSelector("name", name)}`;
+  throw new Error("embedded application frame requires stable id or name");
 }
 
 function raceAbort<T>(
@@ -251,67 +268,104 @@ export async function createPlaywrightTransport(
     },
     async discoverControls(): Promise<readonly PageControlObservation[]> {
       active();
-      return page
-        .locator("input,textarea,select,button")
-        .evaluateAll((elements) =>
-          elements.map((element, index) => {
-            const input = element as HTMLInputElement;
-            const type = input.type?.toLowerCase();
-            const kind =
-              element.tagName === "TEXTAREA"
-                ? "textarea"
-                : element.tagName === "SELECT"
-                  ? "select"
-                  : type === "radio"
-                    ? "radio"
-                    : type === "checkbox"
-                      ? "checkbox-group"
-                      : type === "file"
-                        ? "file"
-                        : type === "hidden"
-                          ? "hidden"
-                          : type === "submit" || element.tagName === "BUTTON"
-                            ? "submit"
-                            : "text";
-            const id = element.id;
-            const name = element.getAttribute("name");
-            const aria = element.getAttribute("aria-label");
-            const label = id
-              ? document
-                  .querySelector(`label[for=${JSON.stringify(id)}]`)
-                  ?.textContent?.trim()
-              : element.closest("label")?.textContent?.trim();
-            return {
-              kind,
-              locator: id
-                ? { strategy: "id", value: id }
-                : name
-                  ? { strategy: "name", value: name }
-                  : aria
-                    ? { strategy: "aria", value: aria }
-                    : {
+      const observations: PageControlObservation[] = [];
+      for (const frame of page.frames()) {
+        const frameId = await frameSelector(frame);
+        const frameObservations = await frame
+          .locator("input,textarea,select,button")
+          .evaluateAll((elements) =>
+            elements.map((element, index) => {
+              const input = element as HTMLInputElement;
+              const type = input.type?.toLowerCase();
+              const kind =
+                element.tagName === "TEXTAREA"
+                  ? "textarea"
+                  : element.tagName === "SELECT"
+                    ? "select"
+                    : type === "radio"
+                      ? "radio"
+                      : type === "checkbox"
+                        ? "checkbox-group"
+                        : type === "file"
+                          ? "file"
+                          : type === "hidden"
+                            ? "hidden"
+                            : type === "submit" || element.tagName === "BUTTON"
+                              ? "submit"
+                              : "text";
+              const id = element.id;
+              const name = element.getAttribute("name");
+              const aria = element.getAttribute("aria-label");
+              const placeholder = element.getAttribute("placeholder") ?? undefined;
+              const associated = id
+                ? document.querySelector(`label[for=${JSON.stringify(id)}]`)
+                : undefined;
+              const wrapper = element.closest("label,.field");
+              const fallbackLabel =
+                wrapper?.querySelector("label")?.textContent?.trim() ||
+                wrapper?.textContent?.trim() ||
+                placeholder ||
+                element.textContent?.trim() ||
+                null;
+              const label = aria ?? associated?.textContent?.trim() ?? fallbackLabel;
+              const fieldset = element.closest("fieldset");
+              const groupLabel = fieldset?.querySelector("legend")?.textContent?.trim();
+              return {
+                kind,
+                locator:
+                  name && (type === "radio" || type === "checkbox") && input.value
+                    ? {
                         strategy: "css",
-                        value: `${element.tagName.toLowerCase()}:nth-of-type(${index + 1})`,
-                      },
-              label: aria ?? label ?? null,
-              required: input.required,
-              visible: Boolean(element.getClientRects().length),
-              disabled: input.disabled,
-              ...(type === "radio" || type === "checkbox"
-                ? { checked: input.checked }
-                : {}),
-              ...(element instanceof HTMLSelectElement
-                ? {
-                    options: [...element.options].map((option) => ({
-                      id: option.value || option.text,
-                      label: option.text,
-                      selected: option.selected,
-                    })),
-                  }
-                : {}),
-            } as PageControlObservation;
-          }),
+                        value: `[name=${JSON.stringify(name)}][value=${JSON.stringify(input.value)}]`,
+                      }
+                    : id
+                      ? { strategy: "id", value: id }
+                  : name
+                    ? { strategy: "name", value: name }
+                    : aria
+                      ? { strategy: "aria", value: aria }
+                      : {
+                          strategy: "css",
+                          value: `${element.tagName.toLowerCase()}:nth-of-type(${index + 1})`,
+                        },
+                label,
+                required: input.required,
+                visible: Boolean(element.getClientRects().length),
+                disabled: input.disabled,
+                ...(type ? { inputType: type } : {}),
+                ...(name && (type === "radio" || type === "checkbox")
+                  ? { groupName: name }
+                  : {}),
+                ...(groupLabel ? { groupLabel } : {}),
+                ...(placeholder ? { placeholder } : {}),
+                ...(element.closest('[data-widget="react-select"],.react-select')
+                  ? { widget: "react-select" }
+                  : { widget: "native" }),
+                ...(type === "radio" || type === "checkbox"
+                  ? { checked: input.checked }
+                  : {}),
+                ...(element instanceof HTMLSelectElement
+                  ? {
+                      options: [...element.options].map((option) => ({
+                        id: option.value || option.text,
+                        label: option.text,
+                        selected: option.selected,
+                      })),
+                    }
+                  : {}),
+              } as PageControlObservation;
+            }),
+          );
+        observations.push(
+          ...frameObservations.map((observation) => ({
+            ...observation,
+            locator: frameId
+              ? { ...observation.locator, frame: frameId }
+              : observation.locator,
+          })),
         );
+      }
+      return observations;
     },
     async observePage(): Promise<PageObservation> {
       active();
