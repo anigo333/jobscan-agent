@@ -6,7 +6,10 @@ export class MissingAuthoritativeFactError extends Error {
 }
 
 type Evidence = Readonly<{ id: string; text: string }>;
-type AuthoritativeFact = Readonly<{ value: unknown; provenance: string }>;
+export type AuthoritativeFact = Readonly<
+  | { value: unknown; provenance: string }
+  | { policy: "ask_each_time" | "block_if_unknown" }
+>;
 
 export type FactResolution =
   | Readonly<{
@@ -25,6 +28,16 @@ export type FactResolution =
         key: string;
         message: string;
       }>;
+    }>
+  | Readonly<{
+      status: "ask_each_time";
+      policy: "ask_each_time";
+      key: string;
+    }>
+  | Readonly<{
+      status: "block_if_unknown";
+      policy: "block_if_unknown";
+      key: string;
     }>;
 
 export type NarrativeResolution =
@@ -61,16 +74,23 @@ export class AuthoritativeAnswers {
 
   fact(key: string): unknown {
     const result = this.resolveFact(key);
-    if (result.status === "blocked_missing_fact")
+    if (result.status !== "resolved")
       throw new MissingAuthoritativeFactError(key);
     return result.answer.value;
   }
 
   resolveFact(key: string): FactResolution {
     const fact = this.#facts[key];
+    if (fact && "policy" in fact) {
+      if (fact.policy === "ask_each_time")
+        return { status: "ask_each_time", policy: "ask_each_time", key };
+      return { status: "block_if_unknown", policy: "block_if_unknown", key };
+    }
     if (
       !Object.hasOwn(this.#facts, key) ||
-      fact?.value === undefined ||
+      !fact ||
+      !("value" in fact) ||
+      fact.value === undefined ||
       (typeof fact.value === "string" && fact.value.trim().length === 0) ||
       fact.provenance.trim().length === 0
     )

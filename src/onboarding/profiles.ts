@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import * as YAML from "yaml";
 import { z } from "zod";
 import { candidateSchema } from "../config.js";
+import type { AuthoritativeFact } from "../application/answers.js";
 
 const slugSchema = z
   .string()
@@ -35,6 +36,21 @@ const importSchema = z.object({
     }),
   ),
 });
+const answerKeySchema = z
+  .string()
+  .regex(
+    /^(identity|contact|legal|eeo|application)\.[a-z0-9][a-z0-9_.-]*$/,
+    "invalid semantic answer key",
+  );
+const answerSchema = z.union([
+  z.object({ value: z.unknown(), provenance: z.string() }),
+  z.object({ policy: z.enum(["ask_each_time", "block_if_unknown"]) }),
+]);
+const answersSchema = z.object({
+  schemaVersion: z.literal(1),
+  answers: z.record(answerKeySchema, answerSchema),
+});
+export type ProfileAnswers = Record<string, AuthoritativeFact>;
 export type ProfileFact = z.infer<typeof factSchema>;
 export type Readiness = "resume" | "scan" | "apply";
 const readinessPurposes: Readiness[] = ["resume", "scan", "apply"];
@@ -114,6 +130,7 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
       this.db.exec(
         "ALTER TABLE profile_facts ADD COLUMN evidence_json TEXT NOT NULL DEFAULT '{}'",
       );
+    this.migrateCurrentAnswerFiles();
   }
 
   raw() {
@@ -148,6 +165,61 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
         ...JSON.parse(row.evidence_json),
       }),
     );
+  }
+  private answerFile(profileId: string) {
+    return path.join(this.profilesRoot, profileId, "answers.yaml");
+  }
+  private answers(profileId: string): ProfileAnswers {
+    try {
+      return answersSchema.parse(
+        YAML.parse(readFileSync(this.answerFile(profileId), "utf8")),
+      ).answers;
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        "code" in error &&
+        (error as NodeJS.ErrnoException).code === "ENOENT"
+      )
+        return {};
+      throw error;
+    }
+  }
+  private writeAnswers(profileId: string, answers: ProfileAnswers) {
+    const parsed = answersSchema.parse({ schemaVersion: 1, answers });
+    privateFile(this.answerFile(profileId), YAML.stringify(parsed));
+    return parsed.answers;
+  }
+  private migrateCurrentAnswerFiles() {
+    const rows = this.db.prepare("SELECT id FROM profiles").all() as Array<{
+      id: string;
+    }>;
+    for (const { id } of rows) {
+      const file = this.answerFile(id);
+      try {
+        const source = YAML.parse(readFileSync(file, "utf8"));
+        if (
+          source &&
+          typeof source === "object" &&
+          Object.keys(source as Record<string, unknown>).length === 1 &&
+          Array.isArray((source as { items?: unknown }).items) &&
+          (source as { items: unknown[] }).items.length === 0
+        ) {
+          this.writeAnswers(id, {});
+          continue;
+        }
+        answersSchema.parse(source);
+      } catch (error) {
+        if (
+          error instanceof Error &&
+          "code" in error &&
+          (error as NodeJS.ErrnoException).code === "ENOENT"
+        ) {
+          this.writeAnswers(id, {});
+          continue;
+        }
+        throw error;
+      }
+    }
   }
   private event(profileId: string, type: string, payload: unknown = {}) {
     this.db
@@ -191,14 +263,16 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
   }
   private snapshot(row: ProfileRow, version: number) {
     const facts = this.facts(row.id);
+    const answers = this.answers(row.id);
     const manifest = {
-      schemaVersion: 1,
+      schemaVersion: 2,
       profileId: row.id,
       slug: row.slug,
       targetRole: row.target_role,
       status: row.status,
       version,
       facts,
+      answers,
     };
     const manifestHash = hash(manifest);
     const manifestJson =
@@ -227,10 +301,10 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
     for (const name of [
       "accomplishments.yaml",
       "projects.yaml",
-      "answers.yaml",
       "claim-boundaries.yaml",
     ])
       privateFile(path.join(directory, name), YAML.stringify({ items: [] }));
+    this.writeAnswers(row.id, answers);
     privateDirectory(path.join(directory, "source-documents"));
     privateFile(
       path.join(directory, "versions", String(version), "manifest.json"),
@@ -305,7 +379,7 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
     >;
     if (manifest.profileId !== row.id || manifest.version !== version)
       throw new Error("profile version identity binding is invalid");
-    return manifest as {
+    return { ...manifest, answers: manifest.answers ?? {} } as {
       schemaVersion: number;
       profileId: string;
       slug: string;
@@ -313,8 +387,81 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
       status: string;
       version: number;
       facts: ProfileFact[];
+      answers: ProfileAnswers;
       manifestHash: string;
     };
+  }
+  setAnswers(slug: string, answers: ProfileAnswers) {
+    const row = this.row(slug);
+    this.mutable(row);
+    const parsed = answersSchema.parse({ schemaVersion: 1, answers }).answers;
+    const previous = readFileSync(this.answerFile(row.id), "utf8");
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.writeAnswers(row.id, parsed);
+      this.event(row.id, "answers.replaced", { keys: Object.keys(parsed).sort() });
+      const result = this.snapshot(row, row.current_version + 1);
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      privateFile(this.answerFile(row.id), previous);
+      throw error;
+    }
+  }
+  setEmployerAnswers(slug: string, employer: string, answers: ProfileAnswers) {
+    const row = this.row(slug);
+    this.mutable(row);
+    slugSchema.parse(employer);
+    const parsed = answersSchema.parse({ schemaVersion: 1, answers }).answers;
+    const frozen = this.showVersion(slug, row.current_version).answers;
+    const conflicts = Object.keys(parsed).filter((key) => Object.hasOwn(frozen, key));
+    if (conflicts.length)
+      throw new Error(
+        `employer answers cannot override frozen generic authority: ${conflicts.join(", ")}`,
+      );
+    privateFile(
+      path.join(this.profilesRoot, row.id, "employers", employer, "answers.yaml"),
+      YAML.stringify({ schemaVersion: 1, answers: parsed }),
+    );
+  }
+  answersForVersion(slug: string, version: number, employer?: string) {
+    const generic = this.showVersion(slug, version).answers;
+    if (!employer) return generic;
+    slugSchema.parse(employer);
+    const row = this.row(slug);
+    try {
+      const overlay = answersSchema.parse(
+        YAML.parse(
+          readFileSync(
+            path.join(
+              this.profilesRoot,
+              row.id,
+              "employers",
+              employer,
+              "answers.yaml",
+            ),
+            "utf8",
+          ),
+        ),
+      ).answers;
+      const conflicts = Object.keys(overlay).filter((key) =>
+        Object.hasOwn(generic, key),
+      );
+      if (conflicts.length)
+        throw new Error(
+          `employer answers cannot override frozen generic authority: ${conflicts.join(", ")}`,
+        );
+      return { ...generic, ...overlay };
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        "code" in error &&
+        (error as NodeJS.ErrnoException).code === "ENOENT"
+      )
+        return generic;
+      throw error;
+    }
   }
   verifyVersion(slug: string, version: number) {
     const row = this.row(slug);
@@ -799,6 +946,7 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
     if (!readinessPurposes.includes(purpose))
       throw new Error("readiness purpose must be resume, scan, or apply");
     const profile = this.show(slug);
+    const currentAnswers = this.showVersion(slug, profile.version).answers;
     const acceptedAuthority = [
       ...new Set(
         profile.facts
@@ -821,7 +969,16 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
       (field) => !accepted.has(field),
     );
     const missingConfirmedAnswers = confirmedAnswerRequirements[purpose].filter(
-      (field) => !accepted.has(field),
+      (field) => {
+        const answer = currentAnswers[field];
+        if (answer && "value" in answer)
+          return (
+            answer.value === undefined ||
+            (typeof answer.value === "string" && !answer.value.trim()) ||
+            !answer.provenance.trim()
+          );
+        return !accepted.has(field);
+      },
     );
     const stagedUnverified = (
       this.db
