@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, stat, unlink, writeFile } from "node:fs/promises";
+import {
+  lstat,
+  mkdtemp,
+  readFile,
+  stat,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import test from "node:test";
@@ -329,10 +336,13 @@ async function setup() {
   const artifactPaths = { resume: resumePath, "cover-letter": coverPath };
   const store = await AttemptArtifactStore.open(root, {
     profileId: identity.profileId,
+    profileSlug: identity.profileSlug,
     profileVersion: identity.profileVersion,
     jobId: identity.jobId,
+    jobContentHash: identity.jobContentHash,
     evaluationId: identity.evaluationId,
     attemptId: identity.attemptId,
+    leaseId: identity.leaseId,
   });
   const created = await createPreSubmitReview({
     store,
@@ -438,6 +448,38 @@ test("missing, escaped, and replaced review or screenshot artifacts fail closed"
   }
 });
 
+test("handle-consistent tampered persisted review fails its canonical digest check", async () => {
+  const { store, created, artifactPaths } = await setup();
+  const persisted = JSON.parse(
+    await readFile(created.artifact.path, "utf8"),
+  ) as Record<string, unknown>;
+  persisted.unresolvedOptionalFields = ["tampered-field"];
+  const tamperedBytes = Buffer.from(`${JSON.stringify(persisted, null, 2)}\n`);
+  await unlink(created.artifact.path);
+  await writeFile(created.artifact.path, tamperedBytes, { mode: 0o600 });
+  const info = await lstat(created.artifact.path, { bigint: true });
+  let actions = 0;
+  const result = await authorizeAndActPreSubmitReview({
+    store,
+    artifact: {
+      path: created.artifact.path,
+      sha256: sha256(tamperedBytes),
+      device: info.dev,
+      inode: info.ino,
+      createdNanoseconds: info.birthtimeNs,
+    },
+    dependencies: dependencies({ artifactPaths }),
+    action: async () => {
+      actions += 1;
+    },
+  });
+  assert.deepEqual(result, {
+    status: "automation_blocked",
+    reason: "review_digest_invalid",
+  });
+  assert.equal(actions, 0);
+});
+
 test("screenshot byte drift changes its hash and blocks authorization", async () => {
   const { store, created, artifactPaths } = await setup();
   assert.equal(
@@ -467,10 +509,13 @@ test("store binding is authoritative over matching caller-supplied review identi
   await writeFile(coverPath, coverBytes);
   const store = await AttemptArtifactStore.open(root, {
     profileId: "actual-other-profile",
+    profileSlug: "actual-other-slug",
     profileVersion: 99,
     jobId: "actual-other-job",
+    jobContentHash: "b".repeat(64),
     evaluationId: 99,
     attemptId: "actual-other-attempt",
+    leaseId: "actual-other-lease",
   });
   const result = await createPreSubmitReview({
     store,
@@ -480,6 +525,41 @@ test("store binding is authoritative over matching caller-supplied review identi
     unresolvedOptionalFields: [],
   });
   assert.equal(result.status, "automation_blocked");
+});
+
+test("store authority rejects caller-observed profile slug, job hash, and lease mismatches", async () => {
+  for (const [field, value] of [
+    ["profileSlug", "authoritative-other-slug"],
+    ["jobContentHash", "b".repeat(64)],
+    ["leaseId", "authoritative-other-lease"],
+  ] as const) {
+    const root = await mkdtemp(
+      path.join(tmpdir(), `jobscan-review-authority-${field}-`),
+    );
+    const resumePath = path.join(root, "resume.pdf");
+    const coverPath = path.join(root, "cover.pdf");
+    await writeFile(resumePath, resumeBytes);
+    await writeFile(coverPath, coverBytes);
+    const store = await AttemptArtifactStore.open(root, {
+      profileId: identity.profileId,
+      profileSlug: identity.profileSlug,
+      profileVersion: identity.profileVersion,
+      jobId: identity.jobId,
+      jobContentHash: identity.jobContentHash,
+      evaluationId: identity.evaluationId,
+      attemptId: identity.attemptId,
+      leaseId: identity.leaseId,
+      [field]: value,
+    } as Parameters<typeof AttemptArtifactStore.open>[1]);
+    const result = await createPreSubmitReview({
+      store,
+      dependencies: dependencies({
+        artifactPaths: { resume: resumePath, "cover-letter": coverPath },
+      }),
+      unresolvedOptionalFields: [],
+    });
+    assert.equal(result.status, "automation_blocked", field);
+  }
 });
 
 test("live target mismatch blocks before a lying adapter can assert verification", async () => {
@@ -492,10 +572,13 @@ test("live target mismatch blocks before a lying adapter can assert verification
   await writeFile(coverPath, coverBytes);
   const store = await AttemptArtifactStore.open(root, {
     profileId: identity.profileId,
+    profileSlug: identity.profileSlug,
     profileVersion: identity.profileVersion,
     jobId: identity.jobId,
+    jobContentHash: identity.jobContentHash,
     evaluationId: identity.evaluationId,
     attemptId: identity.attemptId,
+    leaseId: identity.leaseId,
   });
   let adapterCalls = 0;
   const base = dependencies({
@@ -538,10 +621,13 @@ test("cancellation inside awaited adapter verification prevents every later oper
   );
   const store = await AttemptArtifactStore.open(root, {
     profileId: identity.profileId,
+    profileSlug: identity.profileSlug,
     profileVersion: identity.profileVersion,
     jobId: identity.jobId,
+    jobContentHash: identity.jobContentHash,
     evaluationId: identity.evaluationId,
     attemptId: identity.attemptId,
+    leaseId: identity.leaseId,
   });
   const controller = new AbortController();
   const operations: string[] = [];
@@ -588,10 +674,13 @@ test("cancellation after each nested await stops every later browser operation",
     await writeFile(coverPath, coverBytes);
     const store = await AttemptArtifactStore.open(root, {
       profileId: identity.profileId,
+      profileSlug: identity.profileSlug,
       profileVersion: identity.profileVersion,
       jobId: identity.jobId,
+      jobContentHash: identity.jobContentHash,
       evaluationId: identity.evaluationId,
       attemptId: identity.attemptId,
+      leaseId: identity.leaseId,
     });
     const controller = new AbortController();
     const operations: string[] = [];
@@ -654,4 +743,29 @@ test("all drift paths return before the compare-and-act callback can run", async
   });
   assert.equal(result.status, "automation_blocked");
   assert.equal(submits, 0);
+});
+
+test("reviewed screenshot replacement during awaited revalidation blocks at the action boundary", async () => {
+  const { store, created, artifactPaths } = await setup();
+  const base = dependencies({ artifactPaths });
+  let actions = 0;
+  const result = await authorizeAndActPreSubmitReview({
+    store,
+    artifact: created.artifact,
+    dependencies: {
+      ...base,
+      async observeActiveAttempt() {
+        const screenshotBytes = await readFile(created.screenshot.path);
+        await unlink(created.screenshot.path);
+        await writeFile(created.screenshot.path, screenshotBytes, { mode: 0o600 });
+        await Promise.resolve();
+        return base.observeActiveAttempt();
+      },
+    },
+    action: async () => {
+      actions += 1;
+    },
+  });
+  assert.equal(result.status, "automation_blocked");
+  assert.equal(actions, 0);
 });

@@ -206,10 +206,13 @@ function identityMatchesStore(
 ): boolean {
   return (
     identity.profileId === store.binding.profileId &&
+    identity.profileSlug === store.binding.profileSlug &&
     identity.profileVersion === store.binding.profileVersion &&
     identity.evaluationId === store.binding.evaluationId &&
     identity.jobId === store.binding.jobId &&
-    identity.attemptId === store.binding.attemptId
+    identity.jobContentHash === store.binding.jobContentHash &&
+    identity.attemptId === store.binding.attemptId &&
+    identity.leaseId === store.binding.leaseId
   );
 }
 
@@ -407,17 +410,22 @@ export async function authorizeAndActPreSubmitReview<T>(
   if (canonicalReviewDigest(review) !== reviewDigest)
     return blocked("review_digest_invalid");
 
+  const screenshotHandle: ReviewFileHandle = {
+    path: review.screenshot.path,
+    sha256: review.screenshot.sha256,
+    device: BigInt(review.screenshot.device),
+    inode: BigInt(review.screenshot.inode),
+    createdNanoseconds: BigInt(review.screenshot.createdNanoseconds),
+  };
+  const screenshotName = path.join(
+    "screenshots",
+    path.basename(review.screenshot.path),
+  );
   const screenshotBytes = await guarded(options.signal, () =>
     verifyHandle(
       options.store,
-      {
-        path: review.screenshot.path,
-        sha256: review.screenshot.sha256,
-        device: BigInt(review.screenshot.device),
-        inode: BigInt(review.screenshot.inode),
-        createdNanoseconds: BigInt(review.screenshot.createdNanoseconds),
-      },
-      path.join("screenshots", path.basename(review.screenshot.path)),
+      screenshotHandle,
+      screenshotName,
     ),
   );
   if (!screenshotBytes)
@@ -452,6 +460,20 @@ export async function authorizeAndActPreSubmitReview<T>(
   };
   const digest = canonicalReviewDigest(current);
   if (digest !== reviewDigest) return blocked("review_drift");
+  const actionBoundaryArtifacts = await guarded(options.signal, () =>
+    Promise.all([
+      verifyHandle(
+        options.store,
+        options.artifact,
+        "pre-submit-review.json",
+      ),
+      verifyHandle(options.store, screenshotHandle, screenshotName),
+    ]),
+  );
+  if (!actionBoundaryArtifacts || actionBoundaryArtifacts.some((item) => !item))
+    return isCancelled(options.signal)
+      ? { status: "cancelled" as const }
+      : blocked("review_artifact_invalid");
   if (isCancelled(options.signal)) return { status: "cancelled" as const };
   const action = await guarded(options.signal, async () => ({
     value: await options.action(),

@@ -19,10 +19,13 @@ const segment = z
 const bindingSchema = z
   .object({
     profileId: segment,
+    profileSlug: segment,
     profileVersion: z.number().int().positive(),
     jobId: segment,
+    jobContentHash: segment,
     evaluationId: z.number().int().positive(),
     attemptId: segment,
+    leaseId: segment,
   })
   .strict();
 

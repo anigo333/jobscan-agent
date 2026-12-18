@@ -8,10 +8,13 @@ import { writeBrowserScreenshot } from "../src/browser/artifacts.js";
 
 const binding = Object.freeze({
   profileId: "profile-synthetic",
+  profileSlug: "synthetic",
   profileVersion: 3,
   jobId: "job-synthetic",
+  jobContentHash: "a".repeat(64),
   evaluationId: 41,
   attemptId: "attempt-synthetic",
+  leaseId: "lease-synthetic",
 });
 
 async function home() {
