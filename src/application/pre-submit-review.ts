@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { lstat, readFile, realpath } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, open, realpath } from "node:fs/promises";
 import * as path from "node:path";
 import type {
   AtsAdapter,
@@ -57,7 +58,15 @@ export type PreSubmitReviewContent = Readonly<{
 }>;
 
 export type ReviewArtifact = UploadedArtifactAudit &
-  Readonly<{ filePath: string }>;
+  Readonly<{
+    filePath: string;
+    fileIdentity: Readonly<{
+      sha256: string;
+      device: string;
+      inode: string;
+      createdNanoseconds: string;
+    }>;
+  }>;
 
 export type PersistedPreSubmitReview = PreSubmitReviewContent &
   Readonly<{ reviewDigest: string }>;
@@ -147,19 +156,45 @@ async function guarded<T>(
 
 async function fileHandle(
   filePath: string,
-  bytes?: Buffer,
 ): Promise<ReviewFileHandle> {
-  const info = await lstat(filePath, { bigint: true });
-  if (!info.isFile() || info.isSymbolicLink())
-    throw new Error("review artifact is not a regular file");
-  const content = bytes ?? (await readFile(filePath));
-  return {
-    path: filePath,
-    sha256: sha256(content),
-    device: info.dev,
-    inode: info.ino,
-    createdNanoseconds: info.birthtimeNs,
-  };
+  return (await inspectFile(filePath)).handle;
+}
+
+async function inspectFile(
+  filePath: string,
+): Promise<Readonly<{ handle: ReviewFileHandle; bytes: Buffer }>> {
+  const file = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const info = await file.stat({ bigint: true });
+    if (!info.isFile())
+      throw new Error("review artifact is not a regular file");
+    const content = await file.readFile();
+    const finalInfo = await file.stat({ bigint: true });
+    const pathInfo = await lstat(filePath, { bigint: true });
+    if (
+      !pathInfo.isFile() ||
+      pathInfo.isSymbolicLink() ||
+      finalInfo.dev !== info.dev ||
+      finalInfo.ino !== info.ino ||
+      finalInfo.birthtimeNs !== info.birthtimeNs ||
+      pathInfo.dev !== info.dev ||
+      pathInfo.ino !== info.ino ||
+      pathInfo.birthtimeNs !== info.birthtimeNs
+    )
+      throw new Error("review artifact identity changed while reading");
+    return {
+      handle: {
+        path: filePath,
+        sha256: sha256(content),
+        device: info.dev,
+        inode: info.ino,
+        createdNanoseconds: info.birthtimeNs,
+      },
+      bytes: content,
+    };
+  } finally {
+    await file.close();
+  }
 }
 
 async function verifyHandle(
@@ -174,17 +209,45 @@ async function verifyHandle(
       (await realpath(artifact.path)) !== expected
     )
       return undefined;
-    const info = await lstat(artifact.path, { bigint: true });
+    const current = await inspectFile(artifact.path);
     if (
-      !info.isFile() ||
-      info.isSymbolicLink() ||
-      info.dev !== artifact.device ||
-      info.ino !== artifact.inode ||
-      info.birthtimeNs !== artifact.createdNanoseconds
+      current.handle.device !== artifact.device ||
+      current.handle.inode !== artifact.inode ||
+      current.handle.createdNanoseconds !== artifact.createdNanoseconds ||
+      current.handle.sha256 !== artifact.sha256
     )
       return undefined;
-    const bytes = await readFile(artifact.path);
-    return sha256(bytes) === artifact.sha256 ? bytes : undefined;
+    return current.bytes;
+  } catch {
+    return undefined;
+  }
+}
+
+function artifactHandle(artifact: ReviewArtifact): ReviewFileHandle {
+  return {
+    path: artifact.filePath,
+    sha256: artifact.fileIdentity.sha256,
+    device: BigInt(artifact.fileIdentity.device),
+    inode: BigInt(artifact.fileIdentity.inode),
+    createdNanoseconds: BigInt(artifact.fileIdentity.createdNanoseconds),
+  };
+}
+
+async function verifyArtifactHandle(
+  artifact: ReviewArtifact,
+): Promise<Buffer | undefined> {
+  try {
+    const handle = artifactHandle(artifact);
+    if ((await realpath(handle.path)) !== handle.path) return undefined;
+    const current = await inspectFile(handle.path);
+    if (
+      current.handle.device !== handle.device ||
+      current.handle.inode !== handle.inode ||
+      current.handle.createdNanoseconds !== handle.createdNanoseconds ||
+      current.handle.sha256 !== handle.sha256
+    )
+      return undefined;
+    return current.bytes;
   } catch {
     return undefined;
   }
@@ -279,10 +342,19 @@ async function observe(
     if (isCancelled(signal)) return "cancelled";
     const filePath = dependencies.artifactPaths[audit.role];
     if (!filePath) return "blocked";
-    const bytes = await guarded(signal, () => readFile(filePath));
-    if (!bytes) return isCancelled(signal) ? "cancelled" : "blocked";
-    if (sha256(bytes) !== audit.artifactHash) return "blocked";
-    artifacts.push({ ...audit, filePath });
+    const handle = await guarded(signal, () => fileHandle(filePath));
+    if (!handle) return isCancelled(signal) ? "cancelled" : "blocked";
+    if (handle.sha256 !== audit.artifactHash) return "blocked";
+    artifacts.push({
+      ...audit,
+      filePath,
+      fileIdentity: {
+        sha256: handle.sha256,
+        device: handle.device.toString(),
+        inode: handle.inode.toString(),
+        createdNanoseconds: handle.createdNanoseconds.toString(),
+      },
+    });
   }
 
   const validation = await guarded(signal, () => dependencies.validate(signal));
@@ -330,7 +402,7 @@ export async function createPreSubmitReview(
       ? { status: "cancelled" as const }
       : blocked("screenshot_write_failed");
   const screenshotHandle = await guarded(options.signal, () =>
-    fileHandle(screenshotPath, observed.screenshot.bytes),
+    fileHandle(screenshotPath),
   );
   if (!screenshotHandle)
     return isCancelled(options.signal)
@@ -468,6 +540,7 @@ export async function authorizeAndActPreSubmitReview<T>(
         "pre-submit-review.json",
       ),
       verifyHandle(options.store, screenshotHandle, screenshotName),
+      ...review.artifacts.map(verifyArtifactHandle),
     ]),
   );
   if (!actionBoundaryArtifacts || actionBoundaryArtifacts.some((item) => !item))

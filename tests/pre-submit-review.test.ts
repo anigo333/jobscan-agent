@@ -87,6 +87,12 @@ const artifacts = [
       profileVersion: identity.profileVersion,
     },
     locatorIdentity: "id:resume",
+    fileIdentity: {
+      sha256: sha256(resumeBytes),
+      device: "1",
+      inode: "2",
+      createdNanoseconds: "3",
+    },
   },
   {
     role: "cover-letter" as const,
@@ -101,6 +107,12 @@ const artifacts = [
       profileVersion: identity.profileVersion,
     },
     locatorIdentity: "id:cover",
+    fileIdentity: {
+      sha256: sha256(coverBytes),
+      device: "4",
+      inode: "5",
+      createdNanoseconds: "6",
+    },
   },
 ];
 const uploadAudit: readonly UploadedArtifactAudit[] = artifacts.map(
@@ -768,4 +780,32 @@ test("reviewed screenshot replacement during awaited revalidation blocks at the 
   });
   assert.equal(result.status, "automation_blocked");
   assert.equal(actions, 0);
+});
+
+test("reviewed upload replacement during later awaited validation blocks before action", async () => {
+  for (const role of ["resume", "cover-letter"] as const) {
+    const { store, created, artifactPaths } = await setup();
+    const base = dependencies({ artifactPaths });
+    let actions = 0;
+    const result = await authorizeAndActPreSubmitReview({
+      store,
+      artifact: created.artifact,
+      dependencies: {
+        ...base,
+        async validate(signal) {
+          const artifactPath = artifactPaths[role];
+          const bytes = await readFile(artifactPath);
+          await unlink(artifactPath);
+          await writeFile(artifactPath, bytes, { mode: 0o600 });
+          await Promise.resolve();
+          return base.validate(signal);
+        },
+      },
+      action: async () => {
+        actions += 1;
+      },
+    });
+    assert.equal(result.status, "automation_blocked", role);
+    assert.equal(actions, 0, role);
+  }
 });
