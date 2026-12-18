@@ -75,6 +75,8 @@ export interface BrowserTransport {
   navigate(url: string): Promise<void>;
   waitFor(selector: string): Promise<void>;
   fill(selector: string, value: string): Promise<void>;
+  select?(selector: string, value: string): Promise<void>;
+  check?(selector: string, checked: boolean): Promise<void>;
   read(selector: string): Promise<string | null>;
   upload(selector: string, filePath: string): Promise<void>;
   click?(selector: string): Promise<void>;
