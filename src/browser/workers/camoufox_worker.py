@@ -12,7 +12,7 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 ALLOWED_OPS = {
-    "open", "navigate", "wait", "discover", "fill", "select", "check",
+    "open", "navigate", "wait", "discover", "fill", "select", "select_listbox_option", "check",
     "read", "upload", "read_upload", "click", "snapshot", "observe",
     "screenshot", "challenge_state", "close", "cancel",
 }
@@ -103,7 +103,7 @@ def main() -> int:
             request = json.loads(raw)
             if not isinstance(request, dict) or set(request) - {
                 "id", "op", "attemptId", "url", "selector", "value", "checked",
-                "filePath", "name", "locator",
+                "filePath", "name", "locator", "label",
             }:
                 raise ValueError("invalid request shape")
             candidate_id = request.get("id")
@@ -150,6 +150,16 @@ def main() -> int:
                 emit(request_id, True)
             elif op == "select":
                 locate(page, request["selector"]).select_option(request["value"])
+
+            elif op == "select_listbox_option":
+                target = locate(page, request["selector"])
+                controls = target.get_attribute("aria-controls")
+                if not controls:
+                    raise RuntimeError("listbox control has no aria-controls")
+                options = page.locator(f'#{controls}').get_by_role("option", name=request["label"], exact=True)
+                if options.count() != 1:
+                    raise RuntimeError("listbox option is missing or ambiguous")
+                options.click()
                 emit(request_id, True)
             elif op == "check":
                 target = locate(page, request["selector"])
@@ -185,10 +195,15 @@ def main() -> int:
                         "required": element.get_attribute("required") is not None,
                         "visible": element.is_visible(), "disabled": element.is_disabled(),
                     }
+                    widget = element.evaluate("el => el.closest('[data-widget=\"react-select\"],.react-select') ? 'react-select' : 'native'")
+                    control["widget"] = widget
                     if kind in {"radio", "checkbox-group"}:
                         control["checked"] = element.is_checked()
                     if kind == "select":
                         control["options"] = element.locator("option").evaluate_all("els => els.slice(0,200).map(o => ({id:o.value || o.text, label:o.text, selected:o.selected}))")
+                    elif widget == "react-select" and element.get_attribute("aria-controls"):
+                        options_id = element.get_attribute("aria-controls")
+                        control["options"] = page.locator(f'#{options_id} [role="option"]').evaluate_all("els => els.slice(0,200).map(o => ({id:(o.textContent||'').trim(),label:(o.textContent||'').trim(),selected:o.getAttribute('aria-selected')==='true'})).filter(o => o.id)")
                     if kind == "file":
                         selected = element.evaluate("el => el.files && el.files[0] ? ({name:el.files[0].name,size:el.files[0].size}) : null")
                         if selected:

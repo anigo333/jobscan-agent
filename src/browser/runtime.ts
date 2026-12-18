@@ -76,6 +76,7 @@ export interface BrowserTransport {
   waitFor(selector: string): Promise<void>;
   fill(selector: string, value: string): Promise<void>;
   select?(selector: string, value: string): Promise<void>;
+  selectListboxOption?(selector: string, label: string): Promise<void>;
   check?(selector: string, checked: boolean): Promise<void>;
   read(selector: string): Promise<string | null>;
   upload(selector: string, filePath: string): Promise<void>;

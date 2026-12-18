@@ -91,6 +91,32 @@ async function discovered(transport: FormExecutionTransport, adapter: AtsAdapter
   return rediscover(prior, await discoverNormalizedControls(transport, adapter));
 }
 
+async function committedReadback(transport: FormExecutionTransport, adapter: AtsAdapter, field: ExecutableFieldPlan, prior: NormalizedControl) {
+  const committed = await discovered(transport, adapter, prior);
+  if (!committed.control) return { code: committed.code!, control: prior };
+  const control = committed.control;
+  if (control.disabled || !control.visible) return { code: "disabled_control" as const, control };
+  const value = field.resolution.status === "resolved" ? field.resolution.answer.value : undefined;
+  let matches = false;
+  if (control.kind === "radio") {
+    const option = groundedOption(control, value);
+    matches = Boolean(option && control.options?.find(({ id }) => id === option.id)?.selected);
+  } else if (control.kind === "checkbox-group" && control.groupId && control.options) {
+    const intended = new Set(value as readonly string[]);
+    matches = control.options.every((option) => option.selected === (intended.has(option.id) || intended.has(option.label)));
+  } else if (control.kind === "checkbox-group") matches = control.checked === value;
+  else if ((control.kind === "select" || control.widget === "react-select") && control.options) {
+    const option = groundedOption(control, value);
+    matches = Boolean(option && control.options.find(({ id }) => id === option.id)?.selected);
+  } else {
+    const target = selector(control.locator);
+    if (!target) return { code: "unsupported_browser_mechanic" as const, control };
+    try { matches = (await transport.read(target)) === String(value); }
+    catch { return { code: "stale_locator" as const, control }; }
+  }
+  return matches ? { control } : { code: "readback_mismatch" as const, control };
+}
+
 export async function executeGroundedFields(options: Readonly<{
   transport: FormExecutionTransport;
   adapter: AtsAdapter;
@@ -113,8 +139,8 @@ export async function executeGroundedFields(options: Readonly<{
           const option = groundedOption(control, value);
           const target = selector(control.locator);
           if (!option) return blocked("ungrounded_option", field, audit, control);
-          if (!target || !options.transport.select) return blocked("unsupported_browser_mechanic", field, audit, control);
-          await options.transport.select(target, option.id);
+          if (!target || !options.transport.selectListboxOption) return blocked("unsupported_browser_mechanic", field, audit, control);
+          await options.transport.selectListboxOption(target, option.label);
           action = "autocomplete-option";
         } else {
           const target = selector(control.locator);
@@ -162,29 +188,15 @@ export async function executeGroundedFields(options: Readonly<{
       return blocked("stale_locator", field, audit, control);
     }
     if (options.signal?.aborted) return { status: "cancelled", audit };
-    const committed = await discovered(options.transport, options.adapter, control);
-    if (!committed.control) return blocked(committed.code!, field, audit, control);
+    const committed = await committedReadback(options.transport, options.adapter, field, control);
+    if (committed.code) return blocked(committed.code, field, audit, committed.control);
     control = committed.control;
-    if (control.disabled || !control.visible) return blocked("disabled_control", field, audit, control);
-    let matches = false;
-    if (control.kind === "radio") {
-      const option = groundedOption(control, value);
-      matches = Boolean(option && control.options?.find(({ id }) => id === option.id)?.selected);
-    } else if (control.kind === "checkbox-group" && control.groupId && control.options) {
-      const intended = new Set(value as readonly string[]);
-      matches = control.options.every((option) => option.selected === (intended.has(option.id) || intended.has(option.label)));
-    } else if (control.kind === "checkbox-group") matches = control.checked === value;
-    else if ((control.kind === "select" || control.widget === "react-select") && control.options) {
-      const option = groundedOption(control, value);
-      matches = Boolean(option && control.options.find(({ id }) => id === option.id)?.selected);
-    } else {
-      const target = selector(control.locator);
-      if (!target) return blocked("unsupported_browser_mechanic", field, audit, control);
-      try { matches = (await options.transport.read(target)) === String(value); }
-      catch { return blocked("stale_locator", field, audit, control); }
-    }
-    if (!matches) return blocked("readback_mismatch", field, audit, control);
     audit.push({ answerKey: field.authorityKey, provenance: field.resolution.answer.provenance, evidenceIds: [...(field.evidenceIds ?? [])], action, result: "committed", locatorIdentity: locatorIdentity(control.locator) });
+  }
+  for (const field of options.fields) {
+    if (options.signal?.aborted) return { status: "cancelled", audit };
+    const committed = await committedReadback(options.transport, options.adapter, field, field.control);
+    if (committed.code) return blocked(committed.code, field, audit, committed.control);
   }
   return { status: "executed", audit };
 }

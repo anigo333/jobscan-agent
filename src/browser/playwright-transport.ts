@@ -23,6 +23,7 @@ import {
 export type PlaywrightTransport = Omit<BrowserTransport, "waitFor"> &
   Readonly<{
     select(selector: string, value: string): Promise<void>;
+    selectListboxOption(selector: string, label: string): Promise<void>;
     check(selector: string, checked: boolean): Promise<void>;
     waitFor(selector: string, signal?: AbortSignal): Promise<void>;
   }>;
@@ -211,6 +212,15 @@ export async function createPlaywrightTransport(
       active();
       await locatorFor(page, selector).selectOption(value);
     },
+    async selectListboxOption(selector, label) {
+      active();
+      const input = locatorFor(page, selector);
+      const controls = await input.getAttribute("aria-controls");
+      if (!controls) throw new Error("listbox control has no aria-controls");
+      const options = page.locator(attributeSelector("id", controls)).getByRole("option", { name: label, exact: true });
+      if (await options.count() !== 1) throw new Error("listbox option is missing or ambiguous");
+      await options.click();
+    },
     async check(selector, checked) {
       active();
       const locator = locatorFor(page, selector);
@@ -352,7 +362,18 @@ export async function createPlaywrightTransport(
                         selected: option.selected,
                       })),
                     }
-                  : {}),
+                  : element.closest('[data-widget="react-select"],.react-select') && input.getAttribute("aria-controls")
+                    ? {
+                        options: [...(document.getElementById(input.getAttribute("aria-controls")!)?.querySelectorAll('[role="option"]') ?? [])]
+                          .slice(0, 200)
+                          .map((option) => ({
+                            id: option.textContent?.trim() || "",
+                            label: option.textContent?.trim() || "",
+                            selected: option.getAttribute("aria-selected") === "true",
+                          }))
+                          .filter((option) => option.id),
+                      }
+                    : {}),
               } as PageControlObservation;
             }),
           );

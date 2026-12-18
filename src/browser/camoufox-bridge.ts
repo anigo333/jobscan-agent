@@ -238,6 +238,9 @@ export class CamofoxBridgeTransport implements BrowserTransport {
   async select(selector: string, value: string) {
     await this.#empty("select", { selector, value });
   }
+  async selectListboxOption(selector: string, label: string) {
+    await this.#empty("select_listbox_option", { selector, label });
+  }
   async check(selector: string, checked: boolean) {
     await this.#empty("check", { selector, checked });
   }

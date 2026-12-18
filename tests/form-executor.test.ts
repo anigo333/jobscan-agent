@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createServer, type Server } from "node:http";
 import test from "node:test";
 import type { AtsAdapter, NormalizedControl } from "../src/application/adapters/types.js";
 import { greenhouseAdapter } from "../src/application/adapters/greenhouse.js";
@@ -7,7 +8,9 @@ import {
   type ExecutableFieldPlan,
   type FormExecutionTransport,
 } from "../src/application/forms/form-executor.js";
+import { discoverNormalizedControls } from "../src/application/forms/discovery.js";
 import { normalizeGenericControls } from "../src/browser/controls.js";
+import { createPlaywrightTransport } from "../src/browser/playwright-transport.js";
 import type { PageSnapshot } from "../src/browser/runtime.js";
 import type { PageControlObservation } from "../src/browser/transport-protocol.js";
 
@@ -98,6 +101,15 @@ class SyntheticTransport implements FormExecutionTransport {
     if (!control) throw new Error("synthetic stale selector");
     control.options = control.options?.map((option) => ({ ...option, selected: option.id === value }));
     this.committed.set(control.locator.value, value);
+    this.afterAction?.(this);
+  }
+
+  async selectListboxOption(selector: string, label: string) {
+    this.actions.push(`select-listbox:${selector}`);
+    const control = this.#bySelector(selector);
+    if (!control) throw new Error("synthetic stale selector");
+    control.options = control.options?.map((option) => ({ ...option, selected: option.label === label }));
+    this.committed.set(control.locator.value, label);
     this.afterAction?.(this);
   }
 
@@ -233,6 +245,23 @@ test("rerendered controls are rediscovered before committed readback", async () 
   assert.equal(result.audit[0]?.locatorIdentity, "id:new-name");
 });
 
+test("a later reactive mutation cannot invalidate an earlier required field", async () => {
+  const raw = [observed("first", "First", "text"), observed("second", "Second", "text")];
+  const transport = new SyntheticTransport(raw);
+  transport.afterAction = (current) => {
+    if (current.committed.has("second")) {
+      current.committed.set("first", "");
+      current.afterAction = undefined;
+    }
+  };
+  const { result } = await execute(raw, ["one", "two"], { transport });
+  assert.equal(result.status, "blocked", JSON.stringify(result));
+  if (result.status === "blocked") {
+    assert.equal(result.code, "readback_mismatch");
+    assert.equal(result.answerKey, "application.first");
+  }
+});
+
 for (const [name, code] of [["disabled controls", "disabled_control"], ["stale locators", "stale_locator"], ["ambiguous rediscovery", "ambiguous_rediscovery"]] as const) {
   test(`${name} fail closed with typed non-success`, async () => {
     const raw = observed("name", "Full name", "text");
@@ -305,4 +334,56 @@ test("one failed field cannot produce a successful execution or later actions", 
   const { result } = await execute(raw, ["one", "two"], { transport });
   assert.equal(result.status, "blocked");
   assert.deepEqual(transport.actions, ['fill:[id="first"]']);
+});
+
+async function reactFixture(): Promise<{ server: Server; origin: string }> {
+  const server = createServer((request, response) => {
+    response.writeHead(200, { "content-type": "text/html" });
+    response.end(`<!doctype html><form>
+      <div class="field react-select" data-widget="react-select"><label for="location">Location</label><input id="location" role="combobox" aria-controls="location-options" required></div>
+      <div id="location-options" role="listbox"><div role="option">Seattle</div>${request.url === "/ambiguous" ? '<div role="option">Seattle</div>' : ""}<div role="option">Portland</div></div>
+      <script>
+        for (const option of document.querySelectorAll('[role=option]')) option.addEventListener('click', () => {
+          document.querySelector('#location').value = option.textContent;
+          for (const candidate of document.querySelectorAll('[role=option]')) candidate.setAttribute('aria-selected', String(candidate === option));
+        });
+      </script>
+    </form>`);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("fixture server did not bind");
+  return { server, origin: `http://127.0.0.1:${address.port}` };
+}
+
+test("production Playwright grounds and commits React listbox options", async () => {
+  const fixture = await reactFixture();
+  const transport = await createPlaywrightTransport({ headless: true });
+  try {
+    await transport.navigate(fixture.origin);
+    const [control] = await discoverNormalizedControls(transport, providerNeutralAdapter);
+    assert.ok(control);
+    const result = await executeGroundedFields({ transport, adapter: providerNeutralAdapter, fields: [plan(control, "Seattle")] });
+    assert.equal(result.status, "executed", JSON.stringify(result));
+    assert.equal(result.audit[0]?.action, "autocomplete-option");
+    assert.equal(await transport.read('[id="location"]'), "Seattle");
+
+    await transport.navigate(fixture.origin);
+    const [unknownControl] = await discoverNormalizedControls(transport, providerNeutralAdapter);
+    assert.ok(unknownControl);
+    const unknown = await executeGroundedFields({ transport, adapter: providerNeutralAdapter, fields: [plan(unknownControl, "Unknown")] });
+    assert.equal(unknown.status, "blocked", JSON.stringify(unknown));
+    if (unknown.status === "blocked") assert.equal(unknown.code, "ungrounded_option");
+    assert.equal(await transport.read('[id="location"]'), "");
+
+    await transport.navigate(`${fixture.origin}/ambiguous`);
+    const [ambiguousControl] = await discoverNormalizedControls(transport, providerNeutralAdapter);
+    assert.ok(ambiguousControl);
+    const ambiguous = await executeGroundedFields({ transport, adapter: providerNeutralAdapter, fields: [plan(ambiguousControl, "Seattle")] });
+    assert.equal(ambiguous.status, "blocked", JSON.stringify(ambiguous));
+    if (ambiguous.status === "blocked") assert.equal(ambiguous.code, "ungrounded_option");
+  } finally {
+    await transport.close();
+    await new Promise<void>((resolve, reject) => fixture.server.close((error) => error ? reject(error) : resolve()));
+  }
 });
