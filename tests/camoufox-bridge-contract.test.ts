@@ -1,5 +1,11 @@
 import assert from "node:assert/strict";
-import { chmod, copyFile, mkdtemp, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  copyFile,
+  mkdir,
+  mkdtemp,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import test from "node:test";
@@ -163,4 +169,55 @@ test("packaged Camoufox worker reports unavailable explicitly through the TypeSc
   }
   assert.ok(error instanceof CamofoxBridgeError);
   assert.match(error.message, /camoufox.*unavailable/i);
+});
+
+test("packaged Camoufox worker returns one correlated response for every successful native select", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "jobscan-camofox-select-"));
+  const moduleRoot = path.join(root, "modules");
+  const packageRoot = path.join(moduleRoot, "camoufox");
+  await mkdir(packageRoot, { recursive: true });
+  await writeFile(path.join(packageRoot, "__init__.py"), "");
+  await writeFile(
+    path.join(packageRoot, "sync_api.py"),
+    `class Locator:
+    def select_option(self, value):
+        return None
+
+class Page:
+    def on(self, event, callback):
+        return None
+    def locator(self, selector):
+        return Locator()
+
+class Browser:
+    def new_page(self):
+        return Page()
+
+class Camoufox:
+    def __init__(self, **kwargs):
+        pass
+    def __enter__(self):
+        return Browser()
+    def __exit__(self, exc_type, exc, traceback):
+        return None
+`,
+  );
+  const launcher = path.join(root, "worker.py");
+  await writeFile(
+    launcher,
+    `import runpy, sys
+sys.path.insert(0, ${JSON.stringify(moduleRoot)})
+runpy.run_path(${JSON.stringify(packagedWorker)}, run_name="__main__")
+`,
+  );
+
+  const transport = await CamofoxBridgeTransport.open({
+    command: "python3",
+    workerPath: launcher,
+    attemptId: "native-select-response",
+    timeoutMs: 500,
+  });
+  await transport.select("#country", "ca");
+  await transport.select("#country", "us");
+  await transport.close();
 });

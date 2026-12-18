@@ -150,7 +150,7 @@ def main() -> int:
                 emit(request_id, True)
             elif op == "select":
                 locate(page, request["selector"]).select_option(request["value"])
-
+                emit(request_id, True)
             elif op == "select_listbox_option":
                 target = locate(page, request["selector"])
                 controls = target.get_attribute("aria-controls")
