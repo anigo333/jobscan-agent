@@ -1438,6 +1438,73 @@ DROP TABLE applications_v01;`);
       throw error;
     }
   }
+  reserveChallengeRecovery(input: {
+    applicationId: number; attemptId: string; leaseId: string; worker: string;
+    kind: "reset" | "verification_code"; now?: Date;
+  }) {
+    const now = input.now ?? new Date();
+    const column = input.kind === "reset" ? "reset_recoveries" : "verification_code_recoveries";
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.assertLiveChallengeAuthority({ ...input, permittedStatuses: ["applying"], now });
+      const progress = this.db.prepare(
+        `SELECT ${column} AS recoveries FROM application_challenge_progress WHERE application_id=? AND attempt_id=?`,
+      ).get(input.applicationId, input.attemptId) as { recoveries: number } | undefined;
+      let reserved = false;
+      if (!progress) {
+        reserved = this.db.prepare(
+          `INSERT INTO application_challenge_progress(attempt_id,application_id,reset_recoveries,verification_code_recoveries,updated_at) VALUES(?,?,${input.kind === "reset" ? -1 : 0},${input.kind === "verification_code" ? -1 : 0},?) ON CONFLICT(attempt_id) DO NOTHING`,
+        ).run(input.attemptId, input.applicationId, this.now(now)).changes === 1;
+      } else if (progress.recoveries === 0) {
+        reserved = this.db.prepare(
+          `UPDATE application_challenge_progress SET ${column}=-1 WHERE application_id=? AND attempt_id=? AND ${column}=0`,
+        ).run(input.applicationId, input.attemptId).changes === 1;
+      }
+      this.db.exec("COMMIT");
+      return reserved;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+  finalizeChallengeRecovery(input: {
+    applicationId: number; attemptId: string; leaseId: string; worker: string;
+    kind: "reset" | "verification_code"; now?: Date;
+  }) {
+    const now = input.now ?? new Date();
+    const column = input.kind === "reset" ? "reset_recoveries" : "verification_code_recoveries";
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.assertLiveChallengeAuthority({ ...input, permittedStatuses: ["applying"], now });
+      const finalized = this.db.prepare(
+        `UPDATE application_challenge_progress SET ${column}=1,updated_at=? WHERE application_id=? AND attempt_id=? AND ${column}=-1`,
+      ).run(this.now(now), input.applicationId, input.attemptId).changes === 1;
+      this.db.exec("COMMIT");
+      return finalized;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+  releaseChallengeRecovery(input: {
+    applicationId: number; attemptId: string;
+    kind: "reset" | "verification_code"; now?: Date;
+  }) {
+    const column = input.kind === "reset" ? "reset_recoveries" : "verification_code_recoveries";
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db.prepare(
+        `UPDATE application_challenge_progress SET ${column}=0 WHERE application_id=? AND attempt_id=? AND ${column}=-1`,
+      ).run(input.applicationId, input.attemptId);
+      this.db.prepare(
+        "DELETE FROM application_challenge_progress WHERE application_id=? AND attempt_id=? AND reset_recoveries=0 AND verification_code_recoveries=0",
+      ).run(input.applicationId, input.attemptId);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
   listQueued(limit = 100) {
     return this.db
       .prepare(

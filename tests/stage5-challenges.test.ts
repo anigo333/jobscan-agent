@@ -491,10 +491,122 @@ test("decide rechecks authority after every nested await", async () => {
     }), /lease expired/i);
     assert.equal(providerCalls, boundary === "adapter" ? 0 : 1);
     assert.equal(consumerCalls, boundary === "consumer" ? 1 : 0);
-    assert.equal(recoveryCalls, boundary === "consumer" ? 1 : 0);
+    assert.equal(recoveryCalls, 0);
     assert.equal(store.getChallengeHandoff(claim.applicationId), undefined);
     store.close();
   }
+});
+
+for (const recovery of ["reset", "verification_code"] as const) {
+  for (const dimension of ["attempt", "lease", "worker", "status", "expiry", "session"] as const) {
+    test(`${recovery} recovery leaves its durable budget unchanged when ${dimension} authority changes during the external await`, async () => {
+      const { store, claim } = await claimedStore();
+      const mutable = {
+        sessionHandle: "race-session",
+      };
+      assert.equal(store.consumeChallengeRecovery({
+        ...claim,
+        kind: recovery === "reset" ? "verification_code" : "reset",
+      }), true);
+      store.raw().prepare(
+        "UPDATE application_challenge_progress SET updated_at='2000-01-01T00:00:00.000Z' WHERE application_id=? AND attempt_id=?",
+      ).run(claim.applicationId, claim.attemptId);
+      const progress = () => store.raw().prepare(
+        "SELECT attempt_id,application_id,reset_recoveries,verification_code_recoveries,updated_at FROM application_challenge_progress ORDER BY attempt_id",
+      ).all();
+      const before = progress();
+      const mutateAuthority = () => {
+        switch (dimension) {
+          case "attempt":
+            store.raw().prepare("UPDATE applications SET attempt_id='00000000-0000-4000-8000-000000000005' WHERE id=?").run(claim.applicationId);
+            break;
+          case "lease":
+            store.raw().prepare("UPDATE applications SET lease_id='replacement-lease' WHERE id=?").run(claim.applicationId);
+            break;
+          case "worker":
+            store.raw().prepare("UPDATE applications SET worker='replacement-worker' WHERE id=?").run(claim.applicationId);
+            break;
+          case "status":
+            store.raw().prepare("UPDATE applications SET status='failed_retryable' WHERE id=?").run(claim.applicationId);
+            store.raw().prepare("UPDATE application_attempts SET status='failed_retryable' WHERE attempt_id=?").run(claim.attemptId);
+            break;
+          case "expiry":
+            store.raw().prepare("UPDATE applications SET lease_until='2000-01-01T00:00:00.000Z' WHERE id=?").run(claim.applicationId);
+            store.raw().prepare("UPDATE application_attempts SET lease_until='2000-01-01T00:00:00.000Z' WHERE attempt_id=?").run(claim.attemptId);
+            break;
+          case "session":
+            mutable.sessionHandle = "replacement-session";
+            break;
+        }
+      };
+      let revalidations = 0;
+      const engine = new ChallengeEngine(store, {
+        maxRediscoveryAttempts: 1,
+        verificationCodeProvider: {
+          async waitForCode() {
+            return { status: "received", code: "synthetic-race-code" };
+          },
+        },
+      });
+      await assert.rejects(() => engine.decide({
+        authority: claim,
+        adapter: greenhouseAdapter,
+        get sessionHandle() { return mutable.sessionHandle; },
+        screenshotPath: "screenshots/race.png",
+        completedControls: [],
+        expiresAt: new Date(Date.now() + 120_000).toISOString(),
+        observation: recovery === "reset"
+          ? { ...base, formReset: true, textSignals: ["CAPTCHA solved"] }
+          : { ...base, tokenPresent: true, textSignals: ["verification code"] },
+        signal: new AbortController().signal,
+        rediscover: async () => { mutateAuthority(); },
+        revalidate: async () => { revalidations += 1; return true; },
+        consumeVerificationCode: async () => { mutateAuthority(); },
+      }), /authority|expired/i);
+      assert.equal(revalidations, 0);
+      assert.deepEqual(progress(), before);
+      store.close();
+    });
+  }
+}
+
+test("an in-flight recovery reservation prevents a concurrent external action", async () => {
+  const { store, claim } = await claimedStore();
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let rediscoveries = 0;
+  const engine = new ChallengeEngine(store, {
+    maxRediscoveryAttempts: 1,
+    verificationCodeProvider: new NoneVerificationCodeProvider(),
+  });
+  const common = {
+    authority: claim,
+    adapter: greenhouseAdapter,
+    sessionHandle: "concurrent-session",
+    screenshotPath: "screenshots/concurrent.png",
+    completedControls: [] as string[],
+    expiresAt: new Date(Date.now() + 120_000).toISOString(),
+    observation: { ...base, formReset: true, textSignals: ["CAPTCHA solved"] },
+    signal: new AbortController().signal,
+    revalidate: async () => true,
+  };
+  const first = engine.decide({
+    ...common,
+    rediscover: async () => {
+      rediscoveries += 1;
+      started.resolve();
+      await release.promise;
+    },
+  });
+  await started.promise;
+  assert.deepEqual(await engine.decide({
+    ...common,
+    rediscover: async () => { rediscoveries += 1; },
+  }), { status: "automation_blocked", reason: "challenge reset recovery exhausted" });
+  assert.equal(rediscoveries, 1);
+  release.resolve();
+  assert.deepEqual(await first, { status: "challenge_retry", rediscover: true, revalidate: true });
+  store.close();
 });
 
 test("resume rejects expired or session-mutated authority before or between callbacks", async () => {

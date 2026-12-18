@@ -123,10 +123,14 @@ export class ChallengeEngine {
     revalidate?: () => Promise<boolean>;
   }>): Promise<ChallengeDecision> {
     if (cancelled(input.signal)) return { status: "cancelled" };
-    const assertAuthority = () => this.store.assertLiveChallengeAuthority({
-      ...input.authority,
-      permittedStatuses: ["applying"],
-    });
+    const sessionHandle = input.sessionHandle;
+    const assertAuthority = () => {
+      if (input.sessionHandle !== sessionHandle) throw new Error("session authority mismatch");
+      this.store.assertLiveChallengeAuthority({
+        ...input.authority,
+        permittedStatuses: ["applying"],
+      });
+    };
     assertAuthority();
     const challenge = await input.adapter.classifyChallenge(input.observation);
     if (cancelled(input.signal)) return { status: "cancelled" };
@@ -155,19 +159,31 @@ export class ChallengeEngine {
     if (input.observation.formReset) {
       if (!input.rediscover || !input.revalidate)
         throw new Error("rediscovery and revalidation callbacks are required");
-      if (!this.store.consumeChallengeRecovery({
+      if (!this.store.reserveChallengeRecovery({
         ...input.authority,
         kind: "reset",
       }))
         return { status: "automation_blocked", reason: "challenge reset recovery exhausted" };
-      await input.rediscover();
-      if (cancelled(input.signal)) return { status: "cancelled" };
-      assertAuthority();
-      const valid = await input.revalidate();
-      if (cancelled(input.signal)) return { status: "cancelled" };
-      assertAuthority();
-      if (!valid) return { status: "automation_blocked", reason: "challenge reset revalidation failed" };
-      return { status: "challenge_retry", rediscover: true, revalidate: true };
+      let finalized = false;
+      try {
+        await input.rediscover();
+        if (cancelled(input.signal)) return { status: "cancelled" };
+        assertAuthority();
+        const valid = await input.revalidate();
+        if (cancelled(input.signal)) return { status: "cancelled" };
+        assertAuthority();
+        if (!valid) return { status: "automation_blocked", reason: "challenge reset revalidation failed" };
+        finalized = this.store.finalizeChallengeRecovery({
+          ...input.authority,
+          kind: "reset",
+        });
+        if (!finalized)
+          return { status: "automation_blocked", reason: "challenge reset recovery exhausted" };
+        return { status: "challenge_retry", rediscover: true, revalidate: true };
+      } finally {
+        if (!finalized)
+          this.store.releaseChallengeRecovery({ ...input.authority, kind: "reset" });
+      }
     }
 
     if (challenge.kind === "verification_code" && input.observation.tokenPresent) {
@@ -181,15 +197,27 @@ export class ChallengeEngine {
       if (cancelled(input.signal)) return { status: "cancelled" };
       assertAuthority();
       if (provider.status === "received" && input.consumeVerificationCode) {
-        if (!this.store.consumeChallengeRecovery({
+        if (!this.store.reserveChallengeRecovery({
           ...input.authority,
           kind: "verification_code",
         }))
           return { status: "automation_blocked", reason: "verification code recovery exhausted" };
-        await input.consumeVerificationCode(provider.code);
-        if (cancelled(input.signal)) return { status: "cancelled" };
-        assertAuthority();
-        return { status: "challenge_retry", rediscover: true, revalidate: true };
+        let finalized = false;
+        try {
+          await input.consumeVerificationCode(provider.code);
+          if (cancelled(input.signal)) return { status: "cancelled" };
+          assertAuthority();
+          finalized = this.store.finalizeChallengeRecovery({
+            ...input.authority,
+            kind: "verification_code",
+          });
+          if (!finalized)
+            return { status: "automation_blocked", reason: "verification code recovery exhausted" };
+          return { status: "challenge_retry", rediscover: true, revalidate: true };
+        } finally {
+          if (!finalized)
+            this.store.releaseChallengeRecovery({ ...input.authority, kind: "verification_code" });
+        }
       }
       return this.#handoff({ ...input, kind: "verification_code", url: input.observation.url });
     }
