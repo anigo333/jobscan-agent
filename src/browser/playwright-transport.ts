@@ -391,10 +391,14 @@ export async function createPlaywrightTransport(
     async observePage(): Promise<PageObservation> {
       active();
       const validationErrors = await page
-        .locator(":invalid")
+        .locator(':invalid,[role="alert"],[aria-live="assertive"],[data-validation-error]')
         .evaluateAll((elements) =>
           elements
-            .map((element) => (element as HTMLInputElement).validationMessage)
+            .map((element) =>
+              (element as HTMLInputElement).validationMessage ||
+              element.textContent?.trim() ||
+              "",
+            )
             .filter(Boolean),
         );
       const uploadedFiles = await page

@@ -23,7 +23,7 @@ export type RedactedAnswerAudit = Readonly<{
 }>;
 type BlockCode = "unresolved_answer" | "disabled_control" | "stale_locator" | "ambiguous_rediscovery" | "readback_mismatch" | "unsupported_required_control" | "unsupported_browser_mechanic" | "ungrounded_option";
 export type FormExecutionResult =
-  | Readonly<{ status: "executed"; audit: readonly RedactedAnswerAudit[] }>
+  | Readonly<{ status: "executed"; audit: readonly RedactedAnswerAudit[]; revalidate(): Promise<FormExecutionResult> }>
   | Readonly<{ status: "blocked"; code: BlockCode; audit: readonly RedactedAnswerAudit[]; answerKey: string; provenance?: string; evidenceIds: readonly string[]; locatorIdentity: string }>
   | Readonly<{ status: "cancelled"; audit: readonly RedactedAnswerAudit[] }>;
 
@@ -193,10 +193,14 @@ export async function executeGroundedFields(options: Readonly<{
     control = committed.control;
     audit.push({ answerKey: field.authorityKey, provenance: field.resolution.answer.provenance, evidenceIds: [...(field.evidenceIds ?? [])], action, result: "committed", locatorIdentity: locatorIdentity(control.locator) });
   }
-  for (const field of options.fields) {
-    if (options.signal?.aborted) return { status: "cancelled", audit };
-    const committed = await committedReadback(options.transport, options.adapter, field, field.control);
-    if (committed.code) return blocked(committed.code, field, audit, committed.control);
-  }
-  return { status: "executed", audit };
+  const revalidate = async (): Promise<FormExecutionResult> => {
+    for (const field of options.fields) {
+      if (options.signal?.aborted) return { status: "cancelled", audit };
+      const committed = await committedReadback(options.transport, options.adapter, field, field.control);
+      if (options.signal?.aborted) return { status: "cancelled", audit };
+      if (committed.code) return blocked(committed.code, field, audit, committed.control);
+    }
+    return { status: "executed", audit, revalidate };
+  };
+  return revalidate();
 }
