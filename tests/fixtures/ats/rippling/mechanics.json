@@ -1,0 +1,27 @@
+{
+  "detection": {
+    "url": "https://ats.rippling.example.test/example/jobs/RIP-606",
+    "dom": {
+      "frameUrls": [],
+      "markers": ["data-ats=rippling", "rippling-application"]
+    }
+  },
+  "applicationUrl": "https://ats.rippling.example.test/example/jobs/RIP-606",
+  "expected": {
+    "company": "Example Systems",
+    "title": "Synthetic Platform Lead",
+    "requisition": "RIP-606",
+    "canonicalUrl": "https://ats.rippling.example.test/example/jobs/RIP-606"
+  },
+  "control": {
+    "kind": "radio",
+    "locator": { "strategy": "name", "value": "sms-updates" },
+    "label": "No",
+    "required": true,
+    "visible": true,
+    "disabled": false,
+    "groupName": "sms-updates",
+    "groupLabel": "SMS updates"
+  },
+  "expectedTier": "fixture-tested"
+}

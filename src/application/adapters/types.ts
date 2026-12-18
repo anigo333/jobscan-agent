@@ -86,9 +86,18 @@ export type TargetCheck =
 
 export type NormalizedControl = PageControlObservation &
   Readonly<{
-    semantic?: "phone" | "privacy" | "consent" | "resume" | "cover-letter" | "captcha";
+    semantic?:
+      | "phone"
+      | "privacy"
+      | "consent"
+      | "communication"
+      | "resume"
+      | "cover-letter"
+      | "captcha"
+      | "submit";
     widget?: "native" | "react-select";
     groupId?: string;
+    optionScope?: "aria-controls";
   }>;
 
 export type PageClassificationObservation = Readonly<{

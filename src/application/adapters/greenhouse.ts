@@ -10,7 +10,9 @@ function greenhouseHost(url: string) {
 }
 
 function boundedEvidence(input: DetectionInput) {
-  const providerUrls = [input.url, ...input.dom.frameUrls].filter(greenhouseHost);
+  const providerUrls = [input.url, ...input.dom.frameUrls].filter(
+    greenhouseHost,
+  );
   const markers = input.dom.markers.filter((marker) =>
     /greenhouse|form#application/i.test(marker),
   );
@@ -31,6 +33,9 @@ export const greenhouseAdapter: AtsAdapter = {
       "control-discovery-browser-exercised",
     ],
     missingGates: [
+      "stage4-field-execution",
+      "stage4-upload-readback",
+      "stage4-required-field-validation",
       "live-receipt-canary",
       "authoritative-reconciliation",
       "restart-deduplication-canary",
@@ -54,7 +59,9 @@ export const greenhouseAdapter: AtsAdapter = {
       confidence: matched ? "url-and-dom" : "none",
       evidence: matched
         ? [
-            providerUrls[0] === input.url ? "greenhouse-url" : "greenhouse-frame",
+            providerUrls[0] === input.url
+              ? "greenhouse-url"
+              : "greenhouse-frame",
             "bounded-dom-marker",
           ]
         : [],
@@ -63,7 +70,10 @@ export const greenhouseAdapter: AtsAdapter = {
   async locateApplication(input) {
     const detection = await this.detect(input);
     if (!detection.matched)
-      return { status: "unsupported", reason: "Greenhouse surface was not verified" };
+      return {
+        status: "unsupported",
+        reason: "Greenhouse surface was not verified",
+      };
     const embedded = input.dom.frameUrls.find(greenhouseHost);
     const surfaceUrl = embedded ?? input.url;
     return {
@@ -77,9 +87,15 @@ export const greenhouseAdapter: AtsAdapter = {
     if (!observation.active)
       return { status: "inactive", reason: "job is archived or closed" };
     if (!observation.formPresent)
-      return { status: "missing-apply-control", reason: "application form is absent" };
+      return {
+        status: "missing-apply-control",
+        reason: "application form is absent",
+      };
     if (!observation.applyControlPresent)
-      return { status: "missing-apply-control", reason: "Apply control is absent" };
+      return {
+        status: "missing-apply-control",
+        reason: "Apply control is absent",
+      };
     if (observation.company !== expected.company)
       return { status: "mismatch", reason: "company identity mismatch" };
     if (observation.title !== expected.title)
@@ -108,7 +124,11 @@ export const greenhouseAdapter: AtsAdapter = {
   async normalizeControls(controls) {
     return controls.map((control) => {
       const searchable = `${control.label ?? ""} ${control.placeholder ?? ""} ${control.inputType ?? ""}`;
-      if (/g-recaptcha-response|recaptcha/i.test(`${control.locator.value} ${searchable}`))
+      if (
+        /g-recaptcha-response|recaptcha/i.test(
+          `${control.locator.value} ${searchable}`,
+        )
+      )
         return { ...control, semantic: "captcha" as const };
       if (control.kind === "file" && /cover.?letter/i.test(searchable))
         return { ...control, semantic: "cover-letter" as const };
@@ -118,7 +138,10 @@ export const greenhouseAdapter: AtsAdapter = {
         return { ...control, semantic: "phone" as const };
       if (control.kind === "select" && /privacy/i.test(searchable))
         return { ...control, semantic: "privacy" as const };
-      if (control.kind === "checkbox-group" && /consent|agree|acknowledge/i.test(searchable))
+      if (
+        control.kind === "checkbox-group" &&
+        /consent|agree|acknowledge/i.test(searchable)
+      )
         return { ...control, semantic: "consent" as const };
       return control;
     });
@@ -132,7 +155,10 @@ export const greenhouseAdapter: AtsAdapter = {
   },
   async classifySubmission(observation) {
     if (!observation.submitClicked) return { kind: "not-submitted" };
-    return { kind: "uncertain", reason: "authoritative receipt not yet validated" };
+    return {
+      kind: "uncertain",
+      reason: "authoritative receipt not yet validated",
+    };
   },
   async observeReceipt() {
     return undefined;
