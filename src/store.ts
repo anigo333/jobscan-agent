@@ -75,9 +75,11 @@ export class Store {
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
 CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,provider TEXT NOT NULL,source_key TEXT NOT NULL,title TEXT NOT NULL,company TEXT NOT NULL,canonical_url TEXT NOT NULL,requisition TEXT,description TEXT NOT NULL,locations_json TEXT NOT NULL,posted_at TEXT,compensation_json TEXT,active INTEGER NOT NULL DEFAULT 1,first_seen TEXT NOT NULL,last_seen TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS evaluations(id INTEGER PRIMARY KEY,job_id TEXT NOT NULL,profile_id TEXT NOT NULL,profile_version INTEGER NOT NULL,criteria_version TEXT NOT NULL,job_content_hash TEXT NOT NULL,job_snapshot_json TEXT NOT NULL,decision TEXT NOT NULL,reasons_json TEXT NOT NULL,created_at TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS applications(id INTEGER PRIMARY KEY,job_id TEXT NOT NULL,evaluation_id INTEGER,profile_id TEXT NOT NULL,profile_version INTEGER NOT NULL,status TEXT NOT NULL,worker TEXT,lease_until TEXT,attempt_id TEXT,attempts INTEGER NOT NULL DEFAULT 0,evidence_path TEXT,reason TEXT,override_reason TEXT,updated_at TEXT NOT NULL,submitted_at TEXT);
-CREATE TABLE IF NOT EXISTS application_attempts(attempt_id TEXT PRIMARY KEY,application_id INTEGER NOT NULL,job_id TEXT NOT NULL,applicant_id TEXT NOT NULL,profile_id TEXT NOT NULL,profile_version INTEGER NOT NULL,workflow TEXT NOT NULL,job_content_hash TEXT NOT NULL,evaluation_id INTEGER NOT NULL,resume_hash TEXT NOT NULL,audit_hash TEXT NOT NULL,status TEXT NOT NULL,worker TEXT NOT NULL,lease_until TEXT NOT NULL,heartbeat_at TEXT NOT NULL,started_at TEXT NOT NULL,finished_at TEXT,reason TEXT,FOREIGN KEY(application_id) REFERENCES applications(id));
+CREATE TABLE IF NOT EXISTS applications(id INTEGER PRIMARY KEY,job_id TEXT NOT NULL,evaluation_id INTEGER,profile_id TEXT NOT NULL,profile_version INTEGER NOT NULL,status TEXT NOT NULL,worker TEXT,lease_until TEXT,lease_id TEXT,attempt_id TEXT,attempts INTEGER NOT NULL DEFAULT 0,evidence_path TEXT,reason TEXT,override_reason TEXT,updated_at TEXT NOT NULL,submitted_at TEXT);
+CREATE TABLE IF NOT EXISTS application_attempts(attempt_id TEXT PRIMARY KEY,application_id INTEGER NOT NULL,job_id TEXT NOT NULL,applicant_id TEXT NOT NULL,profile_id TEXT NOT NULL,profile_version INTEGER NOT NULL,workflow TEXT NOT NULL,job_content_hash TEXT NOT NULL,evaluation_id INTEGER NOT NULL,resume_hash TEXT NOT NULL,audit_hash TEXT NOT NULL,status TEXT NOT NULL,worker TEXT NOT NULL,lease_until TEXT NOT NULL,lease_id TEXT,heartbeat_at TEXT NOT NULL,started_at TEXT NOT NULL,finished_at TEXT,reason TEXT,FOREIGN KEY(application_id) REFERENCES applications(id));
 CREATE TABLE IF NOT EXISTS application_receipts(id INTEGER PRIMARY KEY,attempt_id TEXT NOT NULL UNIQUE,application_id INTEGER NOT NULL,receipt_hash TEXT NOT NULL UNIQUE,receipt_json TEXT NOT NULL,created_at TEXT NOT NULL,FOREIGN KEY(attempt_id) REFERENCES application_attempts(attempt_id));
+CREATE TABLE IF NOT EXISTS application_challenge_handoffs(application_id INTEGER PRIMARY KEY,attempt_id TEXT NOT NULL,lease_id TEXT NOT NULL,worker TEXT NOT NULL,session_handle TEXT NOT NULL,url TEXT NOT NULL,screenshot_path TEXT NOT NULL,completed_controls_json TEXT NOT NULL,expires_at TEXT NOT NULL,challenge_kind TEXT NOT NULL,required_user_action TEXT NOT NULL,reset_recoveries INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL,FOREIGN KEY(application_id) REFERENCES applications(id),FOREIGN KEY(attempt_id) REFERENCES application_attempts(attempt_id));
+CREATE TABLE IF NOT EXISTS application_challenge_progress(attempt_id TEXT PRIMARY KEY,application_id INTEGER NOT NULL,reset_recoveries INTEGER NOT NULL DEFAULT 0,updated_at TEXT NOT NULL,FOREIGN KEY(attempt_id) REFERENCES application_attempts(attempt_id));
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,job_id TEXT,type TEXT NOT NULL,payload_json TEXT NOT NULL,created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS source_health(source_key TEXT PRIMARY KEY,provider TEXT NOT NULL,status TEXT NOT NULL,row_count INTEGER NOT NULL DEFAULT 0,latency_ms INTEGER NOT NULL DEFAULT 0,warning TEXT,last_success TEXT,updated_at TEXT NOT NULL);
 CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT,'events are immutable'); END;
@@ -99,6 +101,8 @@ CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events BEGIN SELE
     const unboundAttempts =
       columns("application_attempts").length > 0 &&
       !columns("application_attempts").includes("applicant_id");
+    const applicationsNeedLeaseId = !columns("applications").includes("lease_id");
+    const attemptsNeedLeaseId = !columns("application_attempts").includes("lease_id");
     if (legacyEvaluations || legacyApplications) {
       this.db.exec("BEGIN IMMEDIATE");
       try {
@@ -141,6 +145,10 @@ UPDATE application_attempts SET
         throw error;
       }
     }
+    if (applicationsNeedLeaseId)
+      this.db.exec("ALTER TABLE applications ADD COLUMN lease_id TEXT");
+    if (attemptsNeedLeaseId)
+      this.db.exec("ALTER TABLE application_attempts ADD COLUMN lease_id TEXT");
     this.finalizeSchema();
   }
   private finalizeSchema() {
@@ -156,7 +164,8 @@ WHEN NOT (
   (OLD.status='queued' AND NEW.status='applying') OR
   (OLD.status='applying' AND NEW.status IN ('challenge_retry','submitted','blocked_missing_fact','automation_blocked','failed_retryable','failed_terminal','needs_human','blocked','submission_uncertain')) OR
   (OLD.status='challenge_retry' AND NEW.status IN ('applying','automation_blocked')) OR
-  (OLD.status IN ('blocked_missing_fact','automation_blocked','failed_retryable','needs_human','blocked','submission_uncertain') AND NEW.status='queued') OR
+  (OLD.status='needs_human' AND NEW.status IN ('applying','queued')) OR
+  (OLD.status IN ('blocked_missing_fact','automation_blocked','failed_retryable','blocked','submission_uncertain') AND NEW.status='queued') OR
   (OLD.status='submission_uncertain' AND NEW.status='submitted')
 )
 BEGIN SELECT RAISE(ABORT,'invalid application transition'); END;
@@ -171,6 +180,7 @@ CREATE TRIGGER attempts_legal_transition BEFORE UPDATE OF status ON application_
 WHEN NOT (
   (OLD.status='applying' AND NEW.status IN ('challenge_retry','submitted','blocked_missing_fact','automation_blocked','failed_retryable','failed_terminal','needs_human','blocked','submission_uncertain')) OR
   (OLD.status='challenge_retry' AND NEW.status IN ('applying','automation_blocked')) OR
+  (OLD.status='needs_human' AND NEW.status='applying') OR
   (OLD.status='submission_uncertain' AND NEW.status IN ('submitted','failed_retryable'))
 )
 BEGIN SELECT RAISE(ABORT,'invalid application attempt transition'); END;
@@ -183,7 +193,7 @@ CREATE TRIGGER IF NOT EXISTS receipts_no_update BEFORE UPDATE ON application_rec
 CREATE TRIGGER IF NOT EXISTS receipts_no_delete BEFORE DELETE ON application_receipts BEGIN SELECT RAISE(ABORT,'application receipts are immutable'); END;
 CREATE TRIGGER IF NOT EXISTS evaluations_no_update BEFORE UPDATE ON evaluations BEGIN SELECT RAISE(ABORT,'evaluations are immutable'); END;
 CREATE TRIGGER IF NOT EXISTS evaluations_no_delete BEFORE DELETE ON evaluations BEGIN SELECT RAISE(ABORT,'evaluations are immutable'); END;
-PRAGMA user_version=7;
+PRAGMA user_version=8;
 `);
   }
   private migrateLegacyEvaluations() {
@@ -649,6 +659,7 @@ DROP TABLE applications_v01;`);
       now.getTime() + input.leaseSeconds * 1000,
     ).toISOString();
     const attemptId = randomUUID();
+    const leaseId = randomUUID();
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const row = this.db
@@ -663,13 +674,13 @@ DROP TABLE applications_v01;`);
 
       const updated = this.db
         .prepare(
-          "UPDATE applications SET status='applying',worker=?,lease_until=?,attempt_id=?,attempts=attempts+1,updated_at=? WHERE id=? AND status='queued'",
+          "UPDATE applications SET status='applying',worker=?,lease_until=?,lease_id=?,attempt_id=?,attempts=attempts+1,updated_at=? WHERE id=? AND status='queued'",
         )
-        .run(input.worker, until, attemptId, this.now(now), row.id);
+        .run(input.worker, until, leaseId, attemptId, this.now(now), row.id);
       if (!updated.changes) throw new Error("application claim changed");
       this.db
         .prepare(
-          "INSERT INTO application_attempts(attempt_id,application_id,job_id,applicant_id,profile_id,profile_version,workflow,job_content_hash,evaluation_id,resume_hash,audit_hash,status,worker,lease_until,heartbeat_at,started_at,finished_at,reason) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+          "INSERT INTO application_attempts(attempt_id,application_id,job_id,applicant_id,profile_id,profile_version,workflow,job_content_hash,evaluation_id,resume_hash,audit_hash,status,worker,lease_until,lease_id,heartbeat_at,started_at,finished_at,reason) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         )
         .run(
           attemptId,
@@ -686,6 +697,7 @@ DROP TABLE applications_v01;`);
           "applying",
           input.worker,
           until,
+          leaseId,
           this.now(now),
           this.now(now),
           null,
@@ -705,6 +717,7 @@ DROP TABLE applications_v01;`);
         jobContentHash: String(row.job_content_hash),
         worker: input.worker,
         leaseUntil: until,
+        leaseId,
         attemptId,
       };
     } catch (error) {
@@ -1246,6 +1259,117 @@ DROP TABLE applications_v01;`);
     if (!result.changes) throw new Error("application was not retryable");
     this.event(application.job_id, "application.retried", { applicationId });
   }
+  saveChallengeHandoff(input: {
+    applicationId: number; attemptId: string; leaseId: string; worker: string;
+    sessionHandle: string; url: string; screenshotPath: string;
+    completedControls: readonly string[]; expiresAt: string;
+    challengeKind: string; requiredUserAction: string; now?: Date;
+  }) {
+    const now = input.now ?? new Date();
+    if (new Date(input.expiresAt).getTime() <= now.getTime())
+      throw new Error("challenge handoff expiry must be in the future");
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const application = this.db.prepare(
+        "SELECT job_id,status,worker,attempt_id,lease_id,lease_until FROM applications WHERE id=?",
+      ).get(input.applicationId) as any;
+      if (!application || application.status !== "applying")
+        throw new Error("active challenge authority not found");
+      if (application.attempt_id !== input.attemptId) throw new Error("attempt authority mismatch");
+      if (application.lease_id !== input.leaseId) throw new Error("lease authority mismatch");
+      if (application.worker !== input.worker) throw new Error("worker authority mismatch");
+      if (!application.lease_until || application.lease_until <= this.now(now))
+        throw new Error("challenge authority lease expired");
+      this.db.prepare(`INSERT INTO application_challenge_handoffs(
+          application_id,attempt_id,lease_id,worker,session_handle,url,screenshot_path,
+          completed_controls_json,expires_at,challenge_kind,required_user_action,created_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(application_id) DO UPDATE SET
+          attempt_id=excluded.attempt_id,lease_id=excluded.lease_id,worker=excluded.worker,
+          session_handle=excluded.session_handle,url=excluded.url,screenshot_path=excluded.screenshot_path,
+          completed_controls_json=excluded.completed_controls_json,expires_at=excluded.expires_at,
+          challenge_kind=excluded.challenge_kind,required_user_action=excluded.required_user_action,
+          created_at=excluded.created_at`).run(
+        input.applicationId, input.attemptId, input.leaseId, input.worker,
+        input.sessionHandle, input.url, input.screenshotPath,
+        JSON.stringify(input.completedControls), input.expiresAt, input.challengeKind,
+        input.requiredUserAction, this.now(now),
+      );
+      const applicationUpdate = this.db.prepare(
+        "UPDATE applications SET status='needs_human',reason=?,updated_at=? WHERE id=? AND status='applying' AND attempt_id=? AND lease_id=?",
+      ).run(input.requiredUserAction, this.now(now), input.applicationId, input.attemptId, input.leaseId);
+      const attemptUpdate = this.db.prepare(
+        "UPDATE application_attempts SET status='needs_human',reason=? WHERE application_id=? AND attempt_id=? AND lease_id=? AND status='applying'",
+      ).run(input.requiredUserAction, input.applicationId, input.attemptId, input.leaseId);
+      if (!applicationUpdate.changes || !attemptUpdate.changes)
+        throw new Error("challenge authority changed");
+      this.event(application.job_id, "application.needs_human", {
+        applicationId: input.applicationId, attemptId: input.attemptId,
+        challengeKind: input.challengeKind, expiresAt: input.expiresAt,
+      });
+      this.db.exec("COMMIT");
+      return this.getChallengeHandoff(input.applicationId)!;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+  getChallengeHandoff(applicationId: number) {
+    const row = this.db.prepare(
+      "SELECT application_id,attempt_id,lease_id,worker,session_handle,url,screenshot_path,completed_controls_json,expires_at,challenge_kind,required_user_action FROM application_challenge_handoffs WHERE application_id=?",
+    ).get(applicationId) as any;
+    return row ? {
+      applicationId: Number(row.application_id), attemptId: row.attempt_id as string,
+      leaseId: row.lease_id as string, worker: row.worker as string,
+      sessionHandle: row.session_handle as string, url: row.url as string,
+      screenshotPath: row.screenshot_path as string,
+      completedControls: JSON.parse(row.completed_controls_json) as string[],
+      expiresAt: row.expires_at as string, challengeKind: row.challenge_kind as string,
+      requiredUserAction: row.required_user_action as string,
+    } : undefined;
+  }
+  resumeChallengeHandoff(input: {
+    applicationId: number; attemptId: string; leaseId: string; worker: string;
+    sessionHandle: string; now?: Date;
+  }) {
+    const now = input.now ?? new Date();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const row = this.db.prepare(`SELECT a.job_id,a.status,a.attempt_id,a.lease_id,a.worker,
+          a.lease_until,h.session_handle,h.expires_at
+        FROM applications a JOIN application_challenge_handoffs h ON h.application_id=a.id
+        WHERE a.id=?`).get(input.applicationId) as any;
+      if (!row || row.status !== "needs_human") throw new Error("challenge handoff not found");
+      if (row.attempt_id !== input.attemptId) throw new Error("attempt authority mismatch");
+      if (row.lease_id !== input.leaseId) throw new Error("lease authority mismatch");
+      if (row.worker !== input.worker) throw new Error("worker authority mismatch");
+      if (row.session_handle !== input.sessionHandle) throw new Error("session authority mismatch");
+      if (row.expires_at <= this.now(now)) throw new Error("challenge handoff expired");
+      if (!row.lease_until || row.lease_until <= this.now(now)) throw new Error("challenge lease expired");
+      const application = this.db.prepare(
+        "UPDATE applications SET status='applying',reason=NULL,updated_at=? WHERE id=? AND status='needs_human' AND attempt_id=? AND lease_id=?",
+      ).run(this.now(now), input.applicationId, input.attemptId, input.leaseId);
+      const attempt = this.db.prepare(
+        "UPDATE application_attempts SET status='applying',reason=NULL WHERE application_id=? AND attempt_id=? AND lease_id=? AND status='needs_human'",
+      ).run(input.applicationId, input.attemptId, input.leaseId);
+      if (!application.changes || !attempt.changes) throw new Error("challenge authority changed");
+      this.event(row.job_id, "application.challenge_resumed", {
+        applicationId: input.applicationId, attemptId: input.attemptId,
+      });
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+  consumeChallengeReset(applicationId: number, attemptId: string, maximum: number) {
+    this.db.prepare(
+      "INSERT INTO application_challenge_progress(attempt_id,application_id,reset_recoveries,updated_at) VALUES(?,?,0,?) ON CONFLICT(attempt_id) DO NOTHING",
+    ).run(attemptId, applicationId, this.now());
+    return this.db.prepare(
+      "UPDATE application_challenge_progress SET reset_recoveries=reset_recoveries+1,updated_at=? WHERE application_id=? AND attempt_id=? AND reset_recoveries<?",
+    ).run(this.now(), applicationId, attemptId, maximum).changes === 1;
+  }
   listQueued(limit = 100) {
     return this.db
       .prepare(
@@ -1340,6 +1464,8 @@ DROP TABLE applications_v01;`);
       "applications",
       "application_attempts",
       "application_receipts",
+      "application_challenge_handoffs",
+      "application_challenge_progress",
       "events",
       "source_health",
       "profiles",

@@ -258,7 +258,7 @@ test("challenge, submission, receipt, and reconciliation classifications remain 
           textSignals: ["legal attestation required"],
         })
       ).kind,
-      "legal",
+      "consent_legal",
     );
     assert.equal(
       (await adapter.classifySubmission({ ...base, submitClicked: false }))

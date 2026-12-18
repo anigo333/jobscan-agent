@@ -144,13 +144,21 @@ export function fixtureTestedAdapter(
     },
     async classifyChallenge(observation) {
       const signals = observation.textSignals.join(" ");
+      if (/anti.?spam|bot defense|rate limit/i.test(signals))
+        return { kind: "anti_spam" };
       if (/captcha/i.test(signals)) return { kind: "captcha" };
+      if (/verification code|one[ -]?time code|security code/i.test(signals))
+        return { kind: "verification_code" };
       if (
-        /sign[ -]?in|log[ -]?in|authentication|verification code/i.test(signals)
+        /sign[ -]?in|log[ -]?in|authentication|password|passkey/i.test(signals)
       )
         return { kind: "authentication" };
-      if (/legal|attest|signature|consent required/i.test(signals))
-        return { kind: "legal" };
+      if (/signature|sign electronically/i.test(signals))
+        return { kind: "signature" };
+      if (/legal|attest|consent required|certif/i.test(signals))
+        return { kind: "consent_legal" };
+      if (/required control|unsupported required|required field/i.test(signals))
+        return { kind: "unknown_required" };
       return { kind: "none" };
     },
     async classifySubmission(observation) {

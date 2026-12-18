@@ -302,7 +302,7 @@ test("v5 attempt storage migrates heartbeat metadata without losing rows", async
         user_version: number;
       }
     ).user_version,
-    7,
+    8,
   );
   migrated.close();
 });

@@ -111,7 +111,15 @@ export type SubmitObservation = PageClassificationObservation &
   Readonly<{ submitClicked: boolean; responseStatus?: number }>;
 
 export type ChallengeClassification = Readonly<{
-  kind: "none" | "captcha" | "authentication" | "legal" | "unknown";
+  kind:
+    | "none"
+    | "captcha"
+    | "authentication"
+    | "verification_code"
+    | "signature"
+    | "consent_legal"
+    | "anti_spam"
+    | "unknown_required";
 }>;
 
 export type SubmissionClassification = Readonly<{
