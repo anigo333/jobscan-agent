@@ -438,9 +438,15 @@ export async function createPlaywrightTransport(
     },
     async readUploadedFile(locator): Promise<UploadedFileReadback | null> {
       active();
-      return locatorFromStable(page, locator).evaluate((element) => {
+      return locatorFromStable(page, locator).evaluate(async (element) => {
         const selected = (element as HTMLInputElement).files?.[0];
-        return selected ? { name: selected.name, size: selected.size } : null;
+        if (!selected) return null;
+        const digest = await crypto.subtle.digest("SHA-256", await selected.arrayBuffer());
+        return {
+          name: selected.name,
+          size: selected.size,
+          sha256: Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join(""),
+        };
       });
     },
     async solveChallenge() {

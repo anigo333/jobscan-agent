@@ -87,6 +87,7 @@ test("Playwright transport drives isolated real-browser controls, frames, artifa
     assert.deepEqual(await first.readUploadedFile({ strategy: "id", value: "resume" }), {
       name: "synthetic-resume.txt",
       size: 16,
+      sha256: "6a5c5b7838b3f7a7bf24b7e9ca49141f10ee68b2e14c9ee43eba3fdecf7173cc",
     });
 
     const controls = await first.discoverControls();

@@ -31,6 +31,7 @@ const uploadedFileSchema = z
   .object({
     name: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._ -]{0,254}$/),
     size: z.number().int().nonnegative(),
+    sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   })
   .strict();
 
