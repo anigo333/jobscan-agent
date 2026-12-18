@@ -54,8 +54,15 @@ def locate(page: Any, selector: str) -> Any:
     if marker not in selector:
         return page.locator(selector)
     frame_selector, inner = selector.split(marker, 1)
-    frame = page.locator(frame_selector).content_frame
-    return frame.locator(inner)
+    try:
+        frame_name = page.locator(frame_selector).get_attribute("name", timeout=10_000)
+    except Exception as error:
+        raise RuntimeError("frame selector unavailable") from error
+    if frame_name:
+        frame = page.frame(name=frame_name)
+        if frame is not None:
+            return frame.locator(inner)
+    return page.frame_locator(frame_selector).locator(inner)
 
 
 def stable_locator(page: Any, locator: dict[str, str]) -> Any:
@@ -90,6 +97,8 @@ def main() -> int:
 
     for raw in sys.stdin:
         request_id = "unknown"
+        op: Any = "unknown"
+        request: Any = {}
         try:
             request = json.loads(raw)
             if not isinstance(request, dict) or set(request) - {
@@ -137,8 +146,7 @@ def main() -> int:
                 locate(page, request["selector"]).wait_for(state="attached", timeout=10_000)
                 emit(request_id, True)
             elif op == "fill":
-                target = locate(page, request["selector"])
-                target.evaluate("(el, value) => { el.value = value; el.dispatchEvent(new Event('input', {bubbles:true})); el.dispatchEvent(new Event('change', {bubbles:true})); }", request["value"])
+                locate(page, request["selector"]).fill(request["value"])
                 emit(request_id, True)
             elif op == "select":
                 locate(page, request["selector"]).select_option(request["value"])
@@ -219,7 +227,9 @@ def main() -> int:
                 emit(request_id, True)
                 break
         except Exception as error:
-            emit(request_id, False, code="browser_error", message=type(error).__name__)
+            operation = "frame fill" if op == "fill" and " >> " in request.get("selector", "") else op
+            detail = str(error) if isinstance(error, RuntimeError) else type(error).__name__
+            emit(request_id, False, code="browser_error", message=f"{operation}: {detail}")
 
     if manager is not None:
         try:

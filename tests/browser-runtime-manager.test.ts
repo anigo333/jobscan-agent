@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import {
   access,
@@ -130,10 +131,12 @@ test("managed Camoufox provisioning verifies the installed worker can open a pag
 
   const server = createServer((request, response) => {
     if (request.url === "/frame") {
+      response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       response.end('<textarea id="frame-note"></textarea>');
       return;
     }
     if (request.url === "/storage") {
+      response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       response.end(`<input id="cookie"><input id="storage"><script>
         document.querySelector('#cookie').value = document.cookie;
         document.querySelector('#storage').value = localStorage.getItem('attempt') || '';
@@ -144,14 +147,15 @@ test("managed Camoufox provisioning verifies the installed worker can open a pag
       response.writeHead(204).end();
       return;
     }
+    response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
     response.end(`<!doctype html><title>Synthetic Camoufox</title><form>
       <label>Name <input data-testid="candidate" id="name" name="name" required></label>
       <label>Region <select id="region"><option value="">Choose</option><option value="wa">Washington</option></select></label>
       <input id="consent" type="checkbox"><input name="mode" type="radio" value="remote">
-      <input id="resume" type="file" aria-label="Resume"><button type="submit">Submit</button>
+      <input data-testid="resume-test" id="resume" name="resume" type="file" aria-label="Resume"><button type="submit">Submit</button>
       </form><iframe id="details" name="details" src="/frame"></iframe><script>
       document.cookie='attempt_cookie=one'; localStorage.setItem('attempt','one');
-      setTimeout(() => { const e=document.createElement('input'); e.id='late'; document.querySelector('form').append(e); }, 50);
+      setTimeout(() => { const e=document.createElement('input'); e.id='late'; e.required=true; document.querySelector('form').append(e); }, 50);
       fetch('/observe?candidate=private-value');</script>`);
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -160,8 +164,12 @@ test("managed Camoufox provisioning verifies the installed worker can open a pag
   const origin = `http://127.0.0.1:${address.port}`;
   const upload = path.join(home, "synthetic-resume.txt");
   await writeFile(upload, "synthetic resume");
+  let first: CamofoxBridgeTransport | undefined;
+  let second: CamofoxBridgeTransport | undefined;
+  let fixtureCompleted = false;
+  let canaryError: unknown;
   try {
-    const first = await CamofoxBridgeTransport.open({
+    first = await CamofoxBridgeTransport.open({
       command: installed.pythonPath,
       workerPath: installed.workerPath,
       attemptId: "fixture-one",
@@ -171,17 +179,37 @@ test("managed Camoufox provisioning verifies the installed worker can open a pag
     await first.waitFor("#late");
     await first.fill("#name", "Example Candidate");
     await first.fill("#details >> #frame-note", "Frame text");
+    assert.equal(await first.read("#name"), "Example Candidate");
     assert.equal(await first.read("#details >> #frame-note"), "Frame text");
     await first.select("#region", "wa");
     await first.check("#consent", true);
     await first.check('input[name="mode"]', true);
     await first.upload("#resume", upload);
+    assert.equal(await first.read("#region"), "wa");
+    assert.equal(await first.read("#consent"), "true");
+    assert.equal(await first.read('input[name="mode"]'), "true");
     assert.deepEqual(
-      await first.readUploadedFile({ strategy: "test-id", value: "candidate" }),
-      null,
+      await first.readUploadedFile({ strategy: "test-id", value: "resume-test" }),
+      { name: "synthetic-resume.txt", size: 16 },
+    );
+    assert.deepEqual(
+      await first.readUploadedFile({ strategy: "id", value: "resume" }),
+      { name: "synthetic-resume.txt", size: 16 },
+    );
+    assert.deepEqual(
+      await first.readUploadedFile({ strategy: "name", value: "resume" }),
+      { name: "synthetic-resume.txt", size: 16 },
     );
     assert.deepEqual(
       await first.readUploadedFile({ strategy: "aria", value: "Resume" }),
+      { name: "synthetic-resume.txt", size: 16 },
+    );
+    assert.deepEqual(
+      await first.readUploadedFile({ strategy: "role", value: "button:Resume" }),
+      { name: "synthetic-resume.txt", size: 16 },
+    );
+    assert.deepEqual(
+      await first.readUploadedFile({ strategy: "css", value: "#resume" }),
       { name: "synthetic-resume.txt", size: 16 },
     );
     const controls = await first.discoverControls();
@@ -212,6 +240,9 @@ test("managed Camoufox provisioning verifies the installed worker can open a pag
     const screenshot = await first.captureScreenshot("camoufox.png");
     assert.ok(screenshot.bytes.length > 100);
     const observation = await first.observePage();
+    assert.equal(observation.formPresent, true);
+    assert.equal(observation.submitControlPresent, true);
+    assert.ok(observation.validationErrors.length > 0);
     assert.ok(
       observation.uploadedFiles.some(
         (file) => file.name === "synthetic-resume.txt",
@@ -223,14 +254,18 @@ test("managed Camoufox provisioning verifies the installed worker can open a pag
       ),
     );
     assert.equal(JSON.stringify(observation).includes("private-value"), false);
+    assert.ok(observation.network.length <= 50);
+    assert.ok(observation.screenshots.includes("camoufox.png"));
     assert.ok(
       (await first.snapshot()).controls.some(
         (control) => control.selector === "#name",
       ),
     );
     await first.close();
+    await assert.rejects(() => first!.snapshot(), /closed/i);
+    first = undefined;
 
-    const second = await CamofoxBridgeTransport.open({
+    second = await CamofoxBridgeTransport.open({
       command: installed.pythonPath,
       workerPath: installed.workerPath,
       attemptId: "fixture-two",
@@ -240,14 +275,47 @@ test("managed Camoufox provisioning verifies the installed worker can open a pag
     const isolated = await second.snapshot();
     assert.ok(isolated.controls.every((control) => control.value === ""));
     await second.cancel();
-    await assert.rejects(() => second.snapshot(), /closed/i);
+    await assert.rejects(() => second!.snapshot(), /closed/i);
+    second = undefined;
+    fixtureCompleted = true;
+  } catch (error) {
+    canaryError = error;
   } finally {
+    await first?.cancel();
+    await second?.cancel();
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (!fixtureCompleted) await rm(home, { recursive: true, force: true });
   }
+  if (canaryError) throw canaryError;
 
-  if (cachedHome) return;
+  if (cachedHome) {
+    await rm(home, { recursive: true, force: true });
+    return;
+  }
   const manifestPath = path.join(home, "runtime", "camofox", "manifest.json");
   const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+  await writeFile(installed.workerPath, `${await readFile(installed.workerPath, "utf8")}\n# tampered\n`);
+  assert.match(
+    (await camofoxRuntimeDoctor(home)).detail ?? "",
+    /worker checksum mismatch/i,
+  );
+  const packagedWorker = await readFile(
+    path.resolve("src/browser/workers/camoufox_worker.py"),
+  );
+  await writeFile(installed.workerPath, "raise RuntimeError('synthetic launch failure')\n");
+  const brokenWorkerSha256 = createHash("sha256")
+    .update(await readFile(installed.workerPath))
+    .digest("hex");
+  await writeFile(
+    manifestPath,
+    JSON.stringify({ ...manifest, sha256: brokenWorkerSha256 }),
+  );
+  assert.match(
+    (await camofoxRuntimeDoctor(home)).detail ?? "",
+    /runtime launch probe failed/i,
+  );
+  await writeFile(installed.workerPath, packagedWorker);
+  await writeFile(manifestPath, JSON.stringify(manifest));
   await writeFile(
     manifestPath,
     JSON.stringify({
@@ -266,4 +334,5 @@ test("managed Camoufox provisioning verifies the installed worker can open a pag
     (await camofoxRuntimeDoctor(home)).detail ?? "",
     /environment.*missing/i,
   );
+  await rm(home, { recursive: true, force: true });
 });
