@@ -12,10 +12,7 @@ import type {
   FormExecutionResult,
   RedactedAnswerAudit,
 } from "./forms/form-executor.js";
-import type {
-  UploadedArtifactAudit,
-  UploadResult,
-} from "./forms/uploads.js";
+import type { UploadedArtifactAudit, UploadResult } from "./forms/uploads.js";
 import type { ValidationResult } from "./forms/validation.js";
 import type { ScreenshotCapture } from "../browser/transport-protocol.js";
 
@@ -50,7 +47,13 @@ export type PreSubmitReviewContent = Readonly<{
   artifacts: readonly ReviewArtifact[];
   unresolvedOptionalFields: readonly string[];
   validation: Extract<ValidationResult, { status: "validated" }>;
-  screenshot: Readonly<{ path: string; sha256: string }>;
+  screenshot: Readonly<{
+    path: string;
+    sha256: string;
+    device: string;
+    inode: string;
+    createdNanoseconds: string;
+  }>;
 }>;
 
 export type ReviewArtifact = UploadedArtifactAudit &
@@ -63,11 +66,11 @@ type ExecutedFields = Extract<FormExecutionResult, { status: "executed" }>;
 export type ReviewDependencies = Readonly<{
   adapter: AtsAdapter;
   expectedTarget: JobIdentity;
-  expectedIdentity: ReviewIdentity;
+
   artifactPaths: Readonly<
     Partial<Record<UploadedArtifactAudit["role"], string>>
   >;
-  observeIdentity(): Promise<ReviewIdentity>;
+  observeActiveAttempt(): Promise<ReviewIdentity>;
   observeTarget(): Promise<TargetObservation>;
   discoverControls(): Promise<readonly NormalizedControl[]>;
   revalidateFields(signal?: AbortSignal): Promise<FormExecutionResult>;
@@ -119,9 +122,7 @@ function canonicalContent(content: PreSubmitReviewContent): unknown {
   };
 }
 
-export function canonicalReviewDigest(
-  content: PreSubmitReviewContent,
-): string {
+export function canonicalReviewDigest(content: PreSubmitReviewContent): string {
   return sha256(stableJson(canonicalContent(content)));
 }
 
@@ -168,7 +169,10 @@ async function verifyHandle(
 ): Promise<Buffer | undefined> {
   try {
     const expected = path.join(store.directory, expectedName);
-    if (artifact.path !== expected || (await realpath(artifact.path)) !== expected)
+    if (
+      artifact.path !== expected ||
+      (await realpath(artifact.path)) !== expected
+    )
       return undefined;
     const info = await lstat(artifact.path, { bigint: true });
     if (
@@ -196,17 +200,47 @@ type Observed = Readonly<{
   screenshot: ScreenshotCapture;
 }>;
 
+function identityMatchesStore(
+  identity: ReviewIdentity,
+  store: AttemptArtifactStore,
+): boolean {
+  return (
+    identity.profileId === store.binding.profileId &&
+    identity.profileVersion === store.binding.profileVersion &&
+    identity.evaluationId === store.binding.evaluationId &&
+    identity.jobId === store.binding.jobId &&
+    identity.attemptId === store.binding.attemptId
+  );
+}
+
+function liveTargetMatches(
+  observation: TargetObservation,
+  expected: JobIdentity,
+): boolean {
+  return (
+    observation.active &&
+    observation.formPresent &&
+    observation.applyControlPresent &&
+    observation.finalUrl === expected.canonicalUrl &&
+    observation.company === expected.company &&
+    observation.title === expected.title &&
+    observation.requisition === expected.requisition
+  );
+}
+
 async function observe(
+  store: AttemptArtifactStore,
   dependencies: ReviewDependencies,
   signal?: AbortSignal,
 ): Promise<Observed | "cancelled" | "blocked"> {
-  const identity = await guarded(signal, dependencies.observeIdentity);
+  const identity = await guarded(signal, dependencies.observeActiveAttempt);
   if (!identity) return isCancelled(signal) ? "cancelled" : "blocked";
-  if (!same(identity, dependencies.expectedIdentity)) return "blocked";
+  if (!identityMatchesStore(identity, store)) return "blocked";
 
   const targetObservation = await guarded(signal, dependencies.observeTarget);
-  if (!targetObservation)
-    return isCancelled(signal) ? "cancelled" : "blocked";
+  if (!targetObservation) return isCancelled(signal) ? "cancelled" : "blocked";
+  if (!liveTargetMatches(targetObservation, dependencies.expectedTarget))
+    return "blocked";
   const targetCheck = await guarded(signal, () =>
     dependencies.adapter.verifyTarget(
       targetObservation,
@@ -215,6 +249,11 @@ async function observe(
   );
   if (!targetCheck) return isCancelled(signal) ? "cancelled" : "blocked";
   if (targetCheck.status !== "verified") return "blocked";
+  if (
+    !same(targetCheck.identity, dependencies.expectedTarget) ||
+    targetCheck.finalUrl !== targetObservation.finalUrl
+  )
+    return "blocked";
 
   const controls = await guarded(signal, dependencies.discoverControls);
   if (!controls) return isCancelled(signal) ? "cancelled" : "blocked";
@@ -252,7 +291,7 @@ async function observe(
   if (!screenshot) return isCancelled(signal) ? "cancelled" : "blocked";
   return {
     identity,
-    target: targetCheck.identity,
+    target: dependencies.expectedTarget,
     controls,
     fields,
     artifacts,
@@ -269,7 +308,11 @@ export async function createPreSubmitReview(
     signal?: AbortSignal;
   }>,
 ) {
-  const observed = await observe(options.dependencies, options.signal);
+  const observed = await observe(
+    options.store,
+    options.dependencies,
+    options.signal,
+  );
   if (observed === "cancelled") return { status: "cancelled" as const };
   if (observed === "blocked") return blocked("review_observation_failed");
 
@@ -303,6 +346,9 @@ export async function createPreSubmitReview(
     screenshot: {
       path: screenshotPath,
       sha256: screenshotHandle.sha256,
+      device: screenshotHandle.device.toString(),
+      inode: screenshotHandle.inode.toString(),
+      createdNanoseconds: screenshotHandle.createdNanoseconds.toString(),
     },
   };
   const digest = canonicalReviewDigest(review);
@@ -317,7 +363,9 @@ export async function createPreSubmitReview(
     return isCancelled(options.signal)
       ? { status: "cancelled" as const }
       : blocked("review_write_failed");
-  const artifact = await guarded(options.signal, () => fileHandle(artifactPath));
+  const artifact = await guarded(options.signal, () =>
+    fileHandle(artifactPath),
+  );
   if (!artifact)
     return isCancelled(options.signal)
       ? { status: "cancelled" as const }
@@ -331,11 +379,12 @@ export async function createPreSubmitReview(
   };
 }
 
-export async function authorizePreSubmitReview(
+export async function authorizeAndActPreSubmitReview<T>(
   options: Readonly<{
     store: AttemptArtifactStore;
     artifact: ReviewFileHandle;
     dependencies: ReviewDependencies;
+    action(): Promise<T>;
     signal?: AbortSignal;
   }>,
 ) {
@@ -358,28 +407,29 @@ export async function authorizePreSubmitReview(
   if (canonicalReviewDigest(review) !== reviewDigest)
     return blocked("review_digest_invalid");
 
-  const screenshotBytes = await guarded(options.signal, async () => {
-    const expected = path.join(
-      options.store.directory,
-      "screenshots",
-      path.basename(review.screenshot.path),
-    );
-    if (
-      review.screenshot.path !== expected ||
-      (await realpath(expected)) !== expected
-    )
-      throw new Error("invalid screenshot path");
-    const info = await lstat(expected);
-    if (!info.isFile() || info.isSymbolicLink())
-      throw new Error("invalid screenshot artifact");
-    return readFile(expected);
-  });
-  if (!screenshotBytes || sha256(screenshotBytes) !== review.screenshot.sha256)
+  const screenshotBytes = await guarded(options.signal, () =>
+    verifyHandle(
+      options.store,
+      {
+        path: review.screenshot.path,
+        sha256: review.screenshot.sha256,
+        device: BigInt(review.screenshot.device),
+        inode: BigInt(review.screenshot.inode),
+        createdNanoseconds: BigInt(review.screenshot.createdNanoseconds),
+      },
+      path.join("screenshots", path.basename(review.screenshot.path)),
+    ),
+  );
+  if (!screenshotBytes)
     return isCancelled(options.signal)
       ? { status: "cancelled" as const }
       : blocked("screenshot_artifact_invalid");
 
-  const observed = await observe(options.dependencies, options.signal);
+  const observed = await observe(
+    options.store,
+    options.dependencies,
+    options.signal,
+  );
   if (observed === "cancelled") return { status: "cancelled" as const };
   if (observed === "blocked") return blocked("revalidation_failed");
 
@@ -395,9 +445,20 @@ export async function authorizePreSubmitReview(
     screenshot: {
       path: review.screenshot.path,
       sha256: sha256(observed.screenshot.bytes),
+      device: review.screenshot.device,
+      inode: review.screenshot.inode,
+      createdNanoseconds: review.screenshot.createdNanoseconds,
     },
   };
   const digest = canonicalReviewDigest(current);
   if (digest !== reviewDigest) return blocked("review_drift");
-  return { status: "authorized" as const, digest };
+  if (isCancelled(options.signal)) return { status: "cancelled" as const };
+  const action = await guarded(options.signal, async () => ({
+    value: await options.action(),
+  }));
+  if (!action)
+    return isCancelled(options.signal)
+      ? { status: "cancelled" as const }
+      : blocked("action_failed");
+  return { status: "acted" as const, digest, result: action.value };
 }
