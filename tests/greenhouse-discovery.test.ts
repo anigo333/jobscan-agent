@@ -12,6 +12,12 @@ import type { PageControlObservation } from "../src/browser/transport-protocol.j
 import type { NormalizedControl } from "../src/application/adapters/types.js";
 
 const fixtureRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "ats", "greenhouse");
+const rawValueSentinel = "VISIBLE-RAW-VALUE-MUST-NOT-ESCAPE";
+const allowedObservationKeys = new Set([
+  "checked", "disabled", "groupId", "groupLabel", "groupName", "inputType", "kind",
+  "label", "locator", "options", "placeholder", "required", "semantic", "uploadedFile",
+  "visible", "widget",
+]);
 
 async function server(): Promise<{ server: Server; origin: string }> {
   const direct = await readFile(path.join(fixtureRoot, "direct.html"), "utf8");
@@ -80,7 +86,15 @@ test("production Playwright discovery normalizes direct and branded-iframe Green
     assert.equal(controls.find(({ label }) => label === "Cover letter")?.semantic, "cover-letter");
     const captcha = controls.find(({ semantic }) => semantic === "captcha");
     assert.equal(captcha?.kind, "hidden");
-    assert.equal(JSON.stringify(controls).includes("synthetic-token"), false);
+    const serialized = JSON.stringify(controls);
+    assert.equal(serialized.includes(rawValueSentinel), false);
+    assert.equal(serialized.includes("synthetic-token"), false);
+    for (const control of controls)
+      assert.deepEqual(
+        Object.keys(control).filter((key) => !allowedObservationKeys.has(key)),
+        [],
+        `unexpected control observation fields for ${control.label ?? control.locator.value}`,
+      );
     assert.equal(controls.find(({ label }) => label === "Available schedules")?.options?.length, 2);
     assert.equal(controls.every(({ locator }) => locator.value.length > 0), true);
   } finally {

@@ -329,9 +329,9 @@ export async function createPlaywrightTransport(
                           value: `${element.tagName.toLowerCase()}:nth-of-type(${index + 1})`,
                         },
                 label,
-                required: input.required,
+                required: Boolean(input.required),
                 visible: Boolean(element.getClientRects().length),
-                disabled: input.disabled,
+                disabled: Boolean(input.disabled),
                 ...(type ? { inputType: type } : {}),
                 ...(name && (type === "radio" || type === "checkbox")
                   ? { groupName: name }
