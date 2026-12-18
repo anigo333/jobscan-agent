@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import {
   ChallengeEngine,
@@ -278,6 +279,8 @@ test("reset recovery is bounded to one rediscovery and revalidation across resta
     expiresAt: new Date(Date.now() + 120_000).toISOString(),
     signal: new AbortController().signal,
     observation: { ...base, formReset: true, textSignals: ["CAPTCHA solved"] },
+    rediscover: async () => undefined,
+    revalidate: async () => true,
   };
   assert.deepEqual(await engine.decide(args), { status: "challenge_retry", rediscover: true, revalidate: true });
   store.close();
@@ -409,4 +412,246 @@ test("abort at adapter, provider, consumer, rediscovery, and revalidation awaits
     }
     store.close();
   }
+});
+
+test("decide rejects stale authority before callbacks or retry-budget mutation", async () => {
+  const { store, claim } = await claimedStore();
+  const engine = new ChallengeEngine(store, {
+    maxRediscoveryAttempts: 7,
+    verificationCodeProvider: new NoneVerificationCodeProvider(),
+  });
+  store.raw().prepare("UPDATE applications SET worker='replacement-worker' WHERE id=?").run(claim.applicationId);
+  let adapterCalls = 0;
+  await assert.rejects(() => engine.decide({
+    authority: claim,
+    adapter: {
+      ...greenhouseAdapter,
+      async classifyChallenge(observation) {
+        adapterCalls += 1;
+        return greenhouseAdapter.classifyChallenge(observation);
+      },
+    },
+    sessionHandle: "stale-session",
+    screenshotPath: "screenshots/stale.png",
+    completedControls: [],
+    expiresAt: new Date(Date.now() + 120_000).toISOString(),
+    observation: { ...base, formReset: true, textSignals: ["CAPTCHA solved"] },
+    signal: new AbortController().signal,
+    rediscover: async () => assert.fail("stale authority reached rediscovery"),
+    revalidate: async () => assert.fail("stale authority reached revalidation"),
+  }), /worker authority mismatch/i);
+  assert.equal(adapterCalls, 0);
+  const progress = store.raw().prepare("SELECT count(*) AS n FROM application_challenge_progress").get() as { n: number };
+  assert.equal(progress.n, 0);
+  store.close();
+});
+
+test("decide rechecks authority after every nested await", async () => {
+  for (const boundary of ["adapter", "provider", "consumer"] as const) {
+    const { store, claim } = await claimedStore();
+    let providerCalls = 0;
+    let consumerCalls = 0;
+    let recoveryCalls = 0;
+    const consumeChallengeRecovery = store.consumeChallengeRecovery.bind(store);
+    store.consumeChallengeRecovery = (input) => {
+      recoveryCalls += 1;
+      return consumeChallengeRecovery(input);
+    };
+    const expire = () => store.raw().prepare("UPDATE applications SET lease_until='2000-01-01T00:00:00.000Z' WHERE id=?").run(claim.applicationId);
+    const engine = new ChallengeEngine(store, {
+      maxRediscoveryAttempts: 1,
+      verificationCodeProvider: {
+        async waitForCode() {
+          providerCalls += 1;
+          if (boundary === "provider") expire();
+          return { status: "received", code: "synthetic-boundary-code" };
+        },
+      },
+    });
+    await assert.rejects(() => engine.decide({
+      authority: claim,
+      adapter: {
+        ...greenhouseAdapter,
+        async classifyChallenge(observation) {
+          const result = await greenhouseAdapter.classifyChallenge(observation);
+          if (boundary === "adapter") expire();
+          return result;
+        },
+      },
+      sessionHandle: "boundary-session",
+      screenshotPath: "screenshots/boundary.png",
+      completedControls: [],
+      expiresAt: new Date(Date.now() + 120_000).toISOString(),
+      observation: { ...base, tokenPresent: true, textSignals: ["verification code"] },
+      signal: new AbortController().signal,
+      consumeVerificationCode: async () => {
+        consumerCalls += 1;
+        if (boundary === "consumer") expire();
+      },
+    }), /lease expired/i);
+    assert.equal(providerCalls, boundary === "adapter" ? 0 : 1);
+    assert.equal(consumerCalls, boundary === "consumer" ? 1 : 0);
+    assert.equal(recoveryCalls, boundary === "consumer" ? 1 : 0);
+    assert.equal(store.getChallengeHandoff(claim.applicationId), undefined);
+    store.close();
+  }
+});
+
+test("resume rejects expired or session-mutated authority before or between callbacks", async () => {
+  for (const boundary of ["before", "rediscover", "revalidate"] as const) {
+    const { store, claim } = await claimedStore();
+    const engine = new ChallengeEngine(store, {
+      maxRediscoveryAttempts: 1,
+      verificationCodeProvider: new NoneVerificationCodeProvider(),
+    });
+    await engine.decide({
+      authority: claim,
+      adapter: greenhouseAdapter,
+      sessionHandle: "bound-session",
+      screenshotPath: "screenshots/bound.png",
+      completedControls: [],
+      expiresAt: new Date(Date.now() + 120_000).toISOString(),
+      observation: { ...base, textSignals: ["Sign in required"] },
+      signal: new AbortController().signal,
+    });
+    const mutate = () => store.raw().prepare(
+      boundary === "before"
+        ? "UPDATE application_challenge_handoffs SET expires_at='2000-01-01T00:00:00.000Z' WHERE application_id=?"
+        : "UPDATE application_challenge_handoffs SET session_handle='mutated-session' WHERE application_id=?",
+    ).run(claim.applicationId);
+    if (boundary === "before") mutate();
+    const callbacks: string[] = [];
+    await assert.rejects(() => engine.resume({
+      authority: claim,
+      sessionHandle: "bound-session",
+      signal: new AbortController().signal,
+      rediscover: async () => {
+        callbacks.push("rediscover");
+        if (boundary === "rediscover") mutate();
+      },
+      revalidate: async () => {
+        callbacks.push("revalidate");
+        if (boundary === "revalidate") mutate();
+        return true;
+      },
+    }), boundary === "before" ? /handoff expired/i : /session authority mismatch/i);
+    assert.deepEqual(callbacks, boundary === "before" ? [] : boundary === "rediscover" ? ["rediscover"] : ["rediscover", "revalidate"]);
+    assert.equal(store.listApplications()[0]?.status, "needs_human");
+    store.close();
+  }
+});
+
+test("reset and verification-code recovery are durably bounded and reset cannot skip revalidation", async () => {
+  const { store, claim } = await claimedStore();
+  let providerCalls = 0;
+  let consumed = 0;
+  const engine = new ChallengeEngine(store, {
+    maxRediscoveryAttempts: 99,
+    verificationCodeProvider: {
+      async waitForCode() {
+        providerCalls += 1;
+        return { status: "received", code: "synthetic-once" };
+      },
+    },
+  });
+  const common = {
+    authority: claim,
+    adapter: greenhouseAdapter,
+    sessionHandle: "bounded-recovery",
+    screenshotPath: "screenshots/bounded-recovery.png",
+    completedControls: [] as string[],
+    expiresAt: new Date(Date.now() + 120_000).toISOString(),
+    signal: new AbortController().signal,
+  };
+  await assert.rejects(() => engine.decide({
+    ...common,
+    observation: { ...base, formReset: true, textSignals: ["CAPTCHA solved"] },
+  }), /rediscovery and revalidation callbacks are required/i);
+  const resetEvents: string[] = [];
+  assert.deepEqual(await engine.decide({
+    ...common,
+    observation: { ...base, formReset: true, textSignals: ["CAPTCHA solved"] },
+    rediscover: async () => { resetEvents.push("rediscover"); },
+    revalidate: async () => { resetEvents.push("revalidate"); return true; },
+  }), { status: "challenge_retry", rediscover: true, revalidate: true });
+  assert.deepEqual(resetEvents, ["rediscover", "revalidate"]);
+  assert.deepEqual(await engine.decide({
+    ...common,
+    observation: { ...base, formReset: true, textSignals: ["CAPTCHA solved"] },
+    rediscover: async () => assert.fail("exhausted reset reached rediscovery"),
+    revalidate: async () => assert.fail("exhausted reset reached revalidation"),
+  }), { status: "automation_blocked", reason: "challenge reset recovery exhausted" });
+
+  const verificationArgs = {
+    ...common,
+    observation: { ...base, tokenPresent: true, textSignals: ["verification code"] },
+    consumeVerificationCode: async () => { consumed += 1; },
+  };
+  assert.equal((await engine.decide(verificationArgs)).status, "challenge_retry");
+  assert.deepEqual(await engine.decide(verificationArgs), {
+    status: "automation_blocked",
+    reason: "verification code recovery exhausted",
+  });
+  assert.equal(providerCalls, 2);
+  assert.equal(consumed, 1);
+  store.close();
+});
+
+test("needs-human handoff preserves its lease through the exact expiry boundary", async () => {
+  const { store, claim } = await claimedStore();
+  const expiresAt = new Date(Date.now() + 600_000).toISOString();
+  const engine = new ChallengeEngine(store, {
+    maxRediscoveryAttempts: 1,
+    verificationCodeProvider: new NoneVerificationCodeProvider(),
+  });
+  await engine.decide({
+    authority: claim,
+    adapter: greenhouseAdapter,
+    sessionHandle: "long-handoff",
+    screenshotPath: "screenshots/long.png",
+    completedControls: [],
+    expiresAt,
+    observation: { ...base, textSignals: ["Sign in required"] },
+    signal: new AbortController().signal,
+  });
+  const application = store.raw().prepare("SELECT lease_until FROM applications WHERE id=?").get(claim.applicationId) as { lease_until: string };
+  const attempt = store.raw().prepare("SELECT lease_until FROM application_attempts WHERE attempt_id=?").get(claim.attemptId) as { lease_until: string };
+  assert.equal(application.lease_until, expiresAt);
+  assert.equal(attempt.lease_until, expiresAt);
+  assert.doesNotThrow(() => store.assertLiveChallengeAuthority({
+    ...claim,
+    sessionHandle: "long-handoff",
+    permittedStatuses: ["needs_human"],
+    requireHandoff: true,
+    now: new Date(new Date(expiresAt).getTime() - 1),
+  }));
+  assert.throws(() => store.assertLiveChallengeAuthority({
+    ...claim,
+    sessionHandle: "long-handoff",
+    permittedStatuses: ["needs_human"],
+    requireHandoff: true,
+    now: new Date(expiresAt),
+  }), /handoff expired/i);
+  store.close();
+});
+
+test("legacy identity migration installs Stage 5 schema before returning", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "jobscan-stage5-legacy-"));
+  const file = path.join(root, "jobscan.db");
+  const legacy = new DatabaseSync(file);
+  legacy.exec(`
+    CREATE TABLE jobs(id TEXT PRIMARY KEY,provider TEXT NOT NULL,source_key TEXT NOT NULL,title TEXT NOT NULL,company TEXT NOT NULL,canonical_url TEXT NOT NULL,requisition TEXT,description TEXT NOT NULL,locations_json TEXT NOT NULL,posted_at TEXT,compensation_json TEXT,active INTEGER NOT NULL DEFAULT 1,first_seen TEXT NOT NULL,last_seen TEXT NOT NULL);
+    CREATE TABLE evaluations(id INTEGER PRIMARY KEY,job_id TEXT NOT NULL,criteria_version TEXT NOT NULL,decision TEXT NOT NULL,reasons_json TEXT NOT NULL,created_at TEXT NOT NULL);
+    CREATE TABLE applications(job_id TEXT PRIMARY KEY,status TEXT NOT NULL,worker TEXT,lease_until TEXT,attempt_id TEXT,attempts INTEGER NOT NULL DEFAULT 0,evidence_path TEXT,reason TEXT,updated_at TEXT NOT NULL,submitted_at TEXT);
+    CREATE TABLE events(id INTEGER PRIMARY KEY,job_id TEXT NOT NULL,type TEXT NOT NULL,payload_json TEXT NOT NULL,created_at TEXT NOT NULL);
+    CREATE TABLE source_health(source_key TEXT PRIMARY KEY,provider TEXT NOT NULL,status TEXT NOT NULL,row_count INTEGER NOT NULL DEFAULT 0,latency_ms INTEGER NOT NULL DEFAULT 0,warning TEXT,last_success TEXT,updated_at TEXT NOT NULL);
+  `);
+  legacy.close();
+  const migrated = new Store(file);
+  const columns = (table: string) => (migrated.raw().prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map(({ name }) => name);
+  assert.ok(columns("applications").includes("lease_id"));
+  assert.ok(columns("application_attempts").includes("lease_id"));
+  assert.ok(columns("application_challenge_progress").includes("verification_code_recoveries"));
+  assert.ok(columns("application_challenge_handoffs").includes("session_handle"));
+  migrated.close();
 });

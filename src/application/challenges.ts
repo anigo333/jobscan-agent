@@ -119,10 +119,18 @@ export class ChallengeEngine {
     observation: ChallengeObservation;
     signal: AbortSignal;
     consumeVerificationCode?: (code: string) => Promise<void>;
+    rediscover?: () => Promise<unknown>;
+    revalidate?: () => Promise<boolean>;
   }>): Promise<ChallengeDecision> {
     if (cancelled(input.signal)) return { status: "cancelled" };
+    const assertAuthority = () => this.store.assertLiveChallengeAuthority({
+      ...input.authority,
+      permittedStatuses: ["applying"],
+    });
+    assertAuthority();
     const challenge = await input.adapter.classifyChallenge(input.observation);
     if (cancelled(input.signal)) return { status: "cancelled" };
+    assertAuthority();
 
     if (challenge.kind === "anti_spam")
       return { status: "failed_retryable", reason: "ATS anti-spam response" };
@@ -145,12 +153,20 @@ export class ChallengeEngine {
       return { status: "receipt_candidate" };
 
     if (input.observation.formReset) {
-      if (!this.store.consumeChallengeReset(
-        input.authority.applicationId,
-        input.authority.attemptId,
-        this.options.maxRediscoveryAttempts,
-      ))
+      if (!input.rediscover || !input.revalidate)
+        throw new Error("rediscovery and revalidation callbacks are required");
+      if (!this.store.consumeChallengeRecovery({
+        ...input.authority,
+        kind: "reset",
+      }))
         return { status: "automation_blocked", reason: "challenge reset recovery exhausted" };
+      await input.rediscover();
+      if (cancelled(input.signal)) return { status: "cancelled" };
+      assertAuthority();
+      const valid = await input.revalidate();
+      if (cancelled(input.signal)) return { status: "cancelled" };
+      assertAuthority();
+      if (!valid) return { status: "automation_blocked", reason: "challenge reset revalidation failed" };
       return { status: "challenge_retry", rediscover: true, revalidate: true };
     }
 
@@ -163,9 +179,16 @@ export class ChallengeEngine {
         timeoutMs: this.options.verificationTimeoutMs ?? 120_000,
       });
       if (cancelled(input.signal)) return { status: "cancelled" };
+      assertAuthority();
       if (provider.status === "received" && input.consumeVerificationCode) {
+        if (!this.store.consumeChallengeRecovery({
+          ...input.authority,
+          kind: "verification_code",
+        }))
+          return { status: "automation_blocked", reason: "verification code recovery exhausted" };
         await input.consumeVerificationCode(provider.code);
         if (cancelled(input.signal)) return { status: "cancelled" };
+        assertAuthority();
         return { status: "challenge_retry", rediscover: true, revalidate: true };
       }
       return this.#handoff({ ...input, kind: "verification_code", url: input.observation.url });
@@ -186,20 +209,22 @@ export class ChallengeEngine {
     rediscover: () => Promise<unknown>;
     revalidate: () => Promise<boolean>;
   }>): Promise<Readonly<{ status: "resumed" | "cancelled" | "automation_blocked" }>> {
-    const handoff = this.store.getChallengeHandoff(input.authority.applicationId);
-    if (!handoff) throw new Error("challenge handoff not found");
-    if (handoff.attemptId !== input.authority.attemptId)
-      throw new Error("attempt authority mismatch");
-    if (handoff.leaseId !== input.authority.leaseId)
-      throw new Error("lease authority mismatch");
-    if (handoff.sessionHandle !== input.sessionHandle)
-      throw new Error("session authority mismatch");
+    const assertAuthority = () => this.store.assertLiveChallengeAuthority({
+      ...input.authority,
+      sessionHandle: input.sessionHandle,
+      permittedStatuses: ["needs_human"],
+      requireHandoff: true,
+    });
+    assertAuthority();
     if (cancelled(input.signal)) return { status: "cancelled" };
     await input.rediscover();
     if (cancelled(input.signal)) return { status: "cancelled" };
+    assertAuthority();
     const valid = await input.revalidate();
     if (cancelled(input.signal)) return { status: "cancelled" };
+    assertAuthority();
     if (!valid) return { status: "automation_blocked" };
+    assertAuthority();
     this.store.resumeChallengeHandoff({ ...input.authority, sessionHandle: input.sessionHandle });
     return { status: "resumed" };
   }
