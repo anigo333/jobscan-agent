@@ -76,6 +76,7 @@ class UploadTransport implements UploadArtifactTransport {
   readonly selected = new Map<string, UploadedFileReadback>();
   readbackOverride?: (locator: StableLocator, selected: UploadedFileReadback | undefined) => UploadedFileReadback | null;
   afterUpload?: (transport: UploadTransport) => void;
+  afterDiscover?: (transport: UploadTransport) => void;
 
   constructor(controls: PageControlObservation[]) { this.controls = structuredClone(controls); }
   async navigate() {}
@@ -90,7 +91,11 @@ class UploadTransport implements UploadArtifactTransport {
   async snapshot(): Promise<PageSnapshot> {
     return { url: "https://example.test", title: "Synthetic", text: "", controls: [] };
   }
-  async discoverControls() { return structuredClone(this.controls); }
+  async discoverControls() {
+    const controls = structuredClone(this.controls);
+    this.afterDiscover?.(this);
+    return controls;
+  }
   async upload(selector: string, filePath: string) {
     this.actions.push(`upload:${selector}`);
     const id = JSON.parse(/^\[id=(.*)\]$/.exec(selector)?.[1] ?? '""') as string;
@@ -298,12 +303,38 @@ test("explicit revalidation detects a file cleared or replaced after a later rer
   fx.profiles.close();
 });
 
+test("explicit revalidation rejects a locator repurposed to another file role", async () => {
+  const fx = await fixture();
+  const transport = new UploadTransport([fileControl("resume", "Resume", "resume")]);
+  const uploaded = await uploadApplicationArtifacts(options(fx, transport));
+  assert.equal(uploaded.status, "uploaded", JSON.stringify(uploaded));
+  if (uploaded.status !== "uploaded") return;
+  transport.controls = [fileControl("resume", "Cover letter", "cover-letter")];
+  const result = await uploaded.revalidate();
+  assert.equal(result.status, "blocked");
+  fx.profiles.close();
+});
+
 test("cancellation prevents browser actions and returns non-success", async () => {
   const fx = await fixture();
   const transport = new UploadTransport([fileControl("resume", "Resume", "resume")]);
   const controller = new AbortController();
   controller.abort();
   const result = await uploadApplicationArtifacts({ ...options(fx, transport), signal: controller.signal });
+  assert.equal(result.status, "cancelled");
+  assert.deepEqual(transport.actions, []);
+  fx.profiles.close();
+});
+
+test("cancellation during control discovery prevents upload and readback", async () => {
+  const fx = await fixture();
+  const transport = new UploadTransport([fileControl("resume", "Resume", "resume")]);
+  const controller = new AbortController();
+  transport.afterDiscover = () => controller.abort();
+  const result = await uploadApplicationArtifacts({
+    ...options(fx, transport),
+    signal: controller.signal,
+  });
   assert.equal(result.status, "cancelled");
   assert.deepEqual(transport.actions, []);
   fx.profiles.close();

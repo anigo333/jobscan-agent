@@ -147,13 +147,18 @@ async function readback(
   prior: NormalizedControl,
   controls: readonly NormalizedControl[],
   audit: readonly UploadedArtifactAudit[],
+  signal?: AbortSignal,
 ): Promise<UploadResult | undefined> {
   const exact = controls.filter((control) => identity(control.locator) === identity(prior.locator));
   const semantic = controls.filter((control) => control.kind === "file" && control.semantic === artifact.role);
-  const control = exact.length === 1 ? exact[0] : semantic.length === 1 ? semantic[0] : undefined;
+  const exactSemantic = exact.filter((control) => control.kind === "file" && control.semantic === artifact.role);
+  const control = exactSemantic.length === 1 ? exactSemantic[0]
+    : exact.length === 0 && semantic.length === 1 ? semantic[0]
+      : undefined;
   if (!control) return blocked(exact.length > 1 || semantic.length > 1 ? "ambiguous_control" : "stale_locator", artifact.role, audit, prior.locator);
   if (!control.visible || control.disabled) return blocked("disabled_control", artifact.role, audit, control.locator);
   if (!transport.readUploadedFile) return blocked("unsupported_browser_mechanic", artifact.role, audit, control.locator);
+  if (signal?.aborted) return { status: "cancelled", audit };
   let observed;
   try { observed = await transport.readUploadedFile(control.locator); }
   catch { return blocked("stale_locator", artifact.role, audit, control.locator); }
@@ -175,27 +180,34 @@ export async function uploadApplicationArtifacts(options: Readonly<{
   const audit: UploadedArtifactAudit[] = [];
   if (options.signal?.aborted) return { status: "cancelled", audit };
   const resume = await authorizeResume(options.resumeStore, options.resumePath, options.expected);
+  if (options.signal?.aborted) return { status: "cancelled", audit };
   if (!resume) return blocked("unauthorized_artifact", "resume", audit);
   const artifacts: AuthorizedArtifact[] = [resume];
   if (options.coverLetter) {
     const cover = await authorizeCoverLetter(options.coverLetter, options.expected);
+    if (options.signal?.aborted) return { status: "cancelled", audit };
     if (!cover) return blocked("unauthorized_artifact", "cover-letter", audit);
     artifacts.push(cover);
   }
   const committed: Array<{ artifact: AuthorizedArtifact; control: NormalizedControl }> = [];
   for (const artifact of artifacts) {
     if (options.signal?.aborted) return { status: "cancelled", audit };
-    const found = exactControl(artifact.role, await discoverNormalizedControls(options.transport, options.adapter));
+    const controls = await discoverNormalizedControls(options.transport, options.adapter);
+    if (options.signal?.aborted) return { status: "cancelled", audit };
+    const found = exactControl(artifact.role, controls);
     if (!found.control) return blocked(found.code!, artifact.role, audit);
     const control = found.control;
     if (!control.visible || control.disabled) return blocked("disabled_control", artifact.role, audit, control.locator);
     const target = selector(control.locator);
     if (!target || !options.transport.readUploadedFile)
       return blocked("unsupported_browser_mechanic", artifact.role, audit, control.locator);
+    if (options.signal?.aborted) return { status: "cancelled", audit };
     try { await options.transport.upload(target, artifact.filePath); }
     catch { return blocked("stale_locator", artifact.role, audit, control.locator); }
     if (options.signal?.aborted) return { status: "cancelled", audit };
-    const failure = await readback(options.transport, artifact, control, await discoverNormalizedControls(options.transport, options.adapter), audit);
+    const rediscovered = await discoverNormalizedControls(options.transport, options.adapter);
+    if (options.signal?.aborted) return { status: "cancelled", audit };
+    const failure = await readback(options.transport, artifact, control, rediscovered, audit, options.signal);
     if (failure) return failure;
     audit.push({ role: artifact.role, artifactHash: artifact.hash, provenance: artifact.provenance, binding: artifact.binding, locatorIdentity: identity(control.locator) });
     committed.push({ artifact, control });
@@ -203,8 +215,10 @@ export async function uploadApplicationArtifacts(options: Readonly<{
   const revalidate = async (): Promise<UploadResult> => {
     if (options.signal?.aborted) return { status: "cancelled", audit };
     const controls = await discoverNormalizedControls(options.transport, options.adapter);
+    if (options.signal?.aborted) return { status: "cancelled", audit };
     for (const entry of committed) {
-      const failure = await readback(options.transport, entry.artifact, entry.control, controls, audit);
+      if (options.signal?.aborted) return { status: "cancelled", audit };
+      const failure = await readback(options.transport, entry.artifact, entry.control, controls, audit, options.signal);
       if (failure) return failure;
     }
     return { status: "uploaded", audit, revalidate };
