@@ -50,11 +50,14 @@ test("all agent and browser runtime dependencies exclude persistence authority",
         /^node:fs(?:\/promises)?$/.test(node.moduleSpecifier.text)
       ) {
         const bindings = node.importClause?.namedBindings;
+        const managedRuntimeOwner =
+          file === path.resolve("src/browser/runtime-manager.ts");
         assert.ok(
           bindings &&
             ts.isNamedImports(bindings) &&
             bindings.elements.every(
               (element) =>
+                managedRuntimeOwner ||
                 (element.propertyName ?? element.name).text === "access",
             ),
           `${file} imports filesystem write authority`,
@@ -75,9 +78,15 @@ test("all agent and browser runtime dependencies exclude persistence authority",
     visit(tree);
 
     for (const dependency of dependencies) {
+      const browserProcessOwner = new Set([
+        path.resolve("src/browser/camoufox-bridge.ts"),
+        path.resolve("src/browser/runtime-manager.ts"),
+      ]);
       assert.doesNotMatch(
         dependency,
-        /(^|[/:-])(sqlite|store|child_process)(?:\.js|\.ts)?$/i,
+        browserProcessOwner.has(file)
+          ? /(^|[/:-])(sqlite|store)(?:\.js|\.ts)?$/i
+          : /(^|[/:-])(sqlite|store|child_process)(?:\.js|\.ts)?$/i,
         `${file} imports persistence dependency ${dependency}`,
       );
       if (!dependency.startsWith(".")) continue;

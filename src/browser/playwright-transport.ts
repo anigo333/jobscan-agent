@@ -1,0 +1,344 @@
+import { access } from "node:fs/promises";
+import { chromium, type Browser, type Locator, type Page } from "playwright";
+import type { BrowserDiagnostic } from "./backends.js";
+import type { BrowserTransport, PageSnapshot } from "./runtime.js";
+import {
+  sanitizeDiagnosticUrl,
+  type PageControlObservation,
+  type PageObservation,
+  type ScreenshotCapture,
+  type StableLocator,
+  type UploadedFileReadback,
+} from "./transport-protocol.js";
+
+export type PlaywrightTransport = Omit<BrowserTransport, "waitFor"> &
+  Readonly<{
+    select(selector: string, value: string): Promise<void>;
+    check(selector: string, checked: boolean): Promise<void>;
+    waitFor(selector: string, signal?: AbortSignal): Promise<void>;
+  }>;
+
+type Options = Readonly<{ headless: boolean; executablePath?: string }>;
+
+function safeError(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  if (/executable|browser.*not found|doesn't exist/i.test(message))
+    return "Playwright Chromium browser executable is missing; run `npx playwright install chromium`";
+  return "Playwright Chromium launch failed";
+}
+
+export async function diagnosePlaywright(
+  options: Partial<Options> = {},
+): Promise<BrowserDiagnostic> {
+  if (options.executablePath) {
+    try {
+      await access(options.executablePath);
+    } catch {
+      return { ready: false, detail: "Playwright browser executable is missing" };
+    }
+  }
+  let browser: Browser | undefined;
+  try {
+    browser = await chromium.launch({
+      headless: options.headless ?? true,
+      executablePath: options.executablePath,
+    });
+    return {
+      ready: true,
+      detail: "Playwright Chromium launched with sandbox enabled",
+    };
+  } catch (error) {
+    return { ready: false, detail: safeError(error) };
+  } finally {
+    await browser?.close();
+  }
+}
+
+function locatorFor(page: Page, selector: string): Locator {
+  const separator = " >> ";
+  const position = selector.indexOf(separator);
+  if (position < 0) return page.locator(selector);
+  return page
+    .frameLocator(selector.slice(0, position))
+    .locator(selector.slice(position + separator.length));
+}
+
+function attributeSelector(name: string, value: string) {
+  return `[${name}=${JSON.stringify(value)}]`;
+}
+
+function locatorFromStable(page: Page, locator: StableLocator): Locator {
+  switch (locator.strategy) {
+    case "test-id":
+      return page.getByTestId(locator.value);
+    case "id":
+      return page.locator(attributeSelector("id", locator.value));
+    case "name":
+      return page.locator(attributeSelector("name", locator.value));
+    case "aria":
+      return page.getByLabel(locator.value);
+    case "role": {
+      const [role, name] = locator.value.split(":", 2);
+      return page.getByRole(role as never, name ? { name } : undefined);
+    }
+    case "css":
+      return page.locator(locator.value);
+  }
+}
+
+function raceAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+  close: () => Promise<void>,
+): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted)
+    return close().then(() => Promise.reject(new Error("browser operation aborted")));
+  return new Promise<T>((resolve, reject) => {
+    let aborted = false;
+    const abort = () => {
+      aborted = true;
+      void close().finally(() => reject(new Error("browser operation aborted")));
+    };
+    signal.addEventListener("abort", abort, { once: true });
+    promise
+      .then(resolve, (error) => {
+        if (!aborted) reject(error);
+      })
+      .finally(() => signal.removeEventListener("abort", abort));
+  });
+}
+
+export async function createPlaywrightTransport(
+  options: Options,
+): Promise<PlaywrightTransport> {
+  const browser = await chromium.launch({
+    headless: options.headless,
+    executablePath: options.executablePath,
+  });
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  const network: PageObservation["network"] = [];
+  const screenshots: string[] = [];
+  let closed = false;
+  page.on("response", (response) => {
+    if (network.length >= 50) return;
+    const request = response.request();
+    network.push({
+      method: request.method(),
+      redactedUrl: sanitizeDiagnosticUrl(response.url()),
+      status: response.status(),
+    });
+  });
+  const active = () => {
+    if (closed) throw new Error("Playwright transport is closed");
+  };
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    await context.close().catch(() => undefined);
+    await browser.close().catch(() => undefined);
+  };
+  return {
+    async navigate(url) {
+      active();
+      await page.goto(url, { waitUntil: "domcontentloaded" });
+    },
+    async waitFor(selector: string, signal?: AbortSignal) {
+      active();
+      await raceAbort(
+        locatorFor(page, selector).waitFor({ state: "attached" }),
+        signal,
+        close,
+      );
+    },
+    async fill(selector, value) {
+      active();
+      await locatorFor(page, selector).fill(value);
+    },
+    async select(selector, value) {
+      active();
+      await locatorFor(page, selector).selectOption(value);
+    },
+    async check(selector, checked) {
+      active();
+      const locator = locatorFor(page, selector);
+      if (checked) await locator.check();
+      else await locator.uncheck();
+    },
+    async read(selector) {
+      active();
+      const locator = locatorFor(page, selector);
+      const type = await locator.getAttribute("type");
+      if (type === "checkbox" || type === "radio")
+        return String(await locator.isChecked());
+      const tag = await locator.evaluate((element) =>
+        element.tagName.toLowerCase(),
+      );
+      if (["input", "textarea", "select"].includes(tag))
+        return locator.inputValue();
+      return locator.textContent();
+    },
+    async upload(selector, filePath) {
+      active();
+      await access(filePath);
+      await locatorFor(page, selector).setInputFiles(filePath);
+    },
+    async click(selector) {
+      active();
+      await locatorFor(page, selector).click();
+    },
+    async snapshot(): Promise<PageSnapshot> {
+      active();
+      const controls = await page
+        .locator("input,textarea,select,button")
+        .evaluateAll((elements) =>
+          elements.map((element) => ({
+            selector: element.id
+              ? `#${element.id}`
+              : element.getAttribute("name")
+                ? `[name=${JSON.stringify(element.getAttribute("name"))}]`
+                : element.tagName.toLowerCase(),
+            value:
+              element instanceof HTMLInputElement &&
+              ["checkbox", "radio"].includes(element.type)
+                ? String(element.checked)
+                : "value" in element
+                  ? String(element.value)
+                  : (element.textContent ?? ""),
+          })),
+        );
+      return {
+        url: page.url(),
+        title: await page.title(),
+        text: (await page.locator("body").innerText()).slice(0, 20_000),
+        controls,
+      };
+    },
+    async discoverControls(): Promise<readonly PageControlObservation[]> {
+      active();
+      return page
+        .locator("input,textarea,select,button")
+        .evaluateAll((elements) =>
+          elements.map((element, index) => {
+            const input = element as HTMLInputElement;
+            const type = input.type?.toLowerCase();
+            const kind =
+              element.tagName === "TEXTAREA"
+                ? "textarea"
+                : element.tagName === "SELECT"
+                  ? "select"
+                  : type === "radio"
+                    ? "radio"
+                    : type === "checkbox"
+                      ? "checkbox-group"
+                      : type === "file"
+                        ? "file"
+                        : type === "hidden"
+                          ? "hidden"
+                          : type === "submit" || element.tagName === "BUTTON"
+                            ? "submit"
+                            : "text";
+            const id = element.id;
+            const name = element.getAttribute("name");
+            const aria = element.getAttribute("aria-label");
+            const label = id
+              ? document
+                  .querySelector(`label[for=${JSON.stringify(id)}]`)
+                  ?.textContent?.trim()
+              : element.closest("label")?.textContent?.trim();
+            return {
+              kind,
+              locator: id
+                ? { strategy: "id", value: id }
+                : name
+                  ? { strategy: "name", value: name }
+                  : aria
+                    ? { strategy: "aria", value: aria }
+                    : {
+                        strategy: "css",
+                        value: `${element.tagName.toLowerCase()}:nth-of-type(${index + 1})`,
+                      },
+              label: aria ?? label ?? null,
+              required: input.required,
+              visible: Boolean(element.getClientRects().length),
+              disabled: input.disabled,
+              ...(type === "radio" || type === "checkbox"
+                ? { checked: input.checked }
+                : {}),
+              ...(element instanceof HTMLSelectElement
+                ? {
+                    options: [...element.options].map((option) => ({
+                      id: option.value || option.text,
+                      label: option.text,
+                      selected: option.selected,
+                    })),
+                  }
+                : {}),
+            } as PageControlObservation;
+          }),
+        );
+    },
+    async observePage(): Promise<PageObservation> {
+      active();
+      const validationErrors = await page
+        .locator(":invalid")
+        .evaluateAll((elements) =>
+          elements
+            .map((element) => (element as HTMLInputElement).validationMessage)
+            .filter(Boolean),
+        );
+      const uploadedFiles = await page
+        .locator('input[type="file"]')
+        .evaluateAll((elements) =>
+          elements.flatMap((element) => {
+            const input = element as HTMLInputElement;
+            return [...(input.files ?? [])].map((file) => ({
+              locatorId: input.id ? `id:${input.id}` : `name:${input.name}`,
+              name: file.name,
+              size: file.size,
+            }));
+          }),
+        );
+      return {
+        url: sanitizeDiagnosticUrl(page.url()),
+        title: await page.title(),
+        redactedText: "[REDACTED]",
+        formPresent: (await page.locator("form").count()) > 0,
+        submitControlPresent:
+          (await page
+            .locator('button[type="submit"],input[type="submit"]')
+            .count()) > 0,
+        validationErrors,
+        network: [...network],
+        screenshots: [...screenshots],
+        uploadedFiles,
+      };
+    },
+    async captureScreenshot(name): Promise<ScreenshotCapture> {
+      active();
+      const bytes = await page.screenshot({
+        type:
+          name.toLowerCase().endsWith(".jpg") ||
+          name.toLowerCase().endsWith(".jpeg")
+            ? "jpeg"
+            : "png",
+      });
+      screenshots.push(name);
+      return { name, bytes };
+    },
+    async readUploadedFile(
+      locator,
+    ): Promise<UploadedFileReadback | null> {
+      active();
+      return locatorFromStable(page, locator).evaluate((element) => {
+        const selected = (element as HTMLInputElement).files?.[0];
+        return selected ? { name: selected.name, size: selected.size } : null;
+      });
+    },
+    async solveChallenge() {
+      return false;
+    },
+    close,
+  };
+}

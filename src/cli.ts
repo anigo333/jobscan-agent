@@ -19,6 +19,12 @@ import {
 } from "./onboarding/profiles.js";
 import { ResumeStore } from "./resume/artifacts.js";
 import { startLocalServer } from "./server/index.js";
+import {
+  camofoxRuntimeDoctor,
+  installCamofoxRuntime,
+  removeCamofoxRuntime,
+} from "./browser/runtime-manager.js";
+import { fileURLToPath } from "node:url";
 function option(args: string[], name: string, def?: string) {
   const i = args.indexOf(name);
   return i >= 0 ? args[i + 1] : def;
@@ -53,6 +59,36 @@ async function main() {
     output(result);
     if (!result.ok) process.exitCode = 1;
     return;
+  }
+  if (command === "browser") {
+    const [action, backend] = rest;
+    if (action === "doctor") {
+      output({ camofox: await camofoxRuntimeDoctor(home) });
+      return;
+    }
+    if (backend !== "camofox")
+      throw new Error("browser install/remove currently supports only camofox");
+    if (action === "remove") {
+      await removeCamofoxRuntime(home);
+      output({ removed: true, backend: "camofox" });
+      return;
+    }
+    if (action === "install") {
+      const sourceWorker = fileURLToPath(
+        new URL("../src/browser/workers/camoufox_worker.py", import.meta.url),
+      );
+      output(
+        await installCamofoxRuntime(home, {
+          version: "0.5.11",
+          provenance: "pypi:camoufox@0.5.11",
+          sourceWorker,
+          python: option(rest, "--python", "python3")!,
+          provision: true,
+        }),
+      );
+      return;
+    }
+    throw new Error(`Unknown browser command: ${action ?? ""}`);
   }
   if (command === "start" && rest.includes("--check")) {
     await loadConfig(home);

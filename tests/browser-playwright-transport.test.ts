@@ -1,0 +1,130 @@
+import assert from "node:assert/strict";
+import { createServer, type Server } from "node:http";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import * as path from "node:path";
+import test from "node:test";
+import {
+  createPlaywrightTransport,
+  diagnosePlaywright,
+} from "../src/browser/playwright-transport.js";
+
+async function fixtureServer(): Promise<{ server: Server; origin: string }> {
+  const server = createServer((request, response) => {
+    if (request.url === "/frame") {
+      response.writeHead(200, { "content-type": "text/html" });
+      response.end('<label>Frame note <textarea id="frame-note"></textarea></label>');
+      return;
+    }
+    if (request.url === "/observe") {
+      response.writeHead(204);
+      response.end();
+      return;
+    }
+    if (request.url === "/storage") {
+      response.writeHead(200, { "content-type": "text/html" });
+      response.end(`<output id="cookie"></output><output id="storage"></output><script>
+        document.querySelector('#cookie').textContent = document.cookie;
+        document.querySelector('#storage').textContent = localStorage.getItem('attempt_storage') || '';
+      </script>`);
+      return;
+    }
+    response.writeHead(200, { "content-type": "text/html" });
+    response.end(`<!doctype html><title>Synthetic application</title>
+      <form id="application">
+        <label>Full name <input id="name" name="name" required></label>
+        <label>Region <select id="region"><option value="">Choose</option><option value="wa">Washington</option></select></label>
+        <fieldset><legend>Mode</legend><label><input type="radio" name="mode" value="remote">Remote</label></fieldset>
+        <label><input id="consent" type="checkbox"> Consent</label>
+        <label>Resume <input id="resume" type="file" required></label>
+        <button id="submit" type="submit">Submit</button>
+      </form>
+      <iframe id="details" src="/frame"></iframe>
+      <script>
+        document.cookie = 'attempt_cookie=one; SameSite=Lax';
+        localStorage.setItem('attempt_storage', 'one');
+        setTimeout(() => {
+          const input = document.createElement('input');
+          input.id = 'late-control'; input.setAttribute('aria-label', 'Late control');
+          document.querySelector('form').append(input);
+        }, 50);
+        fetch('/observe?candidate=private-value');
+      </script>`);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("fixture server did not bind");
+  return { server, origin: `http://127.0.0.1:${address.port}` };
+}
+
+async function closeServer(server: Server) {
+  await new Promise<void>((resolve, reject) =>
+    server.close((error) => (error ? reject(error) : resolve())),
+  );
+}
+
+test("Playwright transport drives isolated real-browser controls, frames, artifacts, observations, cancellation, and shutdown", async () => {
+  const fixture = await fixtureServer();
+  const root = await mkdtemp(path.join(tmpdir(), "jobscan-playwright-"));
+  const upload = path.join(root, "synthetic-resume.txt");
+  await writeFile(upload, "synthetic resume");
+  try {
+    const first = await createPlaywrightTransport({ headless: true });
+    await first.navigate(`${fixture.origin}/apply`);
+    await first.waitFor("#late-control");
+    await first.fill("#name", "Example Candidate");
+    await first.fill("iframe#details >> #frame-note", "Frame text");
+    await first.select("#region", "wa");
+    await first.check("#consent", true);
+    await first.check('input[name="mode"][value="remote"]', true);
+    await first.upload("#resume", upload);
+
+    assert.equal(await first.read("#name"), "Example Candidate");
+    assert.equal(await first.read("iframe#details >> #frame-note"), "Frame text");
+    assert.equal(await first.read("#region"), "wa");
+    assert.equal(await first.read("#consent"), "true");
+    assert.equal(await first.read('input[name="mode"][value="remote"]'), "true");
+    assert.deepEqual(await first.readUploadedFile({ strategy: "id", value: "resume" }), {
+      name: "synthetic-resume.txt",
+      size: 16,
+    });
+
+    const controls = await first.discoverControls();
+    assert.ok(controls.some((control) => control.locator.value === "late-control"));
+    assert.ok(controls.some((control) => control.kind === "file"));
+    const page = await first.observePage();
+    assert.equal(page.formPresent, true);
+    assert.equal(page.submitControlPresent, true);
+    assert.ok(page.network.some((entry) => entry.redactedUrl.endsWith("/observe?[REDACTED]")));
+    assert.equal(JSON.stringify(page).includes("private-value"), false);
+    const screenshot = await first.captureScreenshot("synthetic.png");
+    assert.equal(screenshot.name, "synthetic.png");
+    assert.ok(screenshot.bytes.length > 100);
+
+    const snapshot = await first.snapshot();
+    assert.equal(snapshot.title, "Synthetic application");
+    assert.ok(snapshot.controls.some((control) => control.selector === "#name"));
+    await first.close();
+    await assert.rejects(() => first.snapshot(), /closed/i);
+
+    const second = await createPlaywrightTransport({ headless: true });
+    await second.navigate(`${fixture.origin}/storage`);
+    assert.equal(await second.read("#cookie"), "");
+    assert.equal(await second.read("#storage"), "");
+    const abort = new AbortController();
+    const pending = second.waitFor("#never", abort.signal);
+    abort.abort();
+    await assert.rejects(() => pending, /abort/i);
+    await assert.rejects(() => second.snapshot(), /closed/i);
+  } finally {
+    await closeServer(fixture.server);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Playwright diagnostic reports an exact missing executable gate", async () => {
+  const result = await diagnosePlaywright({ executablePath: path.join(tmpdir(), "missing-jobscan-chromium") });
+  assert.equal(result.ready, false);
+  assert.match(result.detail, /browser executable is missing/i);
+  assert.equal(result.detail.includes(tmpdir()), false);
+});

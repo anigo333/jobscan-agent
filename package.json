@@ -24,6 +24,7 @@
   },
   "files": [
     "dist",
+    "src/browser/workers/camoufox_worker.py",
     "examples",
     "deploy",
     "Dockerfile",
@@ -49,6 +50,7 @@
     "node": ">=22"
   },
   "dependencies": {
+    "playwright": "1.66.1",
     "yaml": "^2.8.1",
     "zod": "^4.1.12"
   },
