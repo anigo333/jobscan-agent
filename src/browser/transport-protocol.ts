@@ -27,8 +27,24 @@ const optionSchema = z
   .strict();
 
 const uploadedFileSchema = z
-  .object({ name: z.string().min(1), size: z.number().int().nonnegative() })
+  .object({
+    name: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._ -]{0,254}$/),
+    size: z.number().int().nonnegative(),
+  })
   .strict();
+
+const screenshotNameSchema = z
+  .string()
+  .regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,250}\.(?:png|jpe?g|webp)$/i);
+
+export const screenshotCaptureSchema = z
+  .object({
+    name: screenshotNameSchema,
+    bytes: z.instanceof(Buffer),
+  })
+  .strict();
+
+export const uploadedFileReadbackSchema = uploadedFileSchema;
 
 export const pageControlObservationSchema = z
   .object({
@@ -54,14 +70,14 @@ const networkObservationSchema = z
 
 export const pageObservationSchema = z
   .object({
-    url: z.string().min(1).max(2048),
+    url: z.url().max(2048),
     title: z.string().max(512),
     redactedText: z.string().max(20_000),
     formPresent: z.boolean(),
     submitControlPresent: z.boolean(),
     validationErrors: z.array(z.string().max(1000)).max(100),
     network: z.array(networkObservationSchema).max(50),
-    screenshots: z.array(z.string().min(1).max(255)).max(20),
+    screenshots: z.array(screenshotNameSchema).max(20),
     uploadedFiles: z
       .array(
         uploadedFileSchema
@@ -81,18 +97,30 @@ export type ScreenshotCapture = Readonly<{ name: string; bytes: Buffer }>;
 export type UploadedFileReadback = z.infer<typeof uploadedFileSchema>;
 
 const sensitiveKey =
-  /^(?:value|token|credential|verification(?:code)?|code|cookie|cookies|path|filepath|contents?|body|authorization)$/i;
+  /(?:value|token|credential|verification(?:code)?|code|cookie|cookies|password|passphrase|api[_-]?key|session(?:id)?|path|filepath|contents?|body|authorization)$/i;
+
+export function sanitizeDiagnosticUrl(value: string): string {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new TypeError("invalid URL observation");
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:")
+    throw new TypeError("unsupported URL observation protocol");
+  url.username = "";
+  url.password = "";
+  url.hash = "";
+  const search = url.search ? "?[REDACTED]" : "";
+  url.search = "";
+  return `${url.toString()}${search}`;
+}
 
 function redactDiagnostic(value: unknown, key?: string): unknown {
   if (key && sensitiveKey.test(key)) return "[REDACTED]";
   if (key && /url$/i.test(key) && typeof value === "string") {
     try {
-      const url = new URL(value);
-      url.username = "";
-      url.password = "";
-      if (url.search) url.search = "?[REDACTED]";
-      url.hash = "";
-      return url.toString();
+      return sanitizeDiagnosticUrl(value);
     } catch {
       return "[REDACTED]";
     }

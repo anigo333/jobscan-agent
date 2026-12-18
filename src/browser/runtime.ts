@@ -1,11 +1,17 @@
 import { access } from "node:fs/promises";
 import type { AttemptContext } from "../agent/runtime.js";
-import type {
-  PageControlObservation,
-  PageObservation,
-  ScreenshotCapture,
-  StableLocator,
-  UploadedFileReadback,
+import {
+  pageControlObservationSchema,
+  pageObservationSchema,
+  sanitizeDiagnosticUrl,
+  screenshotCaptureSchema,
+  stableLocatorSchema,
+  uploadedFileReadbackSchema,
+  type PageControlObservation,
+  type PageObservation,
+  type ScreenshotCapture,
+  type StableLocator,
+  type UploadedFileReadback,
 } from "./transport-protocol.js";
 
 export type BrowserSession = Readonly<{
@@ -187,21 +193,43 @@ export class BrowserWorker {
     const transport = this.#active();
     if (!transport.discoverControls)
       throw new Error("browser backend does not support control discovery");
-    return transport.discoverControls();
+    return pageControlObservationSchema.array().parse(
+      await transport.discoverControls(),
+    );
   }
 
   async observePage(): Promise<PageObservation> {
     const transport = this.#active();
     if (!transport.observePage)
       throw new Error("browser backend does not support page observation");
-    return transport.observePage();
+    const observation = await transport.observePage();
+    if (!observation || typeof observation !== "object")
+      throw new TypeError("invalid page observation");
+    const candidate = observation as PageObservation;
+    const sanitized = {
+      ...candidate,
+      url: sanitizeDiagnosticUrl(candidate.url),
+      network: Array.isArray(candidate.network)
+        ? candidate.network.map((entry) => ({
+            ...entry,
+            redactedUrl: sanitizeDiagnosticUrl(entry.redactedUrl),
+          }))
+        : candidate.network,
+    };
+    return pageObservationSchema.parse(sanitized);
   }
 
   async captureScreenshot(name: string): Promise<ScreenshotCapture> {
     const transport = this.#active();
     if (!transport.captureScreenshot)
       throw new Error("browser backend does not support screenshots");
-    return transport.captureScreenshot(name);
+    const requested = screenshotCaptureSchema.shape.name.parse(name);
+    const capture = screenshotCaptureSchema.parse(
+      await transport.captureScreenshot(requested),
+    );
+    if (capture.name !== requested)
+      throw new Error("screenshot capture name mismatch");
+    return capture;
   }
 
   async readUploadedFile(
@@ -212,7 +240,9 @@ export class BrowserWorker {
       throw new Error(
         "browser backend does not support uploaded-file readback",
       );
-    return transport.readUploadedFile(locator);
+    const validatedLocator = stableLocatorSchema.parse(locator);
+    const readback = await transport.readUploadedFile(validatedLocator);
+    return readback === null ? null : uploadedFileReadbackSchema.parse(readback);
   }
 
   async close(): Promise<void> {

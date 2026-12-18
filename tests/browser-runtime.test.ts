@@ -231,6 +231,139 @@ test("BrowserWorker control discovery represents live controls and redacted obse
   await worker.close();
 });
 
+test("BrowserWorker rejects malformed transport observations at the trust boundary", async () => {
+  const transport = new LiveControlFixtureTransport();
+  const worker = new BrowserWorker({
+    backend: "fixture",
+    openTransport: async () => transport,
+    maxChallengeAttempts: 1,
+  });
+  await worker.openAttempt(attempt("attempt-adversarial-observations"));
+
+  transport.discoverControls = async () =>
+    [
+      {
+        kind: "password",
+        locator: { strategy: "xpath", value: "" },
+        label: "Password",
+        required: "yes",
+        visible: true,
+        disabled: false,
+        value: "private field value",
+      },
+    ] as never;
+  await assert.rejects(() => worker.discoverControls());
+
+  const valid = new LiveControlFixtureTransport().observation;
+  transport.observePage = async () => ({ ...valid, text: "private page text" }) as never;
+  await assert.rejects(() => worker.observePage());
+  transport.observePage = async () =>
+    ({
+      ...valid,
+      network: Array.from({ length: 51 }, () => ({
+        method: "GET",
+        redactedUrl: "https://jobs.example.test/apply?token=private",
+      })),
+    }) as never;
+  await assert.rejects(() => worker.observePage());
+  await worker.close();
+});
+
+test("BrowserWorker sanitizes URL observations before returning them", async () => {
+  const transport = new LiveControlFixtureTransport();
+  transport.observePage = async () => ({
+    ...transport.observation,
+    url: "https://user:pass@jobs.example.test/apply?token=private#fragment",
+    network: [
+      {
+        method: "POST",
+        redactedUrl:
+          "https://network-user:network-pass@jobs.example.test/api?apiKey=private#fragment",
+        status: 422,
+      },
+    ],
+  });
+  const worker = new BrowserWorker({
+    backend: "fixture",
+    openTransport: async () => transport,
+    maxChallengeAttempts: 1,
+  });
+  await worker.openAttempt(attempt("attempt-url-redaction"));
+
+  const observation = await worker.observePage();
+  const serialized = JSON.stringify(observation);
+  for (const secret of [
+    "user",
+    "pass",
+    "token=private",
+    "fragment",
+    "network-user",
+    "network-pass",
+    "apiKey=private",
+  ])
+    assert.equal(serialized.includes(secret), false);
+  assert.equal(observation.url, "https://jobs.example.test/apply?[REDACTED]");
+  assert.equal(
+    observation.network[0]?.redactedUrl,
+    "https://jobs.example.test/api?[REDACTED]",
+  );
+  await worker.close();
+});
+
+test("BrowserWorker rejects unsafe screenshot and upload readback metadata", async () => {
+  const transport = new LiveControlFixtureTransport();
+  const worker = new BrowserWorker({
+    backend: "fixture",
+    openTransport: async () => transport,
+    maxChallengeAttempts: 1,
+  });
+  await worker.openAttempt(attempt("attempt-adversarial-files"));
+
+  transport.captureScreenshot = async () => ({
+    name: "../../escape.png",
+    bytes: Buffer.from("synthetic image"),
+    contents: "private screenshot",
+  }) as never;
+  await assert.rejects(() => worker.captureScreenshot("before-submit.png"));
+
+  transport.captureScreenshot = async () => ({
+    name: "different.png",
+    bytes: Buffer.from("synthetic image"),
+  });
+  await assert.rejects(() => worker.captureScreenshot("before-submit.png"));
+
+  transport.readUploadedFile = async () =>
+    ({
+      name: "/private/candidate/resume.pdf",
+      size: 17,
+      contents: "private resume",
+    }) as never;
+  await assert.rejects(() =>
+    worker.readUploadedFile({ strategy: "id", value: "resume" }),
+  );
+  await worker.close();
+});
+
+test("diagnosticJson redacts common secret names and suffixes", () => {
+  const serialized = diagnosticJson(
+    Object.fromEntries([
+      ["accessToken", "private-access-token"],
+      ["password", "private-password"],
+      ["apiKey", "private-api-key"],
+      ["sessionId", "private-session-id"],
+      ["nestedRefreshToken", "private-refresh-token"],
+    ]),
+  );
+  for (const secret of [
+    "private-access-token",
+    "private-password",
+    "private-api-key",
+    "private-session-id",
+    "private-refresh-token",
+  ])
+    assert.equal(serialized.includes(secret), false);
+});
+
 test("BrowserWorker navigates, re-reads identity and reactive fields, uploads, snapshots, and shuts down", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "jobscan-browser-"));
   const resume = path.join(root, "synthetic-resume.pdf");
