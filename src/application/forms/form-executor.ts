@@ -23,7 +23,7 @@ export type RedactedAnswerAudit = Readonly<{
 }>;
 type BlockCode = "unresolved_answer" | "disabled_control" | "stale_locator" | "ambiguous_rediscovery" | "readback_mismatch" | "unsupported_required_control" | "unsupported_browser_mechanic" | "ungrounded_option";
 export type FormExecutionResult =
-  | Readonly<{ status: "executed"; audit: readonly RedactedAnswerAudit[]; revalidate(): Promise<FormExecutionResult> }>
+  | Readonly<{ status: "executed"; audit: readonly RedactedAnswerAudit[]; revalidate(signal?: AbortSignal): Promise<FormExecutionResult> }>
   | Readonly<{ status: "blocked"; code: BlockCode; audit: readonly RedactedAnswerAudit[]; answerKey: string; provenance?: string; evidenceIds: readonly string[]; locatorIdentity: string }>
   | Readonly<{ status: "cancelled"; audit: readonly RedactedAnswerAudit[] }>;
 
@@ -91,8 +91,9 @@ async function discovered(transport: FormExecutionTransport, adapter: AtsAdapter
   return rediscover(prior, await discoverNormalizedControls(transport, adapter));
 }
 
-async function committedReadback(transport: FormExecutionTransport, adapter: AtsAdapter, field: ExecutableFieldPlan, prior: NormalizedControl) {
+async function committedReadback(transport: FormExecutionTransport, adapter: AtsAdapter, field: ExecutableFieldPlan, prior: NormalizedControl, signal?: AbortSignal) {
   const committed = await discovered(transport, adapter, prior);
+  if (signal?.aborted) return { cancelled: true as const, control: prior };
   if (!committed.control) return { code: committed.code!, control: prior };
   const control = committed.control;
   if (control.disabled || !control.visible) return { code: "disabled_control" as const, control };
@@ -111,8 +112,10 @@ async function committedReadback(transport: FormExecutionTransport, adapter: Ats
   } else {
     const target = selector(control.locator);
     if (!target) return { code: "unsupported_browser_mechanic" as const, control };
+    if (signal?.aborted) return { cancelled: true as const, control };
     try { matches = (await transport.read(target)) === String(value); }
-    catch { return { code: "stale_locator" as const, control }; }
+    catch { return signal?.aborted ? { cancelled: true as const, control } : { code: "stale_locator" as const, control }; }
+    if (signal?.aborted) return { cancelled: true as const, control };
   }
   return matches ? { control } : { code: "readback_mismatch" as const, control };
 }
@@ -128,12 +131,14 @@ export async function executeGroundedFields(options: Readonly<{
     if (options.signal?.aborted) return { status: "cancelled", audit };
     if (field.resolution.status !== "resolved") return blocked("unresolved_answer", field, audit);
     const initial = await discovered(options.transport, options.adapter, field.control);
+    if (options.signal?.aborted) return { status: "cancelled", audit };
     if (!initial.control) return blocked(initial.code!, field, audit);
     let control = initial.control;
     if (control.disabled || !control.visible) return blocked("disabled_control", field, audit, control);
     const value = field.resolution.answer.value;
     let action: AuditAction;
     try {
+      if (options.signal?.aborted) return { status: "cancelled", audit };
       if (control.kind === "text" || control.kind === "textarea") {
         if (control.widget === "react-select" && control.options) {
           const option = groundedOption(control, value);
@@ -170,6 +175,7 @@ export async function executeGroundedFields(options: Readonly<{
           if (selected.size !== value.length || value.some((item) => !groundedOption(control, item))) return blocked("ungrounded_option", field, audit, control);
           if (!options.transport.check) return blocked("unsupported_browser_mechanic", field, audit, control);
           for (const option of control.options) {
+            if (options.signal?.aborted) return { status: "cancelled", audit };
             const optionTarget = optionLocator(option.id);
             const target = optionTarget && selector({ ...optionTarget, ...(control.locator.frame ? { frame: control.locator.frame } : {}) });
             if (!target) return blocked("unsupported_browser_mechanic", field, audit, control);
@@ -185,19 +191,21 @@ export async function executeGroundedFields(options: Readonly<{
         }
       } else return blocked("unsupported_required_control", field, audit, control);
     } catch {
+      if (options.signal?.aborted) return { status: "cancelled", audit };
       return blocked("stale_locator", field, audit, control);
     }
     if (options.signal?.aborted) return { status: "cancelled", audit };
-    const committed = await committedReadback(options.transport, options.adapter, field, control);
+    const committed = await committedReadback(options.transport, options.adapter, field, control, options.signal);
+    if (committed.cancelled) return { status: "cancelled", audit };
     if (committed.code) return blocked(committed.code, field, audit, committed.control);
     control = committed.control;
     audit.push({ answerKey: field.authorityKey, provenance: field.resolution.answer.provenance, evidenceIds: [...(field.evidenceIds ?? [])], action, result: "committed", locatorIdentity: locatorIdentity(control.locator) });
   }
-  const revalidate = async (): Promise<FormExecutionResult> => {
+  const revalidate = async (signal = options.signal): Promise<FormExecutionResult> => {
     for (const field of options.fields) {
-      if (options.signal?.aborted) return { status: "cancelled", audit };
-      const committed = await committedReadback(options.transport, options.adapter, field, field.control);
-      if (options.signal?.aborted) return { status: "cancelled", audit };
+      if (signal?.aborted) return { status: "cancelled", audit };
+      const committed = await committedReadback(options.transport, options.adapter, field, field.control, signal);
+      if (committed.cancelled || signal?.aborted) return { status: "cancelled", audit };
       if (committed.code) return blocked(committed.code, field, audit, committed.control);
     }
     return { status: "executed", audit, revalidate };

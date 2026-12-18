@@ -38,7 +38,7 @@ type BlockCode =
   | "missing_readback"
   | "readback_mismatch";
 export type UploadResult =
-  | Readonly<{ status: "uploaded"; audit: readonly UploadedArtifactAudit[]; revalidate(): Promise<UploadResult> }>
+  | Readonly<{ status: "uploaded"; audit: readonly UploadedArtifactAudit[]; revalidate(signal?: AbortSignal): Promise<UploadResult> }>
   | Readonly<{ status: "blocked"; code: BlockCode; audit: readonly UploadedArtifactAudit[]; role: "resume" | "cover-letter"; locatorIdentity?: string }>
   | Readonly<{ status: "cancelled"; audit: readonly UploadedArtifactAudit[] }>;
 
@@ -161,7 +161,7 @@ async function readback(
   if (signal?.aborted) return { status: "cancelled", audit };
   let observed;
   try { observed = await transport.readUploadedFile(control.locator); }
-  catch { return blocked("stale_locator", artifact.role, audit, control.locator); }
+  catch { return signal?.aborted ? { status: "cancelled", audit } : blocked("stale_locator", artifact.role, audit, control.locator); }
   if (signal?.aborted) return { status: "cancelled", audit };
   if (!observed) return blocked("missing_readback", artifact.role, audit, control.locator);
   if (observed.name !== path.basename(artifact.filePath) || observed.size !== artifact.size || observed.sha256 !== artifact.hash)
@@ -213,13 +213,13 @@ export async function uploadApplicationArtifacts(options: Readonly<{
     audit.push({ role: artifact.role, artifactHash: artifact.hash, provenance: artifact.provenance, binding: artifact.binding, locatorIdentity: identity(control.locator) });
     committed.push({ artifact, control });
   }
-  const revalidate = async (): Promise<UploadResult> => {
-    if (options.signal?.aborted) return { status: "cancelled", audit };
+  const revalidate = async (signal = options.signal): Promise<UploadResult> => {
+    if (signal?.aborted) return { status: "cancelled", audit };
     const controls = await discoverNormalizedControls(options.transport, options.adapter);
-    if (options.signal?.aborted) return { status: "cancelled", audit };
+    if (signal?.aborted) return { status: "cancelled", audit };
     for (const entry of committed) {
-      if (options.signal?.aborted) return { status: "cancelled", audit };
-      const failure = await readback(options.transport, entry.artifact, entry.control, controls, audit, options.signal);
+      if (signal?.aborted) return { status: "cancelled", audit };
+      const failure = await readback(options.transport, entry.artifact, entry.control, controls, audit, signal);
       if (failure) return failure;
     }
     return { status: "uploaded", audit, revalidate };

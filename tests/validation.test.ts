@@ -39,6 +39,8 @@ class ValidationTransport implements BrowserTransport {
   validationErrors: string[] = [];
   afterDiscover?: () => void;
   afterObserve?: () => void;
+  rejectDiscoveryAfterAbort = false;
+  rejectObservationAfterAbort = false;
   constructor(controls: PageControlObservation[]) { this.controls = structuredClone(controls); }
   async navigate() {}
   async waitFor() {}
@@ -46,17 +48,18 @@ class ValidationTransport implements BrowserTransport {
   async solveChallenge() { return false; }
   async close() {}
   async snapshot(): Promise<PageSnapshot> { return { url: "https://ats.example.test/apply", title: "Synthetic", text: "", controls: [] }; }
-  async discoverControls() { const result = structuredClone(this.controls); this.afterDiscover?.(); return result; }
+  async discoverControls() { const result = structuredClone(this.controls); this.afterDiscover?.(); if (this.rejectDiscoveryAfterAbort) throw new Error("synthetic aborted discovery"); return result; }
   async observePage(): Promise<PageObservation> {
     const result = { url: "https://ats.example.test/apply", title: "Synthetic", redactedText: "[REDACTED]", formPresent: true, submitControlPresent: true, validationErrors: [...this.validationErrors], network: [], screenshots: [], uploadedFiles: [] };
     this.afterObserve?.();
+    if (this.rejectObservationAfterAbort) throw new Error("synthetic aborted observation");
     return result;
   }
   #id(selector: string) { const raw = /^\[id=(.*)\]$/.exec(selector)?.[1]; return raw === undefined ? undefined : JSON.parse(raw) as string; }
   async fill(selector: string, value: string) { this.actions.push(`fill:${selector}`); this.values.set(this.#id(selector)!, value); }
   async select(selector: string, value: string) { this.actions.push(`select:${selector}`); const control = this.controls.find(({ locator }) => locator.value === this.#id(selector)); if (!control) throw new Error("stale"); control.options = control.options?.map((option) => ({ ...option, selected: option.id === value })); }
   async check(selector: string, checked: boolean) { this.actions.push(`check:${selector}:${checked}`); const id = this.#id(selector); const control = this.controls.find(({ locator }) => locator.value === id); if (!control) throw new Error("stale"); control.checked = checked; }
-  async read(selector: string) { return this.values.get(this.#id(selector)!) ?? null; }
+  async read(selector: string) { this.actions.push(`read:${selector}`); return this.values.get(this.#id(selector)!) ?? null; }
 }
 
 async function executed(transport: ValidationTransport, fields: readonly ExecutableFieldPlan[]): Promise<Extract<FormExecutionResult, { status: "executed" }>> {
@@ -256,6 +259,42 @@ test("abort immediately after discovery prevents committed-state readback", asyn
   });
   assert.equal(result.status, "cancelled");
   assert.equal(readbacks, 0);
+});
+
+test("abort inside committed-field rediscovery prevents its later transport read", async () => {
+  const state = await setup([observed("name", "Name", "text")], ["Synthetic Person"]);
+  const controller = new AbortController();
+  let validationDiscoveries = 0;
+  state.transport.actions.length = 0;
+  state.transport.afterDiscover = () => {
+    validationDiscoveries += 1;
+    if (validationDiscoveries === 2) controller.abort();
+  };
+  const result = await validate(state, { signal: controller.signal });
+  assert.equal(result.status, "cancelled");
+  assert.equal(validationDiscoveries, 2);
+  assert.deepEqual(state.transport.actions, []);
+});
+
+test("abort-and-reject at validation awaits remains terminal cancellation", async () => {
+  for (const boundary of ["discovery", "page-observation", "repair"] as const) {
+    const state = await setup([observed("name", "Name", "text")], ["Synthetic Person"]);
+    const controller = new AbortController();
+    if (boundary === "discovery") {
+      state.transport.afterDiscover = () => controller.abort();
+      state.transport.rejectDiscoveryAfterAbort = true;
+    } else if (boundary === "page-observation") {
+      state.transport.afterObserve = () => controller.abort();
+      state.transport.rejectObservationAfterAbort = true;
+    } else {
+      state.transport.values.set("name", "");
+    }
+    const result = await validate(state, {
+      signal: controller.signal,
+      ...(boundary === "repair" ? { repair: async () => { controller.abort(); throw new Error("synthetic aborted repair"); } } : {}),
+    });
+    assert.equal(result.status, "cancelled", boundary);
+  }
 });
 
 async function validationFixture(): Promise<{ server: Server; origin: string }> {

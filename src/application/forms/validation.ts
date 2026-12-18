@@ -93,15 +93,17 @@ async function validatePass(options: ValidationOptions, committedFields: Committ
   if (options.signal?.aborted) return { result: { status: "cancelled", repairAttempts }, repairable: false };
   let controls: readonly NormalizedControl[];
   try { controls = await discoverNormalizedControls(options.transport, options.adapter); }
-  catch { return { result: block("unsupported_browser_mechanic", repairAttempts), repairable: false }; }
+  catch { return options.signal?.aborted
+    ? { result: { status: "cancelled", repairAttempts }, repairable: false }
+    : { result: block("unsupported_browser_mechanic", repairAttempts), repairable: false }; }
   if (options.signal?.aborted) return { result: { status: "cancelled", repairAttempts }, repairable: false };
   const census = plannedControls(options.fields, controls, repairAttempts);
   if (!(census instanceof Map)) return { result: census, repairable: false };
-  const fieldState = await committedFields.revalidate();
+  const fieldState = await committedFields.revalidate(options.signal);
   if (options.signal?.aborted) return { result: { status: "cancelled", repairAttempts }, repairable: false };
   if (fieldState.status !== "executed") return fieldFailure(fieldState, options.fields, repairAttempts);
   if (committedUploads) {
-    const uploadState = await committedUploads.revalidate();
+    const uploadState = await committedUploads.revalidate(options.signal);
     if (options.signal?.aborted) return { result: { status: "cancelled", repairAttempts }, repairable: false };
     if (uploadState.status === "cancelled") return { result: { status: "cancelled", repairAttempts }, repairable: false };
     if (uploadState.status !== "uploaded") return { result: block("committed_state_reset", repairAttempts), repairable: ["missing_readback", "readback_mismatch"].includes(uploadState.code) };
@@ -109,7 +111,9 @@ async function validatePass(options: ValidationOptions, committedFields: Committ
   if (!options.transport.observePage) return { result: block("unsupported_browser_mechanic", repairAttempts), repairable: false };
   let page;
   try { page = await options.transport.observePage(); }
-  catch { return { result: block("unsupported_browser_mechanic", repairAttempts), repairable: false }; }
+  catch { return options.signal?.aborted
+    ? { result: { status: "cancelled", repairAttempts }, repairable: false }
+    : { result: block("unsupported_browser_mechanic", repairAttempts), repairable: false }; }
   if (options.signal?.aborted) return { result: { status: "cancelled", repairAttempts }, repairable: false };
   if (page.validationErrors.length > 0) return { result: block("page_validation_error", repairAttempts), repairable: false };
   return { result: { status: "validated", repairAttempts }, repairable: false };
@@ -118,7 +122,12 @@ export async function validateApplicationForm(options: ValidationOptions): Promi
   const initial = await validatePass(options, options.committedFields, options.committedUploads, 0);
   if (initial.result.status !== "blocked" || !initial.repairable || !options.repair) return initial.result;
   if (options.signal?.aborted) return { status: "cancelled", repairAttempts: 0 };
-  const repaired = await options.repair();
+  let repaired: RepairResult;
+  try { repaired = await options.repair(); }
+  catch (error) {
+    if (options.signal?.aborted) return { status: "cancelled", repairAttempts: 1 };
+    throw error;
+  }
   if (options.signal?.aborted) return { status: "cancelled", repairAttempts: 1 };
   return (await validatePass(options, repaired.committedFields, repaired.committedUploads, 1)).result;
 }
