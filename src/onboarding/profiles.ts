@@ -1,5 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  writeFileSync,
+} from "node:fs";
 import { readFile } from "node:fs/promises";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -131,6 +137,7 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
         "ALTER TABLE profile_facts ADD COLUMN evidence_json TEXT NOT NULL DEFAULT '{}'",
       );
     this.migrateCurrentAnswerFiles();
+    this.migrateCurrentEmployerAnswerFiles();
   }
 
   raw() {
@@ -189,6 +196,47 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
     privateFile(this.answerFile(profileId), YAML.stringify(parsed));
     return parsed.answers;
   }
+  private employerAnswerFile(profileId: string, employer: string) {
+    return path.join(
+      this.profilesRoot,
+      profileId,
+      "employers",
+      employer,
+      "answers.yaml",
+    );
+  }
+  private employerVersionAnswerFile(
+    profileId: string,
+    employer: string,
+    version: number,
+  ) {
+    return path.join(
+      this.profilesRoot,
+      profileId,
+      "employers",
+      employer,
+      "versions",
+      String(version),
+      "answers.yaml",
+    );
+  }
+  private readAnswerFile(file: string): ProfileAnswers {
+    return answersSchema.parse(YAML.parse(readFileSync(file, "utf8"))).answers;
+  }
+  private writeEmployerAnswers(
+    profileId: string,
+    employer: string,
+    answers: ProfileAnswers,
+    version?: number,
+  ) {
+    const parsed = answersSchema.parse({ schemaVersion: 1, answers });
+    privateFile(
+      version === undefined
+        ? this.employerAnswerFile(profileId, employer)
+        : this.employerVersionAnswerFile(profileId, employer, version),
+      YAML.stringify(parsed),
+    );
+  }
   private migrateCurrentAnswerFiles() {
     const rows = this.db.prepare("SELECT id FROM profiles").all() as Array<{
       id: string;
@@ -218,6 +266,54 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
           continue;
         }
         throw error;
+      }
+    }
+  }
+  private migrateCurrentEmployerAnswerFiles() {
+    const rows = this.db
+      .prepare("SELECT id,current_version FROM profiles")
+      .all() as Array<{ id: string; current_version: number }>;
+    for (const row of rows) {
+      const employersRoot = path.join(this.profilesRoot, row.id, "employers");
+      let employers: string[];
+      try {
+        employers = readdirSync(employersRoot, { withFileTypes: true })
+          .filter((entry) => entry.isDirectory())
+          .map((entry) => entry.name);
+      } catch (error) {
+        if (
+          error instanceof Error &&
+          "code" in error &&
+          (error as NodeJS.ErrnoException).code === "ENOENT"
+        )
+          continue;
+        throw error;
+      }
+      for (const employer of employers) {
+        try {
+          readFileSync(
+            this.employerVersionAnswerFile(
+              row.id,
+              employer,
+              row.current_version,
+            ),
+          );
+        } catch (error) {
+          if (
+            error instanceof Error &&
+            "code" in error &&
+            (error as NodeJS.ErrnoException).code === "ENOENT"
+          ) {
+            this.writeEmployerAnswers(
+              row.id,
+              employer,
+              this.readAnswerFile(this.employerAnswerFile(row.id, employer)),
+              row.current_version,
+            );
+            continue;
+          }
+          throw error;
+        }
       }
     }
   }
@@ -310,6 +406,35 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
       path.join(directory, "versions", String(version), "manifest.json"),
       manifestJson,
     );
+    const employersRoot = path.join(directory, "employers");
+    try {
+      for (const entry of readdirSync(employersRoot, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        try {
+          this.writeEmployerAnswers(
+            row.id,
+            entry.name,
+            this.readAnswerFile(this.employerAnswerFile(row.id, entry.name)),
+            version,
+          );
+        } catch (error) {
+          if (
+            error instanceof Error &&
+            "code" in error &&
+            (error as NodeJS.ErrnoException).code === "ENOENT"
+          )
+            continue;
+          throw error;
+        }
+      }
+    } catch (error) {
+      if (!(
+        error instanceof Error &&
+        "code" in error &&
+        (error as NodeJS.ErrnoException).code === "ENOENT"
+      ))
+        throw error;
+    }
     return { version, manifestHash };
   }
 
@@ -399,7 +524,9 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
     this.db.exec("BEGIN IMMEDIATE");
     try {
       this.writeAnswers(row.id, parsed);
-      this.event(row.id, "answers.replaced", { keys: Object.keys(parsed).sort() });
+      this.event(row.id, "answers.replaced", {
+        keys: Object.keys(parsed).sort(),
+      });
       const result = this.snapshot(row, row.current_version + 1);
       this.db.exec("COMMIT");
       return result;
@@ -415,15 +542,30 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
     slugSchema.parse(employer);
     const parsed = answersSchema.parse({ schemaVersion: 1, answers }).answers;
     const frozen = this.showVersion(slug, row.current_version).answers;
-    const conflicts = Object.keys(parsed).filter((key) => Object.hasOwn(frozen, key));
+    const conflicts = Object.keys(parsed).filter((key) =>
+      Object.hasOwn(frozen, key),
+    );
     if (conflicts.length)
       throw new Error(
         `employer answers cannot override frozen generic authority: ${conflicts.join(", ")}`,
       );
-    privateFile(
-      path.join(this.profilesRoot, row.id, "employers", employer, "answers.yaml"),
-      YAML.stringify({ schemaVersion: 1, answers: parsed }),
-    );
+    let version = row.current_version;
+    try {
+      this.readAnswerFile(
+        this.employerVersionAnswerFile(row.id, employer, version),
+      );
+      version = this.snapshot(row, version + 1).version;
+    } catch (error) {
+      if (!(
+        error instanceof Error &&
+        "code" in error &&
+        (error as NodeJS.ErrnoException).code === "ENOENT"
+      ))
+        throw error;
+    }
+    this.writeEmployerAnswers(row.id, employer, parsed);
+    this.writeEmployerAnswers(row.id, employer, parsed, version);
+    return { version };
   }
   answersForVersion(slug: string, version: number, employer?: string) {
     const generic = this.showVersion(slug, version).answers;
@@ -431,20 +573,9 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
     slugSchema.parse(employer);
     const row = this.row(slug);
     try {
-      const overlay = answersSchema.parse(
-        YAML.parse(
-          readFileSync(
-            path.join(
-              this.profilesRoot,
-              row.id,
-              "employers",
-              employer,
-              "answers.yaml",
-            ),
-            "utf8",
-          ),
-        ),
-      ).answers;
+      const overlay = this.readAnswerFile(
+        this.employerVersionAnswerFile(row.id, employer, version),
+      );
       const conflicts = Object.keys(overlay).filter((key) =>
         Object.hasOwn(generic, key),
       );
