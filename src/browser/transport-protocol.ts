@@ -97,7 +97,7 @@ export type ScreenshotCapture = Readonly<{ name: string; bytes: Buffer }>;
 export type UploadedFileReadback = z.infer<typeof uploadedFileSchema>;
 
 const sensitiveKey =
-  /(?:value|token|credential|verification(?:code)?|code|cookie|cookies|password|passphrase|api[_-]?key|session(?:id)?|path|filepath|contents?|body|authorization)$/i;
+  /(?:value|token|credential|verification(?:code)?|code|cookie|cookies|password|passphrase|api[_-]?key|secret|secret[_-]?access[_-]?key|private[_-]?key|session(?:id)?|path|filepath|contents?|body|authorization)$/i;
 
 export function sanitizeDiagnosticUrl(value: string): string {
   let url: URL;

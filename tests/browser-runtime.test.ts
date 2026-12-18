@@ -352,6 +352,10 @@ test("diagnosticJson redacts common secret names and suffixes", () => {
       ["apiKey", "private-api-key"],
       ["sessionId", "private-session-id"],
       ["nestedRefreshToken", "private-refresh-token"],
+      ["clientSecret", "private-client-secret"],
+      ["secretAccessKey", "private-secret-access-key"],
+      ["privateKey", "private-signing-key"],
+      ["secret", "private-exact-secret"],
     ]),
   );
   for (const secret of [
@@ -360,6 +364,10 @@ test("diagnosticJson redacts common secret names and suffixes", () => {
     "private-api-key",
     "private-session-id",
     "private-refresh-token",
+    "private-client-secret",
+    "private-secret-access-key",
+    "private-signing-key",
+    "private-exact-secret",
   ])
     assert.equal(serialized.includes(secret), false);
 });
