@@ -77,6 +77,7 @@ class UploadTransport implements UploadArtifactTransport {
   readbackOverride?: (locator: StableLocator, selected: UploadedFileReadback | undefined) => UploadedFileReadback | null;
   afterUpload?: (transport: UploadTransport) => void;
   afterDiscover?: (transport: UploadTransport) => void;
+  afterReadback?: (transport: UploadTransport) => void;
 
   constructor(controls: PageControlObservation[]) { this.controls = structuredClone(controls); }
   async navigate() {}
@@ -110,9 +111,11 @@ class UploadTransport implements UploadArtifactTransport {
   async readUploadedFile(stable: StableLocator) {
     this.actions.push(`read:${stable.value}`);
     const selected = this.selected.get(stable.value);
-    return this.readbackOverride
+    const observed = this.readbackOverride
       ? this.readbackOverride(stable, selected)
       : selected ?? null;
+    this.afterReadback?.(this);
+    return observed;
   }
 }
 
@@ -337,5 +340,39 @@ test("cancellation during control discovery prevents upload and readback", async
   });
   assert.equal(result.status, "cancelled");
   assert.deepEqual(transport.actions, []);
+  fx.profiles.close();
+});
+
+test("cancellation during initial upload readback rejects valid metadata without success", async () => {
+  const fx = await fixture();
+  const transport = new UploadTransport([fileControl("resume", "Resume", "resume")]);
+  const controller = new AbortController();
+  transport.afterReadback = () => controller.abort();
+  const result = await uploadApplicationArtifacts({
+    ...options(fx, transport),
+    signal: controller.signal,
+  });
+  assert.equal(result.status, "cancelled");
+  assert.deepEqual(result.audit, []);
+  assert.deepEqual(transport.actions, ['upload:[id="resume"]', "read:resume"]);
+  fx.profiles.close();
+});
+
+test("cancellation during explicit revalidation readback rejects valid metadata without later success", async () => {
+  const fx = await fixture();
+  const transport = new UploadTransport([fileControl("resume", "Resume", "resume")]);
+  const controller = new AbortController();
+  const uploaded = await uploadApplicationArtifacts({
+    ...options(fx, transport),
+    signal: controller.signal,
+  });
+  assert.equal(uploaded.status, "uploaded", JSON.stringify(uploaded));
+  if (uploaded.status !== "uploaded") return;
+  const actionsBeforeRevalidation = [...transport.actions];
+  transport.afterReadback = () => controller.abort();
+  const result = await uploaded.revalidate();
+  assert.equal(result.status, "cancelled");
+  assert.deepEqual(result.audit, uploaded.audit);
+  assert.deepEqual(transport.actions, [...actionsBeforeRevalidation, "read:resume"]);
   fx.profiles.close();
 });

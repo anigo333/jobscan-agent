@@ -162,6 +162,7 @@ async function readback(
   let observed;
   try { observed = await transport.readUploadedFile(control.locator); }
   catch { return blocked("stale_locator", artifact.role, audit, control.locator); }
+  if (signal?.aborted) return { status: "cancelled", audit };
   if (!observed) return blocked("missing_readback", artifact.role, audit, control.locator);
   if (observed.name !== path.basename(artifact.filePath) || observed.size !== artifact.size || observed.sha256 !== artifact.hash)
     return blocked("readback_mismatch", artifact.role, audit, control.locator);
