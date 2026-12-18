@@ -4,6 +4,8 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  renameSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { readFile } from "node:fs/promises";
@@ -98,7 +100,13 @@ function privateDirectory(directory: string) {
 }
 function privateFile(file: string, value: string) {
   privateDirectory(path.dirname(file));
-  writeFileSync(file, value, { mode: 0o600 });
+  const temporary = `${file}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(temporary, value, { mode: 0o600 });
+    renameSync(temporary, file);
+  } finally {
+    rmSync(temporary, { force: true });
+  }
   if (process.platform !== "win32") chmodSync(file, 0o600);
 }
 
@@ -118,11 +126,14 @@ CREATE TABLE IF NOT EXISTS profiles(id TEXT PRIMARY KEY,slug TEXT NOT NULL UNIQU
 CREATE TABLE IF NOT EXISTS profile_facts(profile_id TEXT NOT NULL,id TEXT NOT NULL,field TEXT NOT NULL,value_json TEXT NOT NULL,authority TEXT NOT NULL,provenance TEXT NOT NULL,PRIMARY KEY(profile_id,id),FOREIGN KEY(profile_id) REFERENCES profiles(id));
 CREATE TABLE IF NOT EXISTS profile_fact_revisions(id INTEGER PRIMARY KEY,profile_id TEXT NOT NULL,fact_id TEXT NOT NULL,revision INTEGER NOT NULL,field TEXT NOT NULL,value_json TEXT NOT NULL,authority TEXT NOT NULL,provenance TEXT NOT NULL,state TEXT NOT NULL,created_at TEXT NOT NULL,UNIQUE(profile_id,fact_id,revision),FOREIGN KEY(profile_id) REFERENCES profiles(id));
 CREATE TABLE IF NOT EXISTS profile_versions(profile_id TEXT NOT NULL,version INTEGER NOT NULL,manifest_hash TEXT NOT NULL,manifest_json TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(profile_id,version),FOREIGN KEY(profile_id) REFERENCES profiles(id));
+CREATE TABLE IF NOT EXISTS profile_employer_answers(profile_id TEXT NOT NULL,employer TEXT NOT NULL,version INTEGER NOT NULL,answers_json TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(profile_id,employer,version),FOREIGN KEY(profile_id,version) REFERENCES profile_versions(profile_id,version));
 CREATE TABLE IF NOT EXISTS profile_events(id INTEGER PRIMARY KEY,profile_id TEXT NOT NULL,type TEXT NOT NULL,payload_json TEXT NOT NULL,created_at TEXT NOT NULL,FOREIGN KEY(profile_id) REFERENCES profiles(id));
 CREATE TABLE IF NOT EXISTS profile_imports(id TEXT PRIMARY KEY,profile_id TEXT NOT NULL,source_path TEXT NOT NULL,source_hash TEXT NOT NULL,status TEXT NOT NULL,created_at TEXT NOT NULL,FOREIGN KEY(profile_id) REFERENCES profiles(id));
 CREATE TABLE IF NOT EXISTS profile_import_items(import_id TEXT NOT NULL,fact_id TEXT NOT NULL,field TEXT NOT NULL,value_json TEXT NOT NULL,status TEXT NOT NULL,PRIMARY KEY(import_id,fact_id),FOREIGN KEY(import_id) REFERENCES profile_imports(id));
 CREATE TRIGGER IF NOT EXISTS profile_versions_no_update BEFORE UPDATE ON profile_versions BEGIN SELECT RAISE(ABORT,'profile versions are immutable'); END;
 CREATE TRIGGER IF NOT EXISTS profile_versions_no_delete BEFORE DELETE ON profile_versions BEGIN SELECT RAISE(ABORT,'profile versions are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS profile_employer_answers_no_update BEFORE UPDATE ON profile_employer_answers BEGIN SELECT RAISE(ABORT,'profile employer answers are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS profile_employer_answers_no_delete BEFORE DELETE ON profile_employer_answers BEGIN SELECT RAISE(ABORT,'profile employer answers are immutable'); END;
 CREATE TRIGGER IF NOT EXISTS profile_fact_revisions_no_update BEFORE UPDATE ON profile_fact_revisions BEGIN SELECT RAISE(ABORT,'fact revisions are immutable'); END;
 CREATE TRIGGER IF NOT EXISTS profile_fact_revisions_no_delete BEFORE DELETE ON profile_fact_revisions BEGIN SELECT RAISE(ABORT,'fact revisions are immutable'); END;
 CREATE TRIGGER IF NOT EXISTS profile_events_no_update BEFORE UPDATE ON profile_events BEGIN SELECT RAISE(ABORT,'profile events are immutable'); END;
@@ -137,7 +148,7 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
         "ALTER TABLE profile_facts ADD COLUMN evidence_json TEXT NOT NULL DEFAULT '{}'",
       );
     this.migrateCurrentAnswerFiles();
-    this.migrateCurrentEmployerAnswerFiles();
+    this.migrateVersionedEmployerAnswerFiles();
   }
 
   raw() {
@@ -269,10 +280,10 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
       }
     }
   }
-  private migrateCurrentEmployerAnswerFiles() {
+  private migrateVersionedEmployerAnswerFiles() {
     const rows = this.db
-      .prepare("SELECT id,current_version FROM profiles")
-      .all() as Array<{ id: string; current_version: number }>;
+      .prepare("SELECT id FROM profiles")
+      .all() as Array<{ id: string }>;
     for (const row of rows) {
       const employersRoot = path.join(this.profilesRoot, row.id, "employers");
       let employers: string[];
@@ -290,29 +301,44 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
         throw error;
       }
       for (const employer of employers) {
+        const versionsRoot = path.join(
+          this.profilesRoot,
+          row.id,
+          "employers",
+          employer,
+          "versions",
+        );
+        let versions: number[];
         try {
-          readFileSync(
-            this.employerVersionAnswerFile(
-              row.id,
-              employer,
-              row.current_version,
-            ),
-          );
+          versions = readdirSync(versionsRoot, { withFileTypes: true })
+            .filter((entry) => entry.isDirectory() && /^\d+$/.test(entry.name))
+            .map((entry) => Number(entry.name));
         } catch (error) {
           if (
             error instanceof Error &&
             "code" in error &&
             (error as NodeJS.ErrnoException).code === "ENOENT"
-          ) {
-            this.writeEmployerAnswers(
+          )
+            continue;
+          throw error;
+        }
+        for (const version of versions) {
+          const answers = this.readAnswerFile(
+            this.employerVersionAnswerFile(row.id, employer, version),
+          );
+          this.db
+            .prepare(
+              "INSERT OR IGNORE INTO profile_employer_answers(profile_id,employer,version,answers_json,created_at) SELECT ?,?,?,?,? WHERE EXISTS(SELECT 1 FROM profile_versions WHERE profile_id=? AND version=?)",
+            )
+            .run(
               row.id,
               employer,
-              this.readAnswerFile(this.employerAnswerFile(row.id, employer)),
-              row.current_version,
+              version,
+              JSON.stringify(answers),
+              this.now(),
+              row.id,
+              version,
             );
-            continue;
-          }
-          throw error;
         }
       }
     }
@@ -357,7 +383,11 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
       );
     return revision;
   }
-  private snapshot(row: ProfileRow, version: number) {
+  private snapshot(
+    row: ProfileRow,
+    version: number,
+    employerOverrides: Record<string, ProfileAnswers> = {},
+  ) {
     const facts = this.facts(row.id);
     const answers = this.answers(row.id);
     const manifest = {
@@ -378,6 +408,35 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
         "INSERT INTO profile_versions(profile_id,version,manifest_hash,manifest_json,created_at) VALUES(?,?,?,?,?)",
       )
       .run(row.id, version, manifestHash, manifestJson, this.now());
+    const employerAnswers = new Map<string, ProfileAnswers>();
+    if (row.current_version > 0) {
+      const previous = this.db
+        .prepare(
+          "SELECT employer,answers_json FROM profile_employer_answers WHERE profile_id=? AND version=? ORDER BY employer",
+        )
+        .all(row.id, row.current_version) as Array<{
+        employer: string;
+        answers_json: string;
+      }>;
+      for (const item of previous)
+        employerAnswers.set(
+          item.employer,
+          answersSchema.parse({
+            schemaVersion: 1,
+            answers: JSON.parse(item.answers_json),
+          }).answers,
+        );
+    }
+    for (const [employer, overlay] of Object.entries(employerOverrides))
+      employerAnswers.set(employer, overlay);
+    for (const [employer, overlay] of employerAnswers) {
+      this.db
+        .prepare(
+          "INSERT INTO profile_employer_answers(profile_id,employer,version,answers_json,created_at) VALUES(?,?,?,?,?)",
+        )
+        .run(row.id, employer, version, JSON.stringify(overlay), this.now());
+      this.writeEmployerAnswers(row.id, employer, overlay, version);
+    }
     this.db
       .prepare("UPDATE profiles SET current_version=? WHERE id=?")
       .run(version, row.id);
@@ -406,35 +465,6 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
       path.join(directory, "versions", String(version), "manifest.json"),
       manifestJson,
     );
-    const employersRoot = path.join(directory, "employers");
-    try {
-      for (const entry of readdirSync(employersRoot, { withFileTypes: true })) {
-        if (!entry.isDirectory()) continue;
-        try {
-          this.writeEmployerAnswers(
-            row.id,
-            entry.name,
-            this.readAnswerFile(this.employerAnswerFile(row.id, entry.name)),
-            version,
-          );
-        } catch (error) {
-          if (
-            error instanceof Error &&
-            "code" in error &&
-            (error as NodeJS.ErrnoException).code === "ENOENT"
-          )
-            continue;
-          throw error;
-        }
-      }
-    } catch (error) {
-      if (!(
-        error instanceof Error &&
-        "code" in error &&
-        (error as NodeJS.ErrnoException).code === "ENOENT"
-      ))
-        throw error;
-    }
     return { version, manifestHash };
   }
 
@@ -549,12 +579,10 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
       throw new Error(
         `employer answers cannot override frozen generic authority: ${conflicts.join(", ")}`,
       );
-    let version = row.current_version;
+    const mutableFile = this.employerAnswerFile(row.id, employer);
+    let previous: string | undefined;
     try {
-      this.readAnswerFile(
-        this.employerVersionAnswerFile(row.id, employer, version),
-      );
-      version = this.snapshot(row, version + 1).version;
+      previous = readFileSync(mutableFile, "utf8");
     } catch (error) {
       if (!(
         error instanceof Error &&
@@ -563,36 +591,44 @@ CREATE TRIGGER IF NOT EXISTS profile_import_items_no_delete BEFORE DELETE ON pro
       ))
         throw error;
     }
-    this.writeEmployerAnswers(row.id, employer, parsed);
-    this.writeEmployerAnswers(row.id, employer, parsed, version);
-    return { version };
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = this.snapshot(row, row.current_version + 1, {
+        [employer]: parsed,
+      });
+      this.writeEmployerAnswers(row.id, employer, parsed);
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      if (previous === undefined) rmSync(mutableFile, { force: true });
+      else privateFile(mutableFile, previous);
+      throw error;
+    }
   }
   answersForVersion(slug: string, version: number, employer?: string) {
     const generic = this.showVersion(slug, version).answers;
     if (!employer) return generic;
     slugSchema.parse(employer);
     const row = this.row(slug);
-    try {
-      const overlay = this.readAnswerFile(
-        this.employerVersionAnswerFile(row.id, employer, version),
-      );
-      const conflicts = Object.keys(overlay).filter((key) =>
-        Object.hasOwn(generic, key),
-      );
-      if (conflicts.length)
-        throw new Error(
-          `employer answers cannot override frozen generic authority: ${conflicts.join(", ")}`,
-        );
-      return { ...generic, ...overlay };
-    } catch (error) {
-      if (
-        error instanceof Error &&
-        "code" in error &&
-        (error as NodeJS.ErrnoException).code === "ENOENT"
+    const stored = this.db
+      .prepare(
+        "SELECT answers_json FROM profile_employer_answers WHERE profile_id=? AND employer=? AND version=?",
       )
-        return generic;
-      throw error;
-    }
+      .get(row.id, employer, version) as { answers_json: string } | undefined;
+    if (!stored) return generic;
+    const overlay = answersSchema.parse({
+      schemaVersion: 1,
+      answers: JSON.parse(stored.answers_json),
+    }).answers;
+    const conflicts = Object.keys(overlay).filter((key) =>
+      Object.hasOwn(generic, key),
+    );
+    if (conflicts.length)
+      throw new Error(
+        `employer answers cannot override frozen generic authority: ${conflicts.join(", ")}`,
+      );
+    return { ...generic, ...overlay };
   }
   verifyVersion(slug: string, version: number) {
     const row = this.row(slug);

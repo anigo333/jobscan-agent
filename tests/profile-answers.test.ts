@@ -1,8 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import * as YAML from "yaml";
 import { AuthoritativeAnswers } from "../src/application/answers.js";
 import { ProfileStore } from "../src/onboarding/profiles.js";
@@ -165,7 +166,7 @@ test("private employer overlays may add optional answers but cannot override fro
     "contact.email": { value: "candidate@example.test", provenance: "owner" },
   }).version;
 
-  profiles.setEmployerAnswers("synthetic", "synthetic-co", {
+  const overlayVersion = profiles.setEmployerAnswers("synthetic", "synthetic-co", {
     "application.referral": {
       value: "Synthetic referral",
       provenance: "owner",
@@ -173,6 +174,16 @@ test("private employer overlays may add optional answers but cannot override fro
   });
   assert.deepEqual(
     profiles.answersForVersion("synthetic", version, "synthetic-co"),
+    {
+      "contact.email": { value: "candidate@example.test", provenance: "owner" },
+    },
+  );
+  assert.deepEqual(
+    profiles.answersForVersion(
+      "synthetic",
+      overlayVersion.version,
+      "synthetic-co",
+    ),
     {
       "contact.email": { value: "candidate@example.test", provenance: "owner" },
       "application.referral": {
@@ -216,7 +227,7 @@ test("private employer overlays may add optional answers but cannot override fro
           "employers",
           "synthetic-co",
           "versions",
-          String(version),
+          String(overlayVersion.version),
           "answers.yaml",
         ),
       )
@@ -232,7 +243,7 @@ test("an employer edit cannot change answers already bound to an exact profile v
   const boundVersion = profiles.setAnswers("synthetic", {
     "contact.email": { value: "candidate@example.test", provenance: "owner" },
   }).version;
-  profiles.setEmployerAnswers("synthetic", "synthetic-co", {
+  const firstOverlayVersion = profiles.setEmployerAnswers("synthetic", "synthetic-co", {
     "application.referral": {
       value: "First synthetic referral",
       provenance: "owner",
@@ -249,7 +260,15 @@ test("an employer edit cannot change answers already bound to an exact profile v
   assert.equal(
     profiles.answersForVersion("synthetic", boundVersion, "synthetic-co")[
       "application.referral"
-    ]?.value,
+    ],
+    undefined,
+  );
+  assert.equal(
+    profiles.answersForVersion(
+      "synthetic",
+      firstOverlayVersion.version,
+      "synthetic-co",
+    )["application.referral"]?.value,
     "First synthetic referral",
   );
   assert.equal(
@@ -319,18 +338,12 @@ test("later profile versions inherit later overlays without altering historical 
   profiles.close();
 });
 
-test("legacy current employer overlays migrate privately without rewriting profile manifests", async () => {
+test("restart never binds mutable current employer answers to a frozen version", async () => {
   const { root, profiles } = await profileStore();
   const profile = profiles.create("synthetic", "Synthetic Director");
   const version = profiles.setAnswers("synthetic", {
     "contact.email": { value: "candidate@example.test", provenance: "owner" },
   }).version;
-  profiles.setEmployerAnswers("synthetic", "synthetic-co", {
-    "application.referral": {
-      value: "Legacy synthetic referral",
-      provenance: "owner",
-    },
-  });
   const manifestPath = path.join(
     root,
     "profiles",
@@ -340,28 +353,145 @@ test("legacy current employer overlays migrate privately without rewriting profi
     "manifest.json",
   );
   const manifest = await readFile(manifestPath, "utf8");
-  const versionedOverlayPath = path.join(
+  const mutableOverlayPath = path.join(
+    root,
+    "profiles",
+    profile.id,
+    "employers",
+    "synthetic-co",
+    "answers.yaml",
+  );
+  await mkdir(path.dirname(mutableOverlayPath), { recursive: true });
+  await writeFile(
+    mutableOverlayPath,
+    YAML.stringify({
+      schemaVersion: 1,
+      answers: {
+        "application.referral": {
+          value: "Unbound synthetic referral",
+          provenance: "owner",
+        },
+      },
+    }),
+  );
+  profiles.close();
+
+  const restarted = new ProfileStore(root);
+
+  assert.deepEqual(
+    restarted.answersForVersion("synthetic", version, "synthetic-co"),
+    {
+      "contact.email": { value: "candidate@example.test", provenance: "owner" },
+    },
+  );
+  assert.equal(await readFile(manifestPath, "utf8"), manifest);
+  restarted.close();
+});
+
+test("failed first employer overlay write cannot change a frozen version", async () => {
+  const { root, profiles } = await profileStore();
+  const profile = profiles.create("synthetic", "Synthetic Director");
+  const version = profiles.setAnswers("synthetic", {
+    "contact.email": { value: "candidate@example.test", provenance: "owner" },
+  }).version;
+  const before = profiles.answersForVersion(
+    "synthetic",
+    version,
+    "synthetic-co",
+  );
+  const mutableOverlayPath = path.join(
+    root,
+    "profiles",
+    profile.id,
+    "employers",
+    "synthetic-co",
+    "answers.yaml",
+  );
+  await mkdir(mutableOverlayPath, { recursive: true });
+
+  assert.throws(
+    () =>
+      profiles.setEmployerAnswers("synthetic", "synthetic-co", {
+        "application.referral": {
+          value: "Synthetic referral",
+          provenance: "owner",
+        },
+      }),
+    /directory|EISDIR/i,
+  );
+  assert.deepEqual(
+    profiles.answersForVersion("synthetic", version, "synthetic-co"),
+    before,
+  );
+  assert.equal(profiles.show("synthetic").version, version);
+  profiles.close();
+
+  const restarted = new ProfileStore(root);
+  assert.deepEqual(
+    restarted.answersForVersion("synthetic", version, "synthetic-co"),
+    before,
+  );
+  assert.equal(restarted.show("synthetic").version, version);
+  restarted.close();
+});
+
+test("versioned schema-v1 employer artifacts migrate without rewriting history", async () => {
+  const { root, profiles } = await profileStore();
+  const profile = profiles.create("synthetic", "Synthetic Director");
+  profiles.setAnswers("synthetic", {
+    "contact.email": { value: "candidate@example.test", provenance: "owner" },
+  });
+  const overlayVersion = profiles.setEmployerAnswers(
+    "synthetic",
+    "synthetic-co",
+    {
+      "application.referral": {
+        value: "Synthetic referral",
+        provenance: "owner",
+      },
+    },
+  ).version;
+  const manifestPath = path.join(
+    root,
+    "profiles",
+    profile.id,
+    "versions",
+    String(overlayVersion),
+    "manifest.json",
+  );
+  const overlayPath = path.join(
     root,
     "profiles",
     profile.id,
     "employers",
     "synthetic-co",
     "versions",
-    String(version),
+    String(overlayVersion),
     "answers.yaml",
   );
-  await rm(versionedOverlayPath);
+  const manifest = await readFile(manifestPath, "utf8");
+  const overlay = await readFile(overlayPath, "utf8");
   profiles.close();
 
-  const migrated = new ProfileStore(root);
+  const database = new DatabaseSync(path.join(root, "jobscan.db"));
+  database.exec("DROP TRIGGER profile_employer_answers_no_delete");
+  database
+    .prepare(
+      "DELETE FROM profile_employer_answers WHERE profile_id=? AND employer=? AND version=?",
+    )
+    .run(profile.id, "synthetic-co", overlayVersion);
+  database.close();
 
-  assert.equal(
-    migrated.answersForVersion("synthetic", version, "synthetic-co")[
-      "application.referral"
-    ]?.value,
-    "Legacy synthetic referral",
+  const migrated = new ProfileStore(root);
+  assert.deepEqual(
+    migrated.answersForVersion(
+      "synthetic",
+      overlayVersion,
+      "synthetic-co",
+    )["application.referral"],
+    { value: "Synthetic referral", provenance: "owner" },
   );
   assert.equal(await readFile(manifestPath, "utf8"), manifest);
-  assert.equal((await stat(versionedOverlayPath)).mode & 0o777, 0o600);
+  assert.equal(await readFile(overlayPath, "utf8"), overlay);
   migrated.close();
 });
