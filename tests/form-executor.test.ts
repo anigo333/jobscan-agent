@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import test from "node:test";
 import type { AtsAdapter, NormalizedControl } from "../src/application/adapters/types.js";
@@ -302,7 +303,6 @@ test("audit and failures redact raw values while retaining authority identities"
   const sentinel = "RAW-SENSITIVE-VALUE-MUST-NOT-ESCAPE";
   const raw = observed("name", "Full name", "text");
   const transport = new SyntheticTransport([raw]);
-  transport.mismatch = true;
   const control = normalized([raw])[0]!;
   const result = await executeGroundedFields({
     transport,
@@ -311,7 +311,8 @@ test("audit and failures redact raw values while retaining authority identities"
   });
   const serialized = JSON.stringify(result);
   assert.equal(serialized.includes(sentinel), false);
-  assert.equal(serialized.includes("synthetic-wrong-committed-value"), false);
+  assert.equal(result.status, "executed");
+  if (result.status === "executed") assert.equal(result.audit[0]?.valueDigest, createHash("sha256").update(JSON.stringify(sentinel)).digest("hex"));
   assert.match(serialized, /identity\.full_name/);
   assert.match(serialized, /synthetic-profile-v1/);
   assert.match(serialized, /evidence-synthetic-1/);

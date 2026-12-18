@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { FactResolution } from "../answers.js";
 import type { AtsAdapter, NormalizedControl } from "../adapters/types.js";
 import type { BrowserTransport } from "../../browser/runtime.js";
@@ -20,6 +21,7 @@ export type RedactedAnswerAudit = Readonly<{
   action: AuditAction;
   result: "committed";
   locatorIdentity: string;
+  valueDigest: string;
 }>;
 type BlockCode = "unresolved_answer" | "disabled_control" | "stale_locator" | "ambiguous_rediscovery" | "readback_mismatch" | "unsupported_required_control" | "unsupported_browser_mechanic" | "ungrounded_option";
 export type FormExecutionResult =
@@ -30,6 +32,9 @@ export type FormExecutionResult =
 type Selection = Readonly<{ id: string; label: string }>;
 function locatorIdentity(locator: StableLocator): string {
   return `${locator.frame ? `${locator.frame}>>` : ""}${locator.strategy}:${locator.value}`;
+}
+function valueDigest(value: unknown): string {
+  return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
 function attribute(name: string, value: string): string {
   return `[${name}=${JSON.stringify(value)}]`;
@@ -199,7 +204,7 @@ export async function executeGroundedFields(options: Readonly<{
     if (committed.cancelled) return { status: "cancelled", audit };
     if (committed.code) return blocked(committed.code, field, audit, committed.control);
     control = committed.control;
-    audit.push({ answerKey: field.authorityKey, provenance: field.resolution.answer.provenance, evidenceIds: [...(field.evidenceIds ?? [])], action, result: "committed", locatorIdentity: locatorIdentity(control.locator) });
+    audit.push({ answerKey: field.authorityKey, provenance: field.resolution.answer.provenance, evidenceIds: [...(field.evidenceIds ?? [])], action, result: "committed", locatorIdentity: locatorIdentity(control.locator), valueDigest: valueDigest(value) });
   }
   const revalidate = async (signal = options.signal): Promise<FormExecutionResult> => {
     for (const field of options.fields) {

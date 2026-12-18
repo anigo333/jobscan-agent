@@ -1,0 +1,205 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdtemp, readFile, stat, unlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import * as path from "node:path";
+import test from "node:test";
+import type { AtsAdapter, JobIdentity, NormalizedControl, TargetObservation } from "../src/application/adapters/types.js";
+import { greenhouseAdapter } from "../src/application/adapters/greenhouse.js";
+import { AttemptArtifactStore } from "../src/application/artifacts.js";
+import {
+  authorizePreSubmitReview,
+  canonicalReviewDigest,
+  createPreSubmitReview,
+  type PreSubmitReviewContent,
+  type ReviewDependencies,
+  type ReviewIdentity,
+} from "../src/application/pre-submit-review.js";
+import type { RedactedAnswerAudit } from "../src/application/forms/form-executor.js";
+import type { UploadedArtifactAudit } from "../src/application/forms/uploads.js";
+
+const sha256 = (value: Buffer | string) => createHash("sha256").update(value).digest("hex");
+const target: JobIdentity = Object.freeze({ company: "Synthetic Corp", title: "Engineer", requisition: "REQ-4D", canonicalUrl: "https://jobs.example.test/req-4d" });
+const identity: ReviewIdentity = Object.freeze({ profileId: "profile-synthetic", profileSlug: "synthetic", profileVersion: 3, evaluationId: 41, jobId: "job-synthetic", jobContentHash: "a".repeat(64), attemptId: "attempt-synthetic", leaseId: "lease-synthetic" });
+const control = (id: string, overrides: Partial<NormalizedControl> = {}): NormalizedControl => ({ kind: "text", locator: { strategy: "id", value: id }, label: "Synthetic label", required: true, visible: true, disabled: false, ...overrides });
+const answers: readonly RedactedAnswerAudit[] = [{ answerKey: "identity.name", provenance: "profile-v3", evidenceIds: ["fact-2", "fact-1"], action: "fill", result: "committed", locatorIdentity: "id:name", valueDigest: sha256('"Synthetic Person"') }];
+const resumeBytes = Buffer.from("synthetic exact resume");
+const coverBytes = Buffer.from("synthetic exact cover letter");
+const artifacts = [
+  { role: "resume" as const, filePath: "/private/exact/resume.pdf", artifactHash: sha256(resumeBytes), provenance: "resume-manifest", binding: { jobId: identity.jobId, attemptId: identity.attemptId, profileId: identity.profileId, profileSlug: identity.profileSlug, profileVersion: identity.profileVersion }, locatorIdentity: "id:resume" },
+  { role: "cover-letter" as const, filePath: "/private/exact/cover-letter.pdf", artifactHash: sha256(coverBytes), provenance: "cover-manifest", binding: { jobId: identity.jobId, attemptId: identity.attemptId, profileId: identity.profileId, profileSlug: identity.profileSlug, profileVersion: identity.profileVersion }, locatorIdentity: "id:cover" },
+];
+const uploadAudit: readonly UploadedArtifactAudit[] = artifacts.map(({ role, artifactHash, provenance, binding }) => ({ role, artifactHash, provenance, binding }));
+const screenshot = Object.freeze({ path: "/private/attempt/screenshots/pre-submit.png", sha256: "d".repeat(64) });
+
+function content(overrides: Partial<PreSubmitReviewContent> = {}): PreSubmitReviewContent {
+  return {
+    schemaVersion: 1,
+    identity,
+    target,
+    controls: [control("name"), control("resume", { kind: "file", semantic: "resume" })],
+    answers,
+    artifacts,
+    unresolvedOptionalFields: ["portfolio", "website"],
+    validation: { status: "validated", repairAttempts: 0 },
+    screenshot,
+    ...overrides,
+  };
+}
+
+test("canonical review digest is stable under every semantically unordered reorder", () => {
+  const baseline = content();
+  const reordered = content({
+    controls: [...baseline.controls].reverse(),
+    answers: baseline.answers.map((answer) => ({ ...answer, evidenceIds: [...answer.evidenceIds].reverse() })),
+    artifacts: [...baseline.artifacts].reverse(),
+    unresolvedOptionalFields: [...baseline.unresolvedOptionalFields].reverse(),
+  });
+  assert.equal(canonicalReviewDigest(reordered), canonicalReviewDigest(baseline));
+});
+
+test("review digest binds every identity, target, census, answer, artifact, validation, optional, and screenshot category", () => {
+  const baseline = canonicalReviewDigest(content());
+  const mutations: Array<[string, PreSubmitReviewContent]> = [
+    ["profile", content({ identity: { ...identity, profileId: "other-profile" } })],
+    ["evaluation", content({ identity: { ...identity, evaluationId: 42 } })],
+    ["job", content({ identity: { ...identity, jobId: "other-job" } })],
+    ["attempt", content({ identity: { ...identity, attemptId: "other-attempt" } })],
+    ["lease", content({ identity: { ...identity, leaseId: "other-lease" } })],
+    ["target", content({ target: { ...target, requisition: "OTHER" } })],
+    ["control", content({ controls: [control("changed")] })],
+    ["semantic-value", content({ answers: [{ ...answers[0]!, valueDigest: sha256('"Other Person"') }] })],
+    ["resume-hash", content({ artifacts: artifacts.map((item) => item.role === "resume" ? { ...item, artifactHash: "e".repeat(64) } : item) })],
+    ["resume-role", content({ artifacts: [{ ...artifacts[0]!, role: "cover-letter" }, artifacts[1]!] })],
+    ["cover-letter-hash", content({ artifacts: artifacts.map((item) => item.role === "cover-letter" ? { ...item, artifactHash: "f".repeat(64) } : item) })],
+    ["optional", content({ unresolvedOptionalFields: ["different"] })],
+    ["validation", content({ validation: { status: "validated", repairAttempts: 1 } })],
+    ["screenshot-path", content({ screenshot: { ...screenshot, path: "/other.png" } })],
+    ["screenshot-hash", content({ screenshot: { ...screenshot, sha256: "0".repeat(64) } })],
+  ];
+  for (const [name, mutation] of mutations)
+    assert.notEqual(canonicalReviewDigest(mutation), baseline, name);
+});
+
+function targetObservation(): TargetObservation {
+  return { finalUrl: target.canonicalUrl, company: target.company, title: target.title, requisition: target.requisition, active: true, formPresent: true, applyControlPresent: true, surfaceKind: "direct" };
+}
+
+function adapter(): AtsAdapter {
+  return {
+    ...greenhouseAdapter,
+    id: "synthetic-neutral",
+    async verifyTarget(observation, expected) {
+      return observation.active && observation.formPresent && observation.applyControlPresent
+        && observation.company === expected.company && observation.title === expected.title
+        && observation.requisition === expected.requisition && observation.finalUrl === expected.canonicalUrl
+        ? { status: "verified", identity: expected, finalUrl: observation.finalUrl }
+        : { status: "mismatch", reason: "synthetic target mismatch" };
+    },
+    async normalizeControls(values) { return values as readonly NormalizedControl[]; },
+  };
+}
+
+function dependencies(state: { controls?: NormalizedControl[]; identity?: ReviewIdentity; target?: TargetObservation; screenshot?: Buffer; validation?: { status: "validated"; repairAttempts: 0 | 1 }; operations?: string[]; artifactPaths?: ReviewDependencies["artifactPaths"] } = {}): ReviewDependencies {
+  const operations = state.operations ?? [];
+  const step = async <T>(name: string, value: T): Promise<T> => { operations.push(name); return value; };
+  return {
+    adapter: adapter(), expectedTarget: target, expectedIdentity: identity, artifactPaths: state.artifactPaths ?? { resume: artifacts[0].filePath, "cover-letter": artifacts[1].filePath },
+    observeIdentity: () => step("identity", state.identity ?? identity),
+    observeTarget: () => step("target", state.target ?? targetObservation()),
+    discoverControls: () => step("controls", state.controls ?? [control("name")]),
+    revalidateFields: () => step("fields", { status: "executed" as const, audit: answers, async revalidate() { return this; } }),
+    revalidateUploads: () => step("uploads", { status: "uploaded" as const, audit: uploadAudit, async revalidate() { return this; } }),
+    validate: () => step("validation", state.validation ?? { status: "validated" as const, repairAttempts: 0 as const }),
+    captureScreenshot: () => step("screenshot", { name: "pre-submit.png", bytes: state.screenshot ?? Buffer.from("synthetic screenshot bytes") }),
+  };
+}
+
+async function setup() {
+  const root = await mkdtemp(path.join(tmpdir(), "jobscan-review-"));
+  const resumePath = path.join(root, "resume.pdf");
+  const coverPath = path.join(root, "cover-letter.pdf");
+  await writeFile(resumePath, resumeBytes, { mode: 0o600 });
+  await writeFile(coverPath, coverBytes, { mode: 0o600 });
+  const artifactPaths = { resume: resumePath, "cover-letter": coverPath };
+  const store = await AttemptArtifactStore.open(root, { profileId: identity.profileId, profileVersion: identity.profileVersion, jobId: identity.jobId, evaluationId: identity.evaluationId, attemptId: identity.attemptId });
+  const created = await createPreSubmitReview({ store, dependencies: dependencies({ artifactPaths }), unresolvedOptionalFields: ["website"] });
+  assert.equal(created.status, "created");
+  if (created.status !== "created") throw new Error("review not created");
+  return { root, store, created, artifactPaths };
+}
+
+test("review artifact is private, immutable, attempt-bound, and redacts raw candidate values", async () => {
+  const { store, created } = await setup();
+  assert.equal(path.dirname(created.artifact.path), store.directory);
+  if (process.platform !== "win32") assert.equal((await stat(created.artifact.path)).mode & 0o777, 0o600);
+  const persisted = await readFile(created.artifact.path, "utf8");
+  assert.equal(persisted.includes("Synthetic Person"), false);
+  assert.match(persisted, /valueDigest/);
+  await assert.rejects(() => store.writeReview(JSON.parse(persisted)), /immutable|exists/i);
+});
+
+test("unchanged reviewed state authorizes but drift, stale identity, and stale lease fail closed", async () => {
+  const { store, created, artifactPaths } = await setup();
+  assert.deepEqual(await authorizePreSubmitReview({ store, artifact: created.artifact, dependencies: dependencies({ artifactPaths }) }), { status: "authorized", digest: created.digest });
+  const driftStates: ReadonlyArray<readonly [string, Parameters<typeof dependencies>[0]]> = [
+    ["control", { controls: [control("drifted")] }],
+    ["profile", { identity: { ...identity, profileId: "other-profile" } }],
+    ["evaluation", { identity: { ...identity, evaluationId: 42 } }],
+    ["job", { identity: { ...identity, jobId: "other-job" } }],
+    ["attempt", { identity: { ...identity, attemptId: "other-attempt" } }],
+    ["lease", { identity: { ...identity, leaseId: "other-lease" } }],
+    ["target", { target: { ...targetObservation(), requisition: "OTHER" } }],
+    ["validation", { validation: { status: "validated" as const, repairAttempts: 1 as const } }],
+  ];
+  for (const [name, state] of driftStates) {
+    const result = await authorizePreSubmitReview({ store, artifact: created.artifact, dependencies: dependencies({ ...state, artifactPaths }) });
+    assert.equal(result.status, "automation_blocked", name);
+  }
+});
+
+test("missing, escaped, and replaced review or screenshot artifacts fail closed", async () => {
+  for (const mutation of ["missing-review", "escaped-handle", "replaced-review", "changed-screenshot"] as const) {
+    const { store, created, artifactPaths } = await setup();
+    if (mutation === "missing-review") await unlink(created.artifact.path);
+    if (mutation === "replaced-review") { const bytes = await readFile(created.artifact.path); await unlink(created.artifact.path); await writeFile(created.artifact.path, bytes, { mode: 0o600 }); }
+    if (mutation === "changed-screenshot") await writeFile(created.screenshot.path, "changed screenshot bytes", { mode: 0o600 });
+    const artifact = mutation === "escaped-handle" ? { ...created.artifact, path: path.join(store.directory, "..", "escaped.json") } : created.artifact;
+    const result = await authorizePreSubmitReview({ store, artifact, dependencies: dependencies({ artifactPaths }) });
+    assert.equal(result.status, "automation_blocked", mutation);
+  }
+});
+
+test("screenshot byte drift changes its hash and blocks authorization", async () => {
+  const { store, created, artifactPaths } = await setup();
+  assert.equal(created.review.screenshot.sha256, sha256(Buffer.from("synthetic screenshot bytes")));
+  await writeFile(created.screenshot.path, Buffer.from("other bytes"));
+  assert.equal((await authorizePreSubmitReview({ store, artifact: created.artifact, dependencies: dependencies({ artifactPaths }) })).status, "automation_blocked");
+});
+
+test("cancellation after each nested await stops every later browser operation", async () => {
+  for (const boundary of ["identity", "target", "controls", "fields", "uploads", "validation", "screenshot"] as const) {
+    const root = await mkdtemp(path.join(tmpdir(), "jobscan-review-cancel-"));
+    const resumePath = path.join(root, "resume.pdf");
+    const coverPath = path.join(root, "cover.pdf");
+    await writeFile(resumePath, resumeBytes);
+    await writeFile(coverPath, coverBytes);
+    const store = await AttemptArtifactStore.open(root, { profileId: identity.profileId, profileVersion: identity.profileVersion, jobId: identity.jobId, evaluationId: identity.evaluationId, attemptId: identity.attemptId });
+    const controller = new AbortController();
+    const operations: string[] = [];
+    const base = dependencies({ operations, artifactPaths: { resume: resumePath, "cover-letter": coverPath } });
+    const wrapped = Object.fromEntries(Object.entries(base).map(([name, value]) => [name, typeof value !== "function" ? value : async (...args: unknown[]) => { const result = await (value as (...values: unknown[]) => Promise<unknown>)(...args); if (name === ({ identity: "observeIdentity", target: "observeTarget", controls: "discoverControls", fields: "revalidateFields", uploads: "revalidateUploads", validation: "validate", screenshot: "captureScreenshot" } as const)[boundary]) controller.abort(); return result; }])) as unknown as ReviewDependencies;
+    const result = await createPreSubmitReview({ store, dependencies: wrapped, unresolvedOptionalFields: [], signal: controller.signal });
+    assert.equal(result.status, "cancelled", boundary);
+    assert.equal(operations.at(-1), boundary);
+  }
+});
+
+test("all drift paths return before a caller's submit spy can run", async () => {
+  const { store, created, artifactPaths } = await setup();
+  let submits = 0;
+  const result = await authorizePreSubmitReview({ store, artifact: created.artifact, dependencies: dependencies({ controls: [control("drifted")], artifactPaths }) });
+  if (result.status === "authorized") submits += 1;
+  assert.equal(result.status, "automation_blocked");
+  assert.equal(submits, 0);
+});

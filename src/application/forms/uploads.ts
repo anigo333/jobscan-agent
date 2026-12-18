@@ -219,6 +219,12 @@ export async function uploadApplicationArtifacts(options: Readonly<{
     if (signal?.aborted) return { status: "cancelled", audit };
     for (const entry of committed) {
       if (signal?.aborted) return { status: "cancelled", audit };
+      let bytes: Buffer;
+      try { bytes = await readFile(entry.artifact.filePath); }
+      catch { return signal?.aborted ? { status: "cancelled", audit } : blocked("unauthorized_artifact", entry.artifact.role, audit); }
+      if (signal?.aborted) return { status: "cancelled", audit };
+      if (sha256(bytes) !== entry.artifact.hash || bytes.byteLength !== entry.artifact.size)
+        return blocked("unauthorized_artifact", entry.artifact.role, audit);
       const failure = await readback(options.transport, entry.artifact, entry.control, controls, audit, signal);
       if (failure) return failure;
     }

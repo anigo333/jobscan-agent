@@ -163,4 +163,11 @@ export class AttemptArtifactStore {
       throw new Error("invalid screenshot name");
     return this.#write(path.join("screenshots", name), bytes);
   }
+
+  async writeReview(value: unknown): Promise<string> {
+    return this.#write(
+      "pre-submit-review.json",
+      Buffer.from(`${JSON.stringify(value, null, 2)}\n`),
+    );
+  }
 }
