@@ -10,7 +10,16 @@ test("standalone release ships a non-root Compose control plane without Hermes",
   assert.match(compose, /127\.0\.0\.1:3210:3210/);
   assert.match(compose, /application.*enabled.*false/is);
   assert.match(compose, /healthcheck:/);
+  assert.match(compose, /PLAYWRIGHT_BROWSERS_PATH: \/ms-playwright/);
   assert.match(dockerfile, /USER jobscan/);
+  assert.match(dockerfile, /playwright install --with-deps chromium/);
+  assert.match(dockerfile, /browser install camofox/);
+  const packSmoke = await readFile("scripts/pack-smoke.sh", "utf8");
+  const composeSmoke = await readFile("scripts/compose-smoke.sh", "utf8");
+  assert.match(packSmoke, /browser install playwright/);
+  assert.match(packSmoke, /py_compile.*camoufox_worker\.py/);
+  assert.match(composeSmoke, /browser doctor/);
+  assert.doesNotMatch(dockerfile, /--no-sandbox/);
   assert.doesNotMatch(compose + dockerfile, /hermes/i);
   assert.match(readme, /Hermes is not required/i);
   assert.match(readme, /fixture-tested/i);
@@ -18,3 +27,41 @@ test("standalone release ships a non-root Compose control plane without Hermes",
   assert.doesNotMatch(architecture, /→ Hermes runner|Hermes is launched/i);
   assert.match(architecture, /built-in agent\/browser runtime/i);
 });
+
+test(
+  "browser-ready container launches both packaged runtimes as non-root",
+  { skip: process.env.JOBSCAN_TEST_DOCKER_BROWSER !== "1" },
+  async () => {
+    const { spawnSync } = await import("node:child_process");
+    const image = `jobscan-browser-test:${process.pid}`;
+    const built = spawnSync("docker", ["build", "-t", image, "."], {
+      encoding: "utf8",
+      timeout: 600_000,
+    });
+    assert.equal(built.status, 0, built.stderr);
+    try {
+      const checked = spawnSync(
+        "docker",
+        [
+          "run",
+          "--rm",
+          "--entrypoint",
+          "node",
+          image,
+          "/app/dist/cli.js",
+          "--home",
+          "/data",
+          "browser",
+          "doctor",
+        ],
+        { encoding: "utf8", timeout: 120_000 },
+      );
+      assert.equal(checked.status, 0, checked.stderr);
+      const report = JSON.parse(checked.stdout);
+      assert.equal(report.playwright.ready, true);
+      assert.equal(report.camofox.available, true);
+    } finally {
+      spawnSync("docker", ["image", "rm", "-f", image]);
+    }
+  },
+);

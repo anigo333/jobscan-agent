@@ -36,6 +36,19 @@ test("setup creates a standalone v2 config with applications and Hermes disabled
   assert.equal(config.integrations.hermes.enabled, false);
   assert.ok(config.ai);
   assert.ok(config.browser);
+  await assert.rejects(() => stat(path.join(root, "runtime", "camofox")));
+  assert.match(result.stdout, /"backend": "playwright"/);
+  assert.match(result.stdout, /"installed": true/);
+  assert.match(result.stdout, /optional Camoufox.*--with-camofox/i);
+});
+
+test("browser doctor independently reports Playwright and Camoufox", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "jobscan-browser-doctor-"));
+  const result = run(root, "browser", "doctor");
+  const report = JSON.parse(result.stdout);
+  assert.equal(typeof report.playwright.ready, "boolean");
+  assert.equal(report.camofox.available, false);
+  assert.match(report.camofox.detail, /not installed/i);
 });
 
 test("loading a valid v1 config migrates it transactionally and deterministically", async () => {

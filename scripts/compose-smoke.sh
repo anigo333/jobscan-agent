@@ -13,6 +13,8 @@ for _ in $(seq 1 60); do
 done
 [ "${state:-}" = healthy ] || { docker compose logs; exit 1; }
 docker compose exec -T jobscan node /app/dist/cli.js --home /data status | grep '"jobs": 0' >/dev/null
+docker compose exec -T jobscan node /app/dist/cli.js --home /data browser doctor | grep '"ready": true' >/dev/null
+docker compose exec -T jobscan node /app/dist/cli.js --home /data browser doctor | grep '"available": true' >/dev/null
 docker compose restart jobscan >/dev/null
 for _ in $(seq 1 30); do
   state=$(docker inspect --format '{{.State.Health.Status}}' "$(docker compose ps -q jobscan)")

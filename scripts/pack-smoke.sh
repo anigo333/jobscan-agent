@@ -14,5 +14,9 @@ home="$tmp/home"
 node "$tmp/node_modules/jobscan-agent/dist/cli.js" --home "$home" init >/dev/null
 node "$tmp/node_modules/jobscan-agent/dist/cli.js" --home "$home" status | grep '"jobs": 0' >/dev/null
 node "$tmp/node_modules/jobscan-agent/dist/cli.js" --home "$home" start --check | grep '"ready": true' >/dev/null
+node "$tmp/node_modules/jobscan-agent/dist/cli.js" --home "$home" browser install playwright | grep '"installed": true' >/dev/null
+node "$tmp/node_modules/jobscan-agent/dist/cli.js" --home "$home" browser doctor | grep '"playwright"' >/dev/null
+test -f "$tmp/node_modules/jobscan-agent/src/browser/workers/camoufox_worker.py"
+"${PYTHON:-/usr/bin/python3}" -m py_compile "$tmp/node_modules/jobscan-agent/src/browser/workers/camoufox_worker.py"
 rm -f "$root/$pkg"
 echo "pack smoke passed"

@@ -25,12 +25,27 @@ import {
   removeCamofoxRuntime,
 } from "./browser/runtime-manager.js";
 import { fileURLToPath } from "node:url";
+import {
+  diagnosePlaywright,
+  installPlaywrightChromium,
+} from "./browser/playwright-transport.js";
 function option(args: string[], name: string, def?: string) {
   const i = args.indexOf(name);
   return i >= 0 ? args[i + 1] : def;
 }
 function output(v: unknown) {
   console.log(JSON.stringify(v, null, 2));
+}
+async function provisionCamofox(home: string, python: string) {
+  const sourceWorker = fileURLToPath(
+    new URL("../src/browser/workers/camoufox_worker.py", import.meta.url),
+  );
+  return installCamofoxRuntime(home, {
+    version: "0.5.11",
+    sourceWorker,
+    python,
+    provision: true,
+  });
 }
 async function main() {
   const args = process.argv.slice(2);
@@ -52,6 +67,17 @@ async function main() {
     console.log(
       `Jobscan ${command === "setup" ? "setup complete" : "initialized"} at ${home}`,
     );
+    if (command === "setup") {
+      output(await installPlaywrightChromium());
+      if (rest.includes("--with-camofox"))
+        output(
+          await provisionCamofox(home, option(rest, "--python", "python3")!),
+        );
+      else
+        console.log(
+          "Optional Camoufox runtime was not installed; rerun setup --with-camofox to provision it.",
+        );
+    }
     return;
   }
   if (command === "doctor") {
@@ -63,29 +89,30 @@ async function main() {
   if (command === "browser") {
     const [action, backend] = rest;
     if (action === "doctor") {
-      output({ camofox: await camofoxRuntimeDoctor(home) });
+      const report = {
+        playwright: await diagnosePlaywright(),
+        camofox: await camofoxRuntimeDoctor(home),
+      };
+      output(report);
+      if (!report.playwright.ready && !report.camofox.available)
+        process.exitCode = 1;
       return;
     }
-    if (backend !== "camofox")
-      throw new Error("browser install/remove currently supports only camofox");
+    if (backend !== "camofox" && backend !== "playwright")
+      throw new Error("browser install/remove supports camofox or playwright");
     if (action === "remove") {
+      if (backend === "playwright")
+        throw new Error("Playwright browser removal is managed by Playwright");
       await removeCamofoxRuntime(home);
       output({ removed: true, backend: "camofox" });
       return;
     }
     if (action === "install") {
-      const sourceWorker = fileURLToPath(
-        new URL("../src/browser/workers/camoufox_worker.py", import.meta.url),
-      );
-      output(
-        await installCamofoxRuntime(home, {
-          version: "0.5.11",
-          provenance: "pypi:camoufox@0.5.11",
-          sourceWorker,
-          python: option(rest, "--python", "python3")!,
-          provision: true,
-        }),
-      );
+      if (backend === "playwright") output(await installPlaywrightChromium());
+      else
+        output(
+          await provisionCamofox(home, option(rest, "--python", "python3")!),
+        );
       return;
     }
     throw new Error(`Unknown browser command: ${action ?? ""}`);

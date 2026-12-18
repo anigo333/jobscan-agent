@@ -1,5 +1,13 @@
 import assert from "node:assert/strict";
-import { access, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import {
+  access,
+  mkdtemp,
+  readFile,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import test from "node:test";
@@ -8,9 +16,15 @@ import {
   installCamofoxRuntime,
   removeCamofoxRuntime,
 } from "../src/browser/runtime-manager.js";
+import { CamofoxBridgeTransport } from "../src/browser/camoufox-bridge.js";
 
 async function missing(file: string) {
-  try { await access(file); return false; } catch { return true; }
+  try {
+    await access(file);
+    return false;
+  } catch {
+    return true;
+  }
 }
 
 test("managed Camoufox runtime installs privately with checksum provenance, diagnoses, and removes", async () => {
@@ -20,7 +34,6 @@ test("managed Camoufox runtime installs privately with checksum provenance, diag
   const installed = await installCamofoxRuntime(home, {
     version: "0.4.11",
     sourceWorker: source,
-    provenance: "pypi:camoufox@0.4.11",
     python: process.execPath,
   });
   assert.equal(installed.available, true);
@@ -29,14 +42,19 @@ test("managed Camoufox runtime installs privately with checksum provenance, diag
   assert.equal(installed.manifest.provenance, "pypi:camoufox@0.4.11");
   assert.equal((await stat(path.join(home, "runtime"))).mode & 0o777, 0o700);
   assert.equal((await stat(installed.workerPath)).mode & 0o777, 0o600);
-  assert.equal((await stat(path.join(home, "runtime", "camofox", "manifest.json"))).mode & 0o777, 0o600);
+  assert.equal(
+    (await stat(path.join(home, "runtime", "camofox", "manifest.json"))).mode &
+      0o777,
+    0o600,
+  );
   assert.deepEqual(await camofoxRuntimeDoctor(home), {
-    available: true,
-    version: "0.4.11",
-    provenance: "pypi:camoufox@0.4.11",
-    checksumVerified: true,
+    available: false,
+    detail: "managed Camoufox environment is missing",
   });
-  const serialized = await readFile(path.join(home, "runtime", "camofox", "manifest.json"), "utf8");
+  const serialized = await readFile(
+    path.join(home, "runtime", "camofox", "manifest.json"),
+    "utf8",
+  );
   assert.equal(serialized.includes(home), false);
   assert.equal(serialized.includes("token"), false);
   await removeCamofoxRuntime(home);
@@ -47,14 +65,20 @@ test("managed Camoufox runtime cleans interrupted staging and never publishes a 
   const home = await mkdtemp(path.join(tmpdir(), "jobscan-runtime-interrupt-"));
   const source = path.join(home, "synthetic-worker.py");
   await writeFile(source, "print('synthetic')\n");
-  await assert.rejects(() => installCamofoxRuntime(home, {
-    version: "0.4.11",
-    sourceWorker: source,
-    provenance: "pypi:camoufox@0.4.11",
-    python: path.join(home, "missing-python"),
-  }), /python runtime is unavailable/i);
+  await assert.rejects(
+    () =>
+      installCamofoxRuntime(home, {
+        version: "0.4.11",
+        sourceWorker: source,
+        python: path.join(home, "missing-python"),
+      }),
+    /python runtime is unavailable/i,
+  );
   assert.equal(await missing(path.join(home, "runtime", "camofox")), true);
-  assert.equal(await missing(path.join(home, "runtime", ".camofox-installing")), true);
+  assert.equal(
+    await missing(path.join(home, "runtime", ".camofox-installing")),
+    true,
+  );
   assert.deepEqual(await camofoxRuntimeDoctor(home), {
     available: false,
     detail: "managed Camoufox runtime is not installed",
@@ -63,17 +87,183 @@ test("managed Camoufox runtime cleans interrupted staging and never publishes a 
 
 test("managed Camoufox provisioning verifies the installed worker can open a page", async (context) => {
   if (process.env.JOBSCAN_TEST_LIVE_CAMOUFOX !== "1") {
-    context.skip("set JOBSCAN_TEST_LIVE_CAMOUFOX=1 for the networked runtime canary");
+    context.skip(
+      "set JOBSCAN_TEST_LIVE_CAMOUFOX=1 for the networked runtime canary",
+    );
     return;
   }
   const home = await mkdtemp(path.join(tmpdir(), "jobscan-camofox-provision-"));
-  const installed = await installCamofoxRuntime(home, {
-    version: "0.5.11",
-    provenance: "pypi:camoufox@0.5.11",
-    sourceWorker: path.resolve("src/browser/workers/camoufox_worker.py"),
-    python: "python3",
-    provision: true,
-  });
+  const cachedHome = process.env.JOBSCAN_TEST_CAMOUFOX_HOME;
+  const installed = cachedHome
+    ? {
+        available: true as const,
+        workerPath: path.join(
+          cachedHome,
+          "runtime",
+          "camofox",
+          "camoufox_worker.py",
+        ),
+        pythonPath: path.join(
+          cachedHome,
+          "runtime",
+          "camofox",
+          "venv",
+          "bin",
+          "python",
+        ),
+      }
+    : await installCamofoxRuntime(home, {
+        version: "0.5.11",
+        sourceWorker: path.resolve("src/browser/workers/camoufox_worker.py"),
+        python: "python3",
+        provision: true,
+      });
   assert.equal(installed.available, true);
-  assert.equal((await camofoxRuntimeDoctor(home)).available, true);
+  if (!cachedHome)
+    assert.deepEqual(await camofoxRuntimeDoctor(home), {
+      available: true,
+      version: "0.5.11",
+      provenance: "pypi:camoufox@0.5.11",
+      checksumVerified: true,
+      launchVerified: true,
+    });
+
+  const server = createServer((request, response) => {
+    if (request.url === "/frame") {
+      response.end('<textarea id="frame-note"></textarea>');
+      return;
+    }
+    if (request.url === "/storage") {
+      response.end(`<input id="cookie"><input id="storage"><script>
+        document.querySelector('#cookie').value = document.cookie;
+        document.querySelector('#storage').value = localStorage.getItem('attempt') || '';
+      </script>`);
+      return;
+    }
+    if (request.url?.startsWith("/observe")) {
+      response.writeHead(204).end();
+      return;
+    }
+    response.end(`<!doctype html><title>Synthetic Camoufox</title><form>
+      <label>Name <input data-testid="candidate" id="name" name="name" required></label>
+      <label>Region <select id="region"><option value="">Choose</option><option value="wa">Washington</option></select></label>
+      <input id="consent" type="checkbox"><input name="mode" type="radio" value="remote">
+      <input id="resume" type="file" aria-label="Resume"><button type="submit">Submit</button>
+      </form><iframe id="details" name="details" src="/frame"></iframe><script>
+      document.cookie='attempt_cookie=one'; localStorage.setItem('attempt','one');
+      setTimeout(() => { const e=document.createElement('input'); e.id='late'; document.querySelector('form').append(e); }, 50);
+      fetch('/observe?candidate=private-value');</script>`);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const origin = `http://127.0.0.1:${address.port}`;
+  const upload = path.join(home, "synthetic-resume.txt");
+  await writeFile(upload, "synthetic resume");
+  try {
+    const first = await CamofoxBridgeTransport.open({
+      command: installed.pythonPath,
+      workerPath: installed.workerPath,
+      attemptId: "fixture-one",
+      timeoutMs: 45_000,
+    });
+    await first.navigate(`${origin}/apply`);
+    await first.waitFor("#late");
+    await first.fill("#name", "Example Candidate");
+    await first.fill("#details >> #frame-note", "Frame text");
+    assert.equal(await first.read("#details >> #frame-note"), "Frame text");
+    await first.select("#region", "wa");
+    await first.check("#consent", true);
+    await first.check('input[name="mode"]', true);
+    await first.upload("#resume", upload);
+    assert.deepEqual(
+      await first.readUploadedFile({ strategy: "test-id", value: "candidate" }),
+      null,
+    );
+    assert.deepEqual(
+      await first.readUploadedFile({ strategy: "aria", value: "Resume" }),
+      { name: "synthetic-resume.txt", size: 16 },
+    );
+    const controls = await first.discoverControls();
+    assert.ok(
+      controls.some(
+        (control) =>
+          control.locator.strategy === "id" && control.locator.value === "name",
+      ),
+    );
+    assert.ok(
+      controls.some(
+        (control) => control.kind === "checkbox-group" && control.checked,
+      ),
+    );
+    assert.ok(
+      controls.some((control) => control.kind === "radio" && control.checked),
+    );
+    assert.ok(
+      controls.some(
+        (control) =>
+          control.kind === "select" &&
+          control.options?.some(
+            (option) => option.id === "wa" && option.selected,
+          ),
+      ),
+    );
+    assert.ok(controls.every((control) => control.locator.value.length > 0));
+    const screenshot = await first.captureScreenshot("camoufox.png");
+    assert.ok(screenshot.bytes.length > 100);
+    const observation = await first.observePage();
+    assert.ok(
+      observation.uploadedFiles.some(
+        (file) => file.name === "synthetic-resume.txt",
+      ),
+    );
+    assert.ok(
+      observation.network.some((entry) =>
+        entry.redactedUrl.endsWith("/observe?[REDACTED]"),
+      ),
+    );
+    assert.equal(JSON.stringify(observation).includes("private-value"), false);
+    assert.ok(
+      (await first.snapshot()).controls.some(
+        (control) => control.selector === "#name",
+      ),
+    );
+    await first.close();
+
+    const second = await CamofoxBridgeTransport.open({
+      command: installed.pythonPath,
+      workerPath: installed.workerPath,
+      attemptId: "fixture-two",
+      timeoutMs: 45_000,
+    });
+    await second.navigate(`${origin}/storage`);
+    const isolated = await second.snapshot();
+    assert.ok(isolated.controls.every((control) => control.value === ""));
+    await second.cancel();
+    await assert.rejects(() => second.snapshot(), /closed/i);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+
+  if (cachedHome) return;
+  const manifestPath = path.join(home, "runtime", "camofox", "manifest.json");
+  const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+  await writeFile(
+    manifestPath,
+    JSON.stringify({
+      ...manifest,
+      version: "9.9.9",
+      provenance: "pypi:camoufox@9.9.9",
+    }),
+  );
+  assert.match(
+    (await camofoxRuntimeDoctor(home)).detail ?? "",
+    /installed version.*does not match/i,
+  );
+  await writeFile(manifestPath, JSON.stringify(manifest));
+  await rm(installed.pythonPath);
+  assert.match(
+    (await camofoxRuntimeDoctor(home)).detail ?? "",
+    /environment.*missing/i,
+  );
 });

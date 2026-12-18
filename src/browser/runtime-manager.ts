@@ -24,6 +24,7 @@ const manifestSchema = z
   })
   .strict();
 type Manifest = z.infer<typeof manifestSchema>;
+const CAMOUFOX_DISTRIBUTION = "camoufox";
 
 const runtimeRoot = (home: string) => path.join(path.resolve(home), "runtime");
 const finalRoot = (home: string) => path.join(runtimeRoot(home), "camofox");
@@ -31,7 +32,9 @@ const stagingRoot = (home: string) =>
   path.join(runtimeRoot(home), ".camofox-installing");
 
 async function hash(file: string) {
-  return createHash("sha256").update(await readFile(file)).digest("hex");
+  return createHash("sha256")
+    .update(await readFile(file))
+    .digest("hex");
 }
 
 async function probePython(command: string) {
@@ -42,7 +45,9 @@ async function probePython(command: string) {
     });
     child.once("error", reject);
     child.once("exit", (code) =>
-      code === 0 ? resolve() : reject(new Error("python runtime is unavailable")),
+      code === 0
+        ? resolve()
+        : reject(new Error("python runtime is unavailable")),
     );
   }).catch(() => {
     throw new Error("python runtime is unavailable");
@@ -61,11 +66,48 @@ async function run(command: string, args: string[]) {
   });
 }
 
+async function runOutput(command: string, args: string[]) {
+  return new Promise<string>((resolve, reject) => {
+    const child = spawn(command, args, {
+      shell: false,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    let output = "";
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      output = `${output}${chunk}`.slice(0, 1024);
+    });
+    child.once("error", reject);
+    child.once("exit", (code) =>
+      code === 0
+        ? resolve(output.trim())
+        : reject(new Error("managed Camoufox inspection command failed")),
+    );
+  });
+}
+
+async function installedVersion(python: string) {
+  return runOutput(python, [
+    "-c",
+    `import importlib.metadata; print(importlib.metadata.version(${JSON.stringify(CAMOUFOX_DISTRIBUTION)}))`,
+  ]);
+}
+
+async function probeRuntime(python: string, workerPath: string) {
+  const { CamofoxBridgeTransport } = await import("./camoufox-bridge.js");
+  const probe = await CamofoxBridgeTransport.open({
+    command: python,
+    workerPath,
+    attemptId: "runtime-health-probe",
+    timeoutMs: 30_000,
+  });
+  await probe.close();
+}
+
 export async function installCamofoxRuntime(
   home: string,
   options: Readonly<{
     version: string;
-    provenance: string;
     sourceWorker: string;
     python: string;
     provision?: boolean;
@@ -98,14 +140,10 @@ export async function installCamofoxRuntime(
       ]);
       await run(environmentPython, ["-m", "camoufox", "fetch"]);
       try {
-        const { CamofoxBridgeTransport } = await import("./camoufox-bridge.js");
-        const probe = await CamofoxBridgeTransport.open({
-          command: environmentPython,
-          workerPath,
-          attemptId: "runtime-install-probe",
-          timeoutMs: 30_000,
-        });
-        await probe.close();
+        const actualVersion = await installedVersion(environmentPython);
+        if (actualVersion !== options.version)
+          throw new Error("installed version does not match requested version");
+        await probeRuntime(environmentPython, workerPath);
       } catch {
         throw new Error("managed Camoufox runtime probe failed");
       }
@@ -114,7 +152,7 @@ export async function installCamofoxRuntime(
       schemaVersion: 1,
       runtime: "camofox",
       version: options.version,
-      provenance: options.provenance,
+      provenance: `pypi:${CAMOUFOX_DISTRIBUTION}@${options.version}`,
       sha256: await hash(workerPath),
       python: path.basename(options.python),
     });
@@ -176,11 +214,40 @@ export async function camofoxRuntimeDoctor(home: string) {
       available: false as const,
       detail: "managed Camoufox worker checksum mismatch",
     };
+  const python = path.join(root, "venv", "bin", "python");
+  try {
+    await access(python);
+  } catch {
+    return {
+      available: false as const,
+      detail: "managed Camoufox environment is missing",
+    };
+  }
+  try {
+    const actualVersion = await installedVersion(python);
+    const actualProvenance = `pypi:${CAMOUFOX_DISTRIBUTION}@${actualVersion}`;
+    if (
+      actualVersion !== manifest.version ||
+      actualProvenance !== manifest.provenance
+    )
+      return {
+        available: false as const,
+        detail:
+          "installed version or provenance does not match managed manifest",
+      };
+    await probeRuntime(python, worker);
+  } catch {
+    return {
+      available: false as const,
+      detail: "managed Camoufox runtime launch probe failed",
+    };
+  }
   return {
     available: true as const,
     version: manifest.version,
     provenance: manifest.provenance,
     checksumVerified,
+    launchVerified: true as const,
   };
 }
 

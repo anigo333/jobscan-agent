@@ -8,6 +8,7 @@ services:
       JOBSCAN_HOME: /data
       JOBSCAN_AUTH_TOKEN: ${JOBSCAN_AUTH_TOKEN:?create .env from .env.example}
       JOBSCAN_APPLICATION_ENABLED: "false"
+      PLAYWRIGHT_BROWSERS_PATH: /ms-playwright
     ports:
       - "127.0.0.1:3210:3210"
     volumes:

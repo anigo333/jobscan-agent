@@ -80,6 +80,7 @@ test("all agent and browser runtime dependencies exclude persistence authority",
     for (const dependency of dependencies) {
       const browserProcessOwner = new Set([
         path.resolve("src/browser/camoufox-bridge.ts"),
+        path.resolve("src/browser/playwright-transport.ts"),
         path.resolve("src/browser/runtime-manager.ts"),
       ]);
       assert.doesNotMatch(

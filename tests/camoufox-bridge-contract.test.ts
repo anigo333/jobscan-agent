@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import test from "node:test";
@@ -44,38 +44,105 @@ test("Camoufox bridge uses exact argv, correlates responses, and isolates one pr
     timeoutMs: 200,
     onSpawn: (argv) => spawns.push(argv),
   });
-  assert.deepEqual(spawns, [[process.execPath, script], [process.execPath, script]]);
+  assert.deepEqual(spawns, [
+    [process.execPath, script],
+    [process.execPath, script],
+  ]);
   assert.notEqual(first.pid, second.pid);
-  assert.deepEqual(await Promise.all([first.read("#slow"), first.read("#fast")]), ["#slow", "#fast"]);
+  assert.deepEqual(
+    await Promise.all([first.read("#slow"), first.read("#fast")]),
+    ["#slow", "#fast"],
+  );
   await first.close();
   await second.close();
 });
 
+test("Camoufox bridge spawns directly without a command shell", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "jobscan-camofox-shell-"));
+  const command = path.join(root, "node runtime with spaces");
+  await copyFile(process.execPath, command);
+  await chmod(command, 0o700);
+  const script = await worker(echoWorker);
+  const transport = await CamofoxBridgeTransport.open({
+    command,
+    workerPath: script,
+    attemptId: "direct-spawn",
+    timeoutMs: 500,
+  });
+  assert.equal(await transport.read("#direct"), "#direct");
+  await transport.close();
+});
+
 test("Camoufox bridge fails closed on malformed output, process exit, timeout, cancellation, and private metadata", async (t) => {
   await t.test("malformed JSON", async () => {
-    const script = await worker(`process.stdin.once('data', () => process.stdout.write('not-json\\n'));`);
-    await assert.rejects(() => CamofoxBridgeTransport.open({ command: process.execPath, workerPath: script, attemptId: "malformed", timeoutMs: 200 }), /malformed JSON/i);
+    const script = await worker(
+      `process.stdin.once('data', () => process.stdout.write('not-json\\n'));`,
+    );
+    await assert.rejects(
+      () =>
+        CamofoxBridgeTransport.open({
+          command: process.execPath,
+          workerPath: script,
+          attemptId: "malformed",
+          timeoutMs: 200,
+        }),
+      /malformed JSON/i,
+    );
   });
   await t.test("process exit", async () => {
-    const script = await worker(`process.stdin.once('data', () => process.exit(7));`);
-    await assert.rejects(() => CamofoxBridgeTransport.open({ command: process.execPath, workerPath: script, attemptId: "exit", timeoutMs: 200 }), /exited.*7/i);
+    const script = await worker(
+      `process.stdin.once('data', () => process.exit(7));`,
+    );
+    await assert.rejects(
+      () =>
+        CamofoxBridgeTransport.open({
+          command: process.execPath,
+          workerPath: script,
+          attemptId: "exit",
+          timeoutMs: 200,
+        }),
+      /exited.*7/i,
+    );
   });
   await t.test("timeout", async () => {
     const script = await worker(`process.stdin.resume();`);
-    await assert.rejects(() => CamofoxBridgeTransport.open({ command: process.execPath, workerPath: script, attemptId: "timeout", timeoutMs: 30 }), /timed out/i);
+    await assert.rejects(
+      () =>
+        CamofoxBridgeTransport.open({
+          command: process.execPath,
+          workerPath: script,
+          attemptId: "timeout",
+          timeoutMs: 30,
+        }),
+      /timed out/i,
+    );
   });
   await t.test("cancellation", async () => {
     const script = await worker(echoWorker);
-    const transport = await CamofoxBridgeTransport.open({ command: process.execPath, workerPath: script, attemptId: "cancel", timeoutMs: 200 });
+    const transport = await CamofoxBridgeTransport.open({
+      command: process.execPath,
+      workerPath: script,
+      attemptId: "cancel",
+      timeoutMs: 200,
+    });
     await transport.cancel();
     await assert.rejects(() => transport.snapshot(), /closed|cancel/i);
   });
   await t.test("strict response and redacted stderr", async () => {
-    const script = await worker(`process.stdin.once('data', data => { const r=JSON.parse(data); process.stderr.write('token=private-token path=/private/resume.pdf'); process.stdout.write(JSON.stringify({id:r.id,ok:true,result:{available:true},submitted:true})+'\\n'); });`);
+    const script = await worker(
+      `process.stdin.once('data', data => { const r=JSON.parse(data); process.stderr.write('token=private-token path=/private/resume.pdf'); process.stdout.write(JSON.stringify({id:r.id,ok:true,result:{available:true},submitted:true})+'\\n'); });`,
+    );
     let error: unknown;
     try {
-      await CamofoxBridgeTransport.open({ command: process.execPath, workerPath: script, attemptId: "strict", timeoutMs: 200 });
-    } catch (caught) { error = caught; }
+      await CamofoxBridgeTransport.open({
+        command: process.execPath,
+        workerPath: script,
+        attemptId: "strict",
+        timeoutMs: 200,
+      });
+    } catch (caught) {
+      error = caught;
+    }
     assert.ok(error instanceof CamofoxBridgeError);
     assert.equal(error.message.includes("private-token"), false);
     assert.equal(error.message.includes("/private/resume.pdf"), false);

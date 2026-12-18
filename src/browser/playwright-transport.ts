@@ -1,4 +1,7 @@
 import { access } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { chromium, type Browser, type Locator, type Page } from "playwright";
 import type { BrowserDiagnostic } from "./backends.js";
 import type { BrowserTransport, PageSnapshot } from "./runtime.js";
@@ -23,8 +26,32 @@ type Options = Readonly<{ headless: boolean; executablePath?: string }>;
 function safeError(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
   if (/executable|browser.*not found|doesn't exist/i.test(message))
-    return "Playwright Chromium browser executable is missing; run `npx playwright install chromium`";
+    return "Playwright Chromium browser executable is missing; run `jobscan browser install playwright`";
   return "Playwright Chromium launch failed";
+}
+
+export async function installPlaywrightChromium() {
+  const packageRoot = dirname(fileURLToPath(import.meta.resolve("playwright")));
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn(
+      process.execPath,
+      [join(packageRoot, "cli.js"), "install", "chromium"],
+      { shell: false, stdio: "inherit" },
+    );
+    child.once("error", reject);
+    child.once("exit", (code) =>
+      code === 0
+        ? resolve()
+        : reject(new Error("Playwright Chromium installation failed")),
+    );
+  });
+  const diagnostic = await diagnosePlaywright();
+  if (!diagnostic.ready) throw new Error(diagnostic.detail);
+  return {
+    installed: true as const,
+    backend: "playwright" as const,
+    diagnostic,
+  };
 }
 
 export async function diagnosePlaywright(
@@ -34,7 +61,10 @@ export async function diagnosePlaywright(
     try {
       await access(options.executablePath);
     } catch {
-      return { ready: false, detail: "Playwright browser executable is missing" };
+      return {
+        ready: false,
+        detail: "Playwright browser executable is missing",
+      };
     }
   }
   let browser: Browser | undefined;
@@ -93,12 +123,16 @@ function raceAbort<T>(
 ): Promise<T> {
   if (!signal) return promise;
   if (signal.aborted)
-    return close().then(() => Promise.reject(new Error("browser operation aborted")));
+    return close().then(() =>
+      Promise.reject(new Error("browser operation aborted")),
+    );
   return new Promise<T>((resolve, reject) => {
     let aborted = false;
     const abort = () => {
       aborted = true;
-      void close().finally(() => reject(new Error("browser operation aborted")));
+      void close().finally(() =>
+        reject(new Error("browser operation aborted")),
+      );
     };
     signal.addEventListener("abort", abort, { once: true });
     promise
@@ -327,9 +361,7 @@ export async function createPlaywrightTransport(
       screenshots.push(name);
       return { name, bytes };
     },
-    async readUploadedFile(
-      locator,
-    ): Promise<UploadedFileReadback | null> {
+    async readUploadedFile(locator): Promise<UploadedFileReadback | null> {
       active();
       return locatorFromStable(page, locator).evaluate((element) => {
         const selected = (element as HTMLInputElement).files?.[0];

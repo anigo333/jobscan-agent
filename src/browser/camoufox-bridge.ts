@@ -64,6 +64,7 @@ type BridgeOptions = Readonly<{
 }>;
 
 type Pending = {
+  op: string;
   resolve: (result: unknown) => void;
   reject: (error: Error) => void;
   timer: NodeJS.Timeout;
@@ -71,7 +72,10 @@ type Pending = {
 
 function redactText(value: string) {
   return value
-    .replace(/(?:token|secret|password|cookie|authorization)\s*[=:]\s*\S+/gi, "$1=[REDACTED]")
+    .replace(
+      /(?:token|secret|password|cookie|authorization)\s*[=:]\s*\S+/gi,
+      "$1=[REDACTED]",
+    )
     .replace(/(?:path|file)\s*[=:]\s*\S+/gi, "$1=[REDACTED]")
     .slice(0, 1000);
 }
@@ -86,7 +90,10 @@ export class CamofoxBridgeTransport implements BrowserTransport {
   #closed = false;
   #stderr = "";
 
-  private constructor(child: ChildProcessWithoutNullStreams, timeoutMs: number) {
+  private constructor(
+    child: ChildProcessWithoutNullStreams,
+    timeoutMs: number,
+  ) {
     this.#child = child;
     this.#timeoutMs = timeoutMs;
     child.stderr.setEncoding("utf8");
@@ -104,7 +111,11 @@ export class CamofoxBridgeTransport implements BrowserTransport {
       );
     });
     child.once("error", (error) =>
-      this.#fail(new CamofoxBridgeError(`Camoufox worker spawn failed: ${error.message}`)),
+      this.#fail(
+        new CamofoxBridgeError(
+          `Camoufox worker spawn failed: ${error.message}`,
+        ),
+      ),
     );
   }
 
@@ -139,12 +150,20 @@ export class CamofoxBridgeTransport implements BrowserTransport {
     try {
       response = responseSchema.parse(JSON.parse(line));
     } catch {
-      this.#fail(new CamofoxBridgeError("Camoufox worker emitted malformed JSON response"));
+      this.#fail(
+        new CamofoxBridgeError(
+          "Camoufox worker emitted malformed JSON response",
+        ),
+      );
       return;
     }
     const pending = this.#pending.get(response.id);
     if (!pending) {
-      this.#fail(new CamofoxBridgeError("Camoufox worker returned an unknown request id"));
+      this.#fail(
+        new CamofoxBridgeError(
+          "Camoufox worker returned an unknown request id",
+        ),
+      );
       return;
     }
     clearTimeout(pending.timer);
@@ -152,13 +171,15 @@ export class CamofoxBridgeTransport implements BrowserTransport {
     if (!response.ok) {
       pending.reject(
         new CamofoxBridgeError(
-          `Camoufox operation failed: ${redactText(response.error?.message ?? "unknown error")}`,
+          `Camoufox ${pending.op} failed: ${redactText(response.error?.message ?? "unknown error")}`,
         ),
       );
       return;
     }
     if (response.error !== undefined) {
-      pending.reject(new CamofoxBridgeError("Camoufox success response contained an error"));
+      pending.reject(
+        new CamofoxBridgeError("Camoufox success response contained an error"),
+      );
       return;
     }
     pending.resolve(response.result);
@@ -174,9 +195,14 @@ export class CamofoxBridgeTransport implements BrowserTransport {
     this.#child.kill("SIGKILL");
   }
 
-  #request(op: string, payload: Record<string, unknown> = {}): Promise<unknown> {
+  #request(
+    op: string,
+    payload: Record<string, unknown> = {},
+  ): Promise<unknown> {
     if (this.#closed)
-      return Promise.reject(new CamofoxBridgeError("Camoufox bridge is closed"));
+      return Promise.reject(
+        new CamofoxBridgeError("Camoufox bridge is closed"),
+      );
     const id = `${process.pid}-${++this.#sequence}`;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -185,10 +211,14 @@ export class CamofoxBridgeTransport implements BrowserTransport {
         reject(error);
         this.#fail(error);
       }, this.#timeoutMs);
-      this.#pending.set(id, { resolve, reject, timer });
-      this.#child.stdin.write(`${JSON.stringify({ id, op, ...payload })}\n`, (error) => {
-        if (error) this.#fail(new CamofoxBridgeError("Camoufox worker stdin failed"));
-      });
+      this.#pending.set(id, { op, resolve, reject, timer });
+      this.#child.stdin.write(
+        `${JSON.stringify({ id, op, ...payload })}\n`,
+        (error) => {
+          if (error)
+            this.#fail(new CamofoxBridgeError("Camoufox worker stdin failed"));
+        },
+      );
     });
   }
 
@@ -212,7 +242,8 @@ export class CamofoxBridgeTransport implements BrowserTransport {
     await this.#empty("check", { selector, checked });
   }
   async read(selector: string) {
-    return readResultSchema.parse(await this.#request("read", { selector })).value;
+    return readResultSchema.parse(await this.#request("read", { selector }))
+      .value;
   }
   async upload(selector: string, filePath: string) {
     await this.#empty("upload", { selector, filePath });
@@ -228,7 +259,9 @@ export class CamofoxBridgeTransport implements BrowserTransport {
     return pageControlObservationSchema.array().parse(result.controls);
   }
   async observePage(): Promise<PageObservation> {
-    const result = observationResultSchema.parse(await this.#request("observe"));
+    const result = observationResultSchema.parse(
+      await this.#request("observe"),
+    );
     return pageObservationSchema.parse(result.observation);
   }
   async captureScreenshot(name: string): Promise<ScreenshotCapture> {
@@ -244,12 +277,17 @@ export class CamofoxBridgeTransport implements BrowserTransport {
     locator: StableLocator,
   ): Promise<UploadedFileReadback | null> {
     const result = uploadResultSchema.parse(
-      await this.#request("read_upload", { locator: stableLocatorSchema.parse(locator) }),
+      await this.#request("read_upload", {
+        locator: stableLocatorSchema.parse(locator),
+      }),
     );
-    return result.file === null ? null : uploadedFileReadbackSchema.parse(result.file);
+    return result.file === null
+      ? null
+      : uploadedFileReadbackSchema.parse(result.file);
   }
   async solveChallenge() {
-    return challengeResultSchema.parse(await this.#request("challenge_state")).solved;
+    return challengeResultSchema.parse(await this.#request("challenge_state"))
+      .solved;
   }
   async cancel() {
     if (this.#closed) return;

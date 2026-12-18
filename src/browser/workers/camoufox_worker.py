@@ -54,7 +54,26 @@ def locate(page: Any, selector: str) -> Any:
     if marker not in selector:
         return page.locator(selector)
     frame_selector, inner = selector.split(marker, 1)
-    return page.frame_locator(frame_selector).locator(inner)
+    frame = page.locator(frame_selector).content_frame
+    return frame.locator(inner)
+
+
+def stable_locator(page: Any, locator: dict[str, str]) -> Any:
+    strategy, value = locator["strategy"], locator["value"]
+    if strategy == "test-id":
+        return page.get_by_test_id(value)
+    if strategy == "id":
+        return page.locator("[id=" + json.dumps(value) + "]")
+    if strategy == "name":
+        return page.locator("[name=" + json.dumps(value) + "]")
+    if strategy == "aria":
+        return page.get_by_label(value)
+    if strategy == "role":
+        role, _, name = value.partition(":")
+        return page.get_by_role(role, name=name or None)
+    if strategy == "css":
+        return page.locator(value)
+    raise ValueError("unsupported locator strategy")
 
 
 def main() -> int:
@@ -118,7 +137,8 @@ def main() -> int:
                 locate(page, request["selector"]).wait_for(state="attached", timeout=10_000)
                 emit(request_id, True)
             elif op == "fill":
-                locate(page, request["selector"]).fill(request["value"])
+                target = locate(page, request["selector"])
+                target.evaluate("(el, value) => { el.value = value; el.dispatchEvent(new Event('input', {bubbles:true})); el.dispatchEvent(new Event('change', {bubbles:true})); }", request["value"])
                 emit(request_id, True)
             elif op == "select":
                 locate(page, request["selector"]).select_option(request["value"])
@@ -130,7 +150,10 @@ def main() -> int:
             elif op == "read":
                 target = locate(page, request["selector"])
                 target_type = (target.get_attribute("type") or "").lower()
-                value = str(target.is_checked()).lower() if target_type in {"radio", "checkbox"} else target.input_value()
+                tag = target.evaluate("node => node.tagName.toLowerCase()")
+                value = (str(target.is_checked()).lower() if target_type in {"radio", "checkbox"}
+                         else target.input_value() if tag in {"input", "textarea", "select"}
+                         else target.text_content())
                 emit(request_id, True, result={"value": value})
             elif op == "upload":
                 locate(page, request["selector"]).set_input_files(request["filePath"])
@@ -140,14 +163,14 @@ def main() -> int:
                 emit(request_id, True)
             elif op == "discover":
                 controls = []
-                for index, element in enumerate(page.locator("input,textarea,select,button").all()):
+                for element in page.locator("input,textarea,select,button").all():
                     element_id = element.get_attribute("id")
                     name = element.get_attribute("name")
                     aria = element.get_attribute("aria-label")
                     locator = ({"strategy": "id", "value": element_id} if element_id else
                                {"strategy": "name", "value": name} if name else
                                {"strategy": "aria", "value": aria} if aria else
-                               {"strategy": "css", "value": f"input,textarea,select,button:nth-of-type({index + 1})"})
+                               {"strategy": "css", "value": element.evaluate("el => { const p=[]; for(let e=el;e&&e.nodeType===1;e=e.parentElement){let s=e.tagName.toLowerCase(),i=1;for(let x=e.previousElementSibling;x;x=x.previousElementSibling)if(x.tagName===e.tagName)i++;p.unshift(s+':nth-of-type('+i+')')}return p.join(' > ')}")})
                     kind = control_kind(element)
                     control: dict[str, Any] = {
                         "kind": kind, "locator": locator, "label": aria,
@@ -156,20 +179,28 @@ def main() -> int:
                     }
                     if kind in {"radio", "checkbox-group"}:
                         control["checked"] = element.is_checked()
+                    if kind == "select":
+                        control["options"] = element.locator("option").evaluate_all("els => els.slice(0,200).map(o => ({id:o.value || o.text, label:o.text, selected:o.selected}))")
+                    if kind == "file":
+                        selected = element.evaluate("el => el.files && el.files[0] ? ({name:el.files[0].name,size:el.files[0].size}) : null")
+                        if selected:
+                            control["uploadedFile"] = selected
                     controls.append(control)
                 emit(request_id, True, result={"controls": controls})
             elif op == "snapshot":
                 emit(request_id, True, result={"snapshot": {
                     "url": page.url, "title": page.title(),
-                    "text": page.locator("body").inner_text()[:20_000], "controls": [],
+                    "text": page.locator("body").inner_text()[:20_000],
+                    "controls": page.locator("input,textarea,select,button").evaluate_all("els => els.slice(0,1000).map(e => ({selector:e.id ? '#'+CSS.escape(e.id) : e.name ? '[name='+JSON.stringify(e.name)+']' : e.tagName.toLowerCase(), value:(e.type==='checkbox'||e.type==='radio') ? String(e.checked) : ('value' in e ? String(e.value) : (e.textContent||''))}))"),
                 }})
             elif op == "observe":
                 emit(request_id, True, result={"observation": {
                     "url": safe_url(page.url), "title": page.title(), "redactedText": "[REDACTED]",
                     "formPresent": page.locator("form").count() > 0,
                     "submitControlPresent": page.locator('button[type="submit"],input[type="submit"]').count() > 0,
-                    "validationErrors": [], "network": network, "screenshots": screenshots,
-                    "uploadedFiles": [],
+                    "validationErrors": page.locator(":invalid").evaluate_all("els => els.slice(0,100).map(e => e.validationMessage).filter(Boolean)"),
+                    "network": network[:50], "screenshots": screenshots[-20:],
+                    "uploadedFiles": page.locator('input[type="file"]').evaluate_all("els => els.flatMap(e => Array.from(e.files || []).slice(0,20).map(f => ({locatorId:e.id ? 'id:'+e.id : 'name:'+e.name,name:f.name,size:f.size}))).slice(0,20)"),
                 }})
             elif op == "screenshot":
                 data = page.screenshot()
@@ -177,8 +208,7 @@ def main() -> int:
                 emit(request_id, True, result={"name": request["name"], "bytesBase64": base64.b64encode(data).decode("ascii")})
             elif op == "read_upload":
                 locator = request["locator"]
-                selector = f'#{locator["value"]}' if locator["strategy"] == "id" else f'[name="{locator["value"]}"]'
-                value = page.locator(selector).evaluate("el => el.files && el.files[0] ? ({name: el.files[0].name, size: el.files[0].size}) : null")
+                value = stable_locator(page, locator).evaluate("el => el.files && el.files[0] ? ({name: el.files[0].name, size: el.files[0].size}) : null")
                 emit(request_id, True, result={"file": value})
             elif op == "challenge_state":
                 visible = page.locator('iframe[src*="captcha"], [class*="captcha" i], [id*="captcha" i]').count() > 0
