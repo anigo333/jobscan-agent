@@ -8,9 +8,6 @@ import type { NormalizedJob } from "./sources.js";
 import {
   assertValidatedStrictReceipt,
   strictReceiptHash,
-  validateReceipt,
-  type ApplicationReceipt,
-  type ReceiptIdentity,
   type StrictReceipt,
 } from "./application/receipts.js";
 export type ApplicationStatus =
@@ -978,68 +975,7 @@ DROP TABLE applications_v01;`);
       throw error;
     }
   }
-  private validateAttemptReceipt(input: {
-    applicationId: number;
-    attemptId: string;
-    receipt: unknown;
-    receiptHash: string;
-  }): { receipt: ApplicationReceipt; receiptHash: string } {
-    const binding = this.db
-      .prepare(
-        `SELECT
-          a.job_id,a.applicant_id,a.profile_id,a.profile_version,a.workflow,
-          a.job_content_hash,a.resume_hash,a.audit_hash,
-          j.company,j.title,j.requisition,j.canonical_url
-        FROM application_attempts a
-        JOIN jobs j ON j.id=a.job_id
-        WHERE a.application_id=? AND a.attempt_id=?`,
-      )
-      .get(input.applicationId, input.attemptId) as
-      | {
-          job_id: string;
-          applicant_id: string;
-          profile_id: string;
-          profile_version: number;
-          workflow: string;
-          job_content_hash: string;
-          resume_hash: string;
-          audit_hash: string;
-          company: string;
-          title: string;
-          requisition: string | null;
-          canonical_url: string;
-        }
-      | undefined;
-    if (!binding) throw new Error("receipt attempt binding not found");
-    const expected: ReceiptIdentity = {
-      schemaVersion: 1,
-      jobId: binding.job_id,
-      applicantId: binding.applicant_id,
-      profileId: binding.profile_id,
-      profileVersion: binding.profile_version,
-      attemptId: input.attemptId,
-      workflow: binding.workflow,
-      company: binding.company,
-      role: binding.title,
-      requisition: binding.requisition ?? "",
-      canonicalUrl: binding.canonical_url,
-      jobContentHash: binding.job_content_hash,
-      resumeHash: binding.resume_hash,
-      auditHash: binding.audit_hash,
-    };
-    let receipt: ApplicationReceipt;
-    try {
-      receipt = validateReceipt(input.receipt, expected);
-    } catch (error) {
-      throw new Error("receipt validation failed", { cause: error });
-    }
-    const receiptHash = createHash("sha256")
-      .update(JSON.stringify(receipt))
-      .digest("hex");
-    if (input.receiptHash !== receiptHash)
-      throw new Error("receipt hash does not match validated receipt");
-    return { receipt, receiptHash };
-  }
+
   private validateStrictAttemptReceipt(input: {
     applicationId: number;
     attemptId: string;
@@ -1155,69 +1091,7 @@ DROP TABLE applications_v01;`);
       throw error;
     }
   }
-  recordReconciledReceipt(input: {
-    applicationId: number;
-    attemptId: string;
-    receipt: unknown;
-    receiptHash: string;
-    now?: Date;
-  }) {
-    const now = input.now ?? new Date();
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      const validated = this.validateAttemptReceipt(input);
-      const application = this.db
-        .prepare("SELECT job_id,status FROM applications WHERE id=?")
-        .get(input.applicationId) as
-        { job_id: string; status: string } | undefined;
-      const attempt = this.db
-        .prepare(
-          "SELECT status FROM application_attempts WHERE attempt_id=? AND application_id=?",
-        )
-        .get(input.attemptId, input.applicationId) as
-        { status: string } | undefined;
-      if (
-        application?.status !== "submission_uncertain" ||
-        attempt?.status !== "submission_uncertain"
-      )
-        throw new Error("receipt is not for an uncertain attempt");
-      this.receiptWriteAuthorized = true;
-      try {
-        this.db
-          .prepare(
-            "INSERT INTO application_receipts(attempt_id,application_id,receipt_hash,receipt_json,created_at) VALUES(?,?,?,?,?)",
-          )
-          .run(
-            input.attemptId,
-            input.applicationId,
-            validated.receiptHash,
-            JSON.stringify(validated.receipt),
-            this.now(now),
-          );
-      } finally {
-        this.receiptWriteAuthorized = false;
-      }
-      this.db
-        .prepare(
-          "UPDATE applications SET status='submitted',reason=NULL,updated_at=?,submitted_at=? WHERE id=? AND status='submission_uncertain'",
-        )
-        .run(this.now(now), this.now(now), input.applicationId);
-      this.db
-        .prepare(
-          "UPDATE application_attempts SET status='submitted',finished_at=?,reason=NULL WHERE attempt_id=? AND status='submission_uncertain'",
-        )
-        .run(this.now(now), input.attemptId);
-      this.event(application.job_id, "application.reconciled_submitted", {
-        applicationId: input.applicationId,
-        attemptId: input.attemptId,
-        receiptHash: validated.receiptHash,
-      });
-      this.db.exec("COMMIT");
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
-  }
+
   recordUnresolvedReconciliation(applicationId: number, reason: string) {
     if (!reason.trim())
       throw new Error("unresolved reconciliation needs a reason");

@@ -1,11 +1,6 @@
-import { createHash } from "node:crypto";
 import type { NormalizedJob } from "../sources.js";
 import type { ApplicationStatus, Store } from "../store.js";
-import {
-  validateReceipt,
-  type ApplicationReceipt,
-  type StrictReceipt,
-} from "./receipts.js";
+import type { StrictReceipt } from "./receipts.js";
 
 export type WorkflowContext = Readonly<{
   applicationId: number;
@@ -148,9 +143,6 @@ export class ApplicationCoordinator {
     }
   }
 
-  #receiptHash(receipt: ApplicationReceipt) {
-    return createHash("sha256").update(JSON.stringify(receipt)).digest("hex");
-  }
 
   #submit(
     claim: Readonly<{
@@ -245,28 +237,10 @@ export class ApplicationCoordinator {
       this.store.reconcileNotSubmitted(applicationId, attempt.attemptId);
       return "queued";
     }
-    const receipt = validateReceipt(result.receipt, {
-      schemaVersion: 1,
-      jobId: job.id,
-      applicantId: attempt.applicantId,
-      profileId: attempt.profileId,
-      profileVersion: attempt.profileVersion,
-      attemptId: attempt.attemptId,
-      workflow: attempt.workflow,
-      company: job.company,
-      role: job.title,
-      requisition: job.requisition ?? "",
-      canonicalUrl: job.canonicalUrl,
-      jobContentHash: attempt.jobContentHash,
-      resumeHash: attempt.resumeHash,
-      auditHash: attempt.auditHash,
-    });
-    this.store.recordReconciledReceipt({
+    this.store.recordUnresolvedReconciliation(
       applicationId,
-      attemptId: attempt.attemptId,
-      receipt,
-      receiptHash: this.#receiptHash(receipt),
-    });
-    return "submitted";
+      "adapter lifecycle assertion lacks validated strict receipt authority",
+    );
+    return "submission_uncertain";
   }
 }

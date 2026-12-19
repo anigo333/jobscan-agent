@@ -383,6 +383,76 @@ test("strict authority rejects aliased roles and wrong canonical attempt role pa
   );
 });
 
+test("strict authority independently rejects a wrong canonical review path", async () => {
+  const fixture = await receiptFixture();
+  fixture.artifacts.review = await artifact(
+    fixture.attemptDirectory,
+    "review-copy.json",
+    `${JSON.stringify({ reviewDigest: fixture.reviewDigest })}\n`,
+  );
+
+  assert.equal((await validateFixture(fixture)).status, "rejected");
+});
+
+test("strict authority independently rejects a wrong canonical resume path", async () => {
+  const fixture = await receiptFixture();
+  fixture.artifacts.resume = await artifact(
+    fixture.attemptDirectory,
+    "resume-copy.pdf",
+    "exact resume",
+  );
+
+  assert.equal((await validateFixture(fixture)).status, "rejected");
+});
+
+test("strict authority independently binds audit hash to the persisted attempt", async () => {
+  const fixture = await receiptFixture();
+  const result = await validateFixture(fixture, {
+    artifactBinding: {
+      privateRoot: fixture.root,
+      jobId: "synthetic-job",
+      attemptId: authority.attemptId,
+      reviewDigest: fixture.reviewDigest,
+      auditHash: "b".repeat(64),
+      resumeHash: fixture.artifacts.resume.sha256,
+    },
+  });
+
+  assert.equal(result.status, "rejected");
+});
+
+test("strict authority independently binds resume hash to the persisted attempt", async () => {
+  const fixture = await receiptFixture();
+  const result = await validateFixture(fixture, {
+    artifactBinding: {
+      privateRoot: fixture.root,
+      jobId: "synthetic-job",
+      attemptId: authority.attemptId,
+      reviewDigest: fixture.reviewDigest,
+      auditHash: fixture.artifacts.audit.sha256,
+      resumeHash: "b".repeat(64),
+    },
+  });
+
+  assert.equal(result.status, "rejected");
+});
+
+test("strict authority independently binds artifact review digest to the submission", async () => {
+  const fixture = await receiptFixture();
+  const result = await validateFixture(fixture, {
+    artifactBinding: {
+      privateRoot: fixture.root,
+      jobId: "synthetic-job",
+      attemptId: authority.attemptId,
+      reviewDigest: "b".repeat(64),
+      auditHash: fixture.artifacts.audit.sha256,
+      resumeHash: fixture.artifacts.resume.sha256,
+    },
+  });
+
+  assert.equal(result.status, "rejected");
+});
+
 test("strict authority binds the observation digest to the persisted canonical review", async () => {
   const fixture = await receiptFixture();
   const result = await validateFixture(fixture, {

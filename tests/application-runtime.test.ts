@@ -823,7 +823,7 @@ test("not-submitted reconciliation rolls back atomically at persistence failures
   store.close();
 });
 
-test("reconciliation-confirmed submission is idempotent across restart", async () => {
+test("legacy reconciliation lifecycle assertions and caller-created receipts remain uncertain across restart", async () => {
   const { store } = await queuedStore();
   const file = store.file;
   const claim = store.claimAttempt({
@@ -867,9 +867,12 @@ test("reconciliation-confirmed submission is idempotent across restart", async (
     },
   });
 
-  assert.equal(await coordinator.reconcile(claim.applicationId), "submitted");
-  assert.equal(store.listApplications()[0]?.status, "submitted");
-  assert.equal(store.listAttempts()[0]?.status, "submitted");
+  assert.equal(
+    await coordinator.reconcile(claim.applicationId),
+    "submission_uncertain",
+  );
+  assert.equal(store.listApplications()[0]?.status, "submission_uncertain");
+  assert.equal(store.listAttempts()[0]?.status, "submission_uncertain");
   assert.equal(reconciliations, 1);
   assert.equal(await coordinator.processNext("worker", hashes), undefined);
   assert.equal(reconciliations, 1);
@@ -883,12 +886,18 @@ test("reconciliation-confirmed submission is idempotent across restart", async (
       return { status: "submitted", receipt };
     },
   });
-  assert.equal(await restarted.reconcile(claim.applicationId), "submitted");
-  assert.equal(await restarted.retry(claim.applicationId), "submitted");
-  assert.equal(reconciliations, 1);
+  assert.equal(
+    await restarted.reconcile(claim.applicationId),
+    "submission_uncertain",
+  );
+  assert.equal(
+    await restarted.retry(claim.applicationId),
+    "submission_uncertain",
+  );
+  assert.equal(reconciliations, 3);
   assert.throws(
     () => restartedStore.retryAttempt(claim.applicationId),
-    /invalid application transition/i,
+    /reconcil/i,
   );
   assert.equal(
     Number(
@@ -899,7 +908,7 @@ test("reconciliation-confirmed submission is idempotent across restart", async (
           .get() as { n: number }
       ).n,
     ),
-    1,
+    0,
   );
   restartedStore.close();
 });
