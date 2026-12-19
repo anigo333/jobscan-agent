@@ -6,9 +6,12 @@ import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { NormalizedJob } from "./sources.js";
 import {
+  assertValidatedStrictReceipt,
+  strictReceiptHash,
   validateReceipt,
   type ApplicationReceipt,
   type ReceiptIdentity,
+  type StrictReceipt,
 } from "./application/receipts.js";
 export type ApplicationStatus =
   | "queued"
@@ -1037,6 +1040,57 @@ DROP TABLE applications_v01;`);
       throw new Error("receipt hash does not match validated receipt");
     return { receipt, receiptHash };
   }
+  private validateStrictAttemptReceipt(input: {
+    applicationId: number;
+    attemptId: string;
+    worker: string;
+    receipt: unknown;
+    receiptHash: string;
+  }): { receipt: StrictReceipt; receiptHash: string } {
+    assertValidatedStrictReceipt(input.receipt);
+    const binding = this.db
+      .prepare(
+        `SELECT a.job_id,a.resume_hash,a.audit_hash,a.worker,a.lease_id,
+                j.company,j.title,j.requisition,j.canonical_url
+         FROM application_attempts a JOIN jobs j ON j.id=a.job_id
+         WHERE a.application_id=? AND a.attempt_id=? AND a.status='applying'`,
+      )
+      .get(input.applicationId, input.attemptId) as
+      | {
+          job_id: string;
+          resume_hash: string;
+          audit_hash: string;
+          worker: string;
+          lease_id: string;
+          company: string;
+          title: string;
+          requisition: string | null;
+          canonical_url: string;
+        }
+      | undefined;
+    if (!binding) throw new Error("strict receipt attempt binding not found");
+    const receipt = input.receipt;
+    if (
+      receipt.jobId !== binding.job_id ||
+      receipt.attemptId !== input.attemptId ||
+      receipt.leaseId !== binding.lease_id ||
+      input.worker !== binding.worker ||
+      receipt.company !== binding.company ||
+      receipt.role !== binding.title ||
+      receipt.requisition !== (binding.requisition ?? "") ||
+      receipt.canonicalUrl !== binding.canonical_url ||
+      receipt.resumeHash !== binding.resume_hash ||
+      receipt.auditHash !== binding.audit_hash
+    )
+      throw new Error("strict receipt does not match active attempt authority");
+    const { receiptHash, ...content } = receipt;
+    if (
+      receiptHash !== strictReceiptHash(content) ||
+      input.receiptHash !== receiptHash
+    )
+      throw new Error("strict receipt hash does not match validated authority");
+    return { receipt, receiptHash };
+  }
   recordValidatedReceipt(input: {
     applicationId: number;
     attemptId: string;
@@ -1048,7 +1102,7 @@ DROP TABLE applications_v01;`);
     const now = input.now ?? new Date();
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const validated = this.validateAttemptReceipt(input);
+      const validated = this.validateStrictAttemptReceipt(input);
       const row = this.assertApplicationTransition(
         input.applicationId,
         "submitted",

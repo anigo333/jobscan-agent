@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";
+import * as path from "node:path";
 import { z } from "zod";
 import type { JobIdentity, ReceiptObservation } from "./adapters/types.js";
 import type {
@@ -130,10 +131,22 @@ export type ReceiptArtifact = Readonly<{
   device: bigint;
   inode: bigint;
   createdNanoseconds: bigint;
+  modifiedNanoseconds: bigint;
+  changedNanoseconds: bigint;
+}>;
+
+export type ReceiptArtifactBinding = Readonly<{
+  privateRoot: string;
+  jobId: string;
+  attemptId: string;
+  reviewDigest: string;
+  auditHash: string;
+  resumeHash: string;
 }>;
 
 export type StrictReceipt = Readonly<{
   schemaVersion: 1;
+  jobId: string;
   attemptId: string;
   leaseId: string;
   submitActionId: string;
@@ -152,6 +165,23 @@ export type StrictReceipt = Readonly<{
   resumeHash: string;
   receiptHash: string;
 }>;
+
+const validatedStrictReceipts = new WeakSet<object>();
+
+export function assertValidatedStrictReceipt(
+  candidate: unknown,
+): asserts candidate is StrictReceipt {
+  if (
+    !candidate ||
+    typeof candidate !== "object" ||
+    !validatedStrictReceipts.has(candidate)
+  )
+    throw new Error("submitted persistence requires validated strict receipt authority");
+}
+
+export function strictReceiptHash(receipt: Omit<StrictReceipt, "receiptHash">) {
+  return sha256(receipt);
+}
 
 const sameAuthority = (
   expected: SubmissionAuthority,
@@ -179,12 +209,18 @@ async function verifyArtifact(artifact: ReceiptArtifact): Promise<boolean> {
         before.dev === after.dev &&
         before.ino === after.ino &&
         before.birthtimeNs === after.birthtimeNs &&
+        before.mtimeNs === after.mtimeNs &&
+        before.ctimeNs === after.ctimeNs &&
         before.dev === artifact.device &&
         before.ino === artifact.inode &&
         before.birthtimeNs === artifact.createdNanoseconds &&
+        before.mtimeNs === artifact.modifiedNanoseconds &&
+        before.ctimeNs === artifact.changedNanoseconds &&
         before.dev === pathname.dev &&
         before.ino === pathname.ino &&
         before.birthtimeNs === pathname.birthtimeNs &&
+        before.mtimeNs === pathname.mtimeNs &&
+        before.ctimeNs === pathname.ctimeNs &&
         createHash("sha256").update(bytes).digest("hex") === artifact.sha256
       );
     } finally {
@@ -210,6 +246,7 @@ export async function validateAuthoritativeReceipt(options: Readonly<{
     audit: ReceiptArtifact;
     resume: ReceiptArtifact;
   }>;
+  artifactBinding: ReceiptArtifactBinding;
 }>): Promise<
   | Readonly<{ status: "validated"; receipt: StrictReceipt }>
   | Readonly<{ status: "rejected"; reason: string }>
@@ -253,14 +290,69 @@ export async function validateAuthoritativeReceipt(options: Readonly<{
   if ("submitted" in options.receipt)
     return rejected("adapter lifecycle assertion is forbidden");
 
+  let privateRoot: string;
+  try {
+    privateRoot = await realpath(options.artifactBinding.privateRoot);
+  } catch {
+    return rejected("private artifact root is invalid");
+  }
+  if (
+    options.artifactBinding.attemptId !== options.authority.attemptId ||
+    options.artifactBinding.reviewDigest !== options.submission.reviewDigest
+  )
+    return rejected("artifact attempt or review digest binding mismatch");
+  const attemptRoot = path.join(
+    privateRoot,
+    "applications",
+    options.artifactBinding.jobId,
+    options.authority.attemptId,
+  );
+  const expectedPaths = {
+    screenshot: path.join(attemptRoot, "screenshots", "post-submit.png"),
+    review: path.join(attemptRoot, "pre-submit-review.json"),
+    audit: path.join(attemptRoot, "audit.json"),
+    resume: path.join(attemptRoot, "resume.pdf"),
+  } as const;
+  const identities = new Set<string>();
+  for (const [name, artifact] of Object.entries(options.artifacts)) {
+    if (artifact.path !== expectedPaths[name as keyof typeof expectedPaths])
+      return rejected(`${name} artifact has the wrong canonical attempt path`);
+    const identity = `${artifact.device}:${artifact.inode}`;
+    if (identities.has(identity))
+      return rejected("receipt artifact roles must have distinct identities");
+    identities.add(identity);
+  }
+  if (
+    options.artifacts.audit.sha256 !== options.artifactBinding.auditHash ||
+    options.artifacts.resume.sha256 !== options.artifactBinding.resumeHash
+  )
+    return rejected("audit or resume hash does not match persisted attempt identity");
+
   for (const [name, artifact] of Object.entries(options.artifacts))
     if (!(await verifyArtifact(artifact)))
       return rejected(`${name} artifact is missing, replaced, or hash-invalid`);
+  let reviewHandle;
+  try {
+    reviewHandle = await open(
+      options.artifacts.review.path,
+      constants.O_RDONLY | constants.O_NOFOLLOW,
+    );
+    const review = JSON.parse(
+      (await reviewHandle.readFile()).toString("utf8"),
+    ) as { reviewDigest?: unknown };
+    if (review.reviewDigest !== options.submission.reviewDigest)
+      return rejected("persisted review digest does not match submission observation");
+  } catch {
+    return rejected("persisted review digest is invalid");
+  } finally {
+    await reviewHandle?.close();
+  }
   if (!sameAuthority(options.authority, await options.observeAuthority()))
     return rejected("authority changed during artifact validation");
 
   const content = {
     schemaVersion: 1 as const,
+    jobId: options.artifactBinding.jobId,
     attemptId: options.authority.attemptId,
     leaseId: options.authority.leaseId,
     submitActionId: options.submission.submitActionId,
@@ -282,8 +374,13 @@ export async function validateAuthoritativeReceipt(options: Readonly<{
     auditHash: options.artifacts.audit.sha256,
     resumeHash: options.artifacts.resume.sha256,
   };
+  const receipt: StrictReceipt = {
+    ...content,
+    receiptHash: strictReceiptHash(content),
+  };
+  validatedStrictReceipts.add(receipt);
   return {
     status: "validated",
-    receipt: { ...content, receiptHash: sha256(content) },
+    receipt,
   };
 }

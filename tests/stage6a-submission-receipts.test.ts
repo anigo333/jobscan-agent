@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { lstat, mkdtemp, readFile, unlink, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, mkdtemp, readFile, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import test from "node:test";
 import type { AtsAdapter, JobIdentity, PageClassificationObservation, ReceiptObservation, SubmitObservation } from "../src/application/adapters/types.js";
 import { observeFinalSubmission, resetSubmissionObserverForTests } from "../src/application/submission-observer.js";
 import { validateAuthoritativeReceipt, type ReceiptArtifact } from "../src/application/receipts.js";
+import { Store } from "../src/store.js";
 
 const sha256 = (value: Buffer | string) => createHash("sha256").update(value).digest("hex");
 const target: JobIdentity = {
@@ -237,6 +238,7 @@ test("authority change after adapter and browser awaits cannot produce a receipt
 async function artifact(root: string, name: string, value: string): Promise<ReceiptArtifact> {
   const file = path.join(root, name);
   const bytes = Buffer.from(value);
+  await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
   await writeFile(file, bytes, { mode: 0o600 });
   const info = await lstat(file, { bigint: true });
   return {
@@ -245,20 +247,63 @@ async function artifact(root: string, name: string, value: string): Promise<Rece
     device: info.dev,
     inode: info.ino,
     createdNanoseconds: info.birthtimeNs,
+    modifiedNanoseconds: info.mtimeNs,
+    changedNanoseconds: info.ctimeNs,
+  };
+}
+
+async function artifactMetadata(file: string): Promise<ReceiptArtifact> {
+  const bytes = await readFile(file);
+  const info = await lstat(file, { bigint: true });
+  return {
+    path: file,
+    sha256: sha256(bytes),
+    device: info.dev,
+    inode: info.ino,
+    createdNanoseconds: info.birthtimeNs,
+    modifiedNanoseconds: info.mtimeNs,
+    changedNanoseconds: info.ctimeNs,
   };
 }
 
 async function receiptFixture() {
   const root = await mkdtemp(path.join(tmpdir(), "jobscan-stage6a-receipt-"));
+  const attemptDirectory = path.join(root, "applications", "synthetic-job", authority.attemptId);
+  const reviewDigest = "a".repeat(64);
   return {
     root,
+    attemptDirectory,
+    reviewDigest,
     artifacts: {
-      screenshot: await artifact(root, "receipt.png", "receipt screenshot"),
-      review: await artifact(root, "pre-submit-review.json", "immutable review"),
-      audit: await artifact(root, "audit.json", "redacted audit"),
-      resume: await artifact(root, "resume.pdf", "exact resume"),
+      screenshot: await artifact(attemptDirectory, "screenshots/post-submit.png", "receipt screenshot"),
+      review: await artifact(attemptDirectory, "pre-submit-review.json", `${JSON.stringify({ reviewDigest })}\n`),
+      audit: await artifact(attemptDirectory, "audit.json", "redacted audit"),
+      resume: await artifact(attemptDirectory, "resume.pdf", "exact resume"),
     },
   };
+}
+
+async function validateFixture(
+  fixture: Awaited<ReturnType<typeof receiptFixture>>,
+  overrides: Record<string, unknown> = {},
+) {
+  return validateAuthoritativeReceipt({
+    expected: target,
+    authority,
+    observeAuthority: async () => authority,
+    submission: submission(),
+    receipt: exactReceipt,
+    artifacts: fixture.artifacts,
+    artifactBinding: {
+      privateRoot: fixture.root,
+      jobId: "synthetic-job",
+      attemptId: authority.attemptId,
+      reviewDigest: fixture.reviewDigest,
+      auditHash: fixture.artifacts.audit.sha256,
+      resumeHash: fixture.artifacts.resume.sha256,
+    },
+    ...overrides,
+  } as Parameters<typeof validateAuthoritativeReceipt>[0]);
 }
 
 function submission(overrides: Record<string, unknown> = {}) {
@@ -281,19 +326,101 @@ function submission(overrides: Record<string, unknown> = {}) {
 
 test("strict authority accepts only exact employer receipt surface with current authority and hash-valid artifacts", async () => {
   const fixture = await receiptFixture();
-  const result = await validateAuthoritativeReceipt({
-    expected: target,
-    authority,
-    observeAuthority: async () => authority,
-    submission: submission(),
-    receipt: exactReceipt,
-    artifacts: fixture.artifacts,
-  });
+  const result = await validateFixture(fixture);
   assert.equal(result.status, "validated");
   if (result.status === "validated") {
     assert.equal(result.receipt.company, target.company);
     assert.equal(result.receipt.resumeHash, fixture.artifacts.resume.sha256);
   }
+});
+
+test("strict authority rejects aliased roles and wrong canonical attempt role paths", async () => {
+  const aliased = await receiptFixture();
+  const aliasResult = await validateFixture(aliased, {
+    artifacts: {
+      screenshot: aliased.artifacts.review,
+      review: aliased.artifacts.review,
+      audit: aliased.artifacts.review,
+      resume: aliased.artifacts.review,
+    },
+  });
+  assert.equal(aliasResult.status, "rejected", "one unrelated file cannot satisfy every role");
+
+  const wrongRole = await receiptFixture();
+  wrongRole.artifacts.screenshot = await artifact(
+    wrongRole.attemptDirectory,
+    "screenshots/unrelated.png",
+    "receipt screenshot",
+  );
+  assert.equal((await validateFixture(wrongRole)).status, "rejected", "wrong role name must fail");
+
+  const wrongAttempt = await receiptFixture();
+  wrongAttempt.artifacts.audit = await artifact(
+    path.join(wrongAttempt.root, "applications", "synthetic-job", "other-attempt"),
+    "audit.json",
+    "redacted audit",
+  );
+  assert.equal((await validateFixture(wrongAttempt)).status, "rejected", "wrong attempt path must fail");
+
+  const hardLinked = await receiptFixture();
+  await unlink(hardLinked.artifacts.audit.path);
+  await link(hardLinked.artifacts.review.path, hardLinked.artifacts.audit.path);
+  hardLinked.artifacts.review = await artifactMetadata(hardLinked.artifacts.review.path);
+  hardLinked.artifacts.audit = await artifactMetadata(hardLinked.artifacts.audit.path);
+  assert.equal(
+    (await validateFixture(hardLinked, {
+      artifactBinding: {
+        privateRoot: hardLinked.root,
+        jobId: "synthetic-job",
+        attemptId: authority.attemptId,
+        reviewDigest: hardLinked.reviewDigest,
+        auditHash: hardLinked.artifacts.audit.sha256,
+        resumeHash: hardLinked.artifacts.resume.sha256,
+      },
+    })).status,
+    "rejected",
+    "canonical role paths backed by one inode must fail",
+  );
+});
+
+test("strict authority binds the observation digest to the persisted canonical review", async () => {
+  const fixture = await receiptFixture();
+  const result = await validateFixture(fixture, {
+    submission: submission({ reviewDigest: "b".repeat(64) }),
+  });
+  assert.equal(result.status, "rejected");
+
+  const wrongPersistedReview = await receiptFixture();
+  wrongPersistedReview.artifacts.review = await artifact(
+    wrongPersistedReview.attemptDirectory,
+    "pre-submit-review.json",
+    `${JSON.stringify({ reviewDigest: "b".repeat(64) })}\n`,
+  );
+  assert.equal(
+    (await validateFixture(wrongPersistedReview)).status,
+    "rejected",
+    "hash-valid persisted review with another digest must fail",
+  );
+});
+
+test("strict authority detects in-place mutation followed by same-byte restoration", async () => {
+  const fixture = await receiptFixture();
+  const original = await readFile(fixture.artifacts.review.path);
+  await writeFile(fixture.artifacts.review.path, "different bytes");
+  await writeFile(fixture.artifacts.review.path, original);
+  assert.equal((await validateFixture(fixture)).status, "rejected");
+});
+
+test("receipt validator independently enforces form disappearance before generic page evidence", async () => {
+  const fixture = await receiptFixture();
+  const result = await validateFixture(fixture, {
+    submission: submission({ formPresent: true, submitControlPresent: true }),
+    receipt: { ...exactReceipt, surface: "page" },
+  });
+  assert.deepEqual(result, {
+    status: "rejected",
+    reason: "form or final submit control remains present",
+  });
 });
 
 test("receipt authority rejects supporting evidence, unresolved gates, identity drift, and stale leases", async () => {
@@ -309,7 +436,7 @@ test("receipt authority rejects supporting evidence, unresolved gates, identity 
     ["stale", { receipt: exactReceipt, submission: submission(), observeAuthority: async () => ({ attemptId: "other", leaseId: "other" }) }],
   ] as const;
   for (const [name, mutation] of cases) {
-    const result = await validateAuthoritativeReceipt({ expected: target, authority, observeAuthority: async () => authority, artifacts: fixture.artifacts, ...mutation });
+    const result = await validateFixture(fixture, mutation);
     assert.equal(result.status, "rejected", name);
   }
 });
@@ -326,10 +453,7 @@ test("missing, replaced, and hash-mismatched screenshot/review/audit/resume arti
         await writeFile(selected.path, bytes, { mode: 0o600 });
       }
       if (mutation === "hash") await writeFile(selected.path, "changed");
-      const result = await validateAuthoritativeReceipt({
-        expected: target, authority, observeAuthority: async () => authority,
-        submission: submission(), receipt: exactReceipt, artifacts: fixture.artifacts,
-      });
+      const result = await validateFixture(fixture);
       assert.equal(result.status, "rejected", `${role}-${mutation}`);
     }
   }
@@ -337,11 +461,84 @@ test("missing, replaced, and hash-mismatched screenshot/review/audit/resume arti
 
 test("adapter observation can never declare submitted", async () => {
   const fixture = await receiptFixture();
-  const result = await validateAuthoritativeReceipt({
-    expected: target, authority, observeAuthority: async () => authority,
-    submission: submission(),
+  const result = await validateFixture(fixture, {
     receipt: { ...exactReceipt, submitted: true } as ReceiptObservation & { submitted: boolean },
-    artifacts: fixture.artifacts,
   });
   assert.equal(result.status, "rejected");
+});
+
+test("only a validated strict receipt with the current worker and lease can persist submitted", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "jobscan-stage6a-store-"));
+  const store = new Store(path.join(root, "jobscan.db"));
+  const job = {
+    id: "synthetic-job", provider: "synthetic", sourceKey: "synthetic",
+    title: target.title, company: target.company, canonicalUrl: target.canonicalUrl,
+    requisition: target.requisition, description: "Synthetic fixture only.",
+    locations: [{ country: "US", remote: true }],
+  };
+  store.upsertJob(job);
+  const evaluation = store.recordEvaluation({
+    job, profileId: "synthetic-profile", profileVersion: 1,
+    criteriaVersion: "synthetic-v1", jobContentHash: "c".repeat(64),
+    decision: "eligible", reasons: [],
+  });
+  store.queueEvaluation(evaluation.id);
+  const claim = store.claimAttempt({
+    worker: "worker-current", leaseSeconds: 300,
+    applicantId: "synthetic-applicant", workflow: "synthetic",
+    resumeHash: "a".repeat(64), auditHash: "b".repeat(64),
+  })!;
+  const attemptDirectory = path.join(root, "applications", job.id, claim.attemptId);
+  const reviewDigest = "d".repeat(64);
+  const artifacts = {
+    screenshot: await artifact(attemptDirectory, "screenshots/post-submit.png", "post submit"),
+    review: await artifact(attemptDirectory, "pre-submit-review.json", `${JSON.stringify({ reviewDigest })}\n`),
+    audit: await artifact(attemptDirectory, "audit.json", "attempt audit"),
+    resume: await artifact(attemptDirectory, "resume.pdf", "attempt resume"),
+  };
+  store.raw().prepare("UPDATE application_attempts SET resume_hash=?,audit_hash=? WHERE attempt_id=?")
+    .run(artifacts.resume.sha256, artifacts.audit.sha256, claim.attemptId);
+  const strict = await validateAuthoritativeReceipt({
+    expected: target,
+    authority: { attemptId: claim.attemptId, leaseId: claim.leaseId },
+    observeAuthority: async () => ({ attemptId: claim.attemptId, leaseId: claim.leaseId }),
+    submission: submission({ authority: { attemptId: claim.attemptId, leaseId: claim.leaseId }, reviewDigest }),
+    receipt: exactReceipt, artifacts,
+    artifactBinding: {
+      privateRoot: root, jobId: job.id, attemptId: claim.attemptId, reviewDigest,
+      auditHash: artifacts.audit.sha256, resumeHash: artifacts.resume.sha256,
+    },
+  });
+  assert.equal(strict.status, "validated");
+  if (strict.status !== "validated") return;
+
+  assert.throws(() => store.recordValidatedReceipt({
+    ...claim, worker: "worker-stale", receipt: strict.receipt,
+    receiptHash: strict.receipt.receiptHash,
+  }), /authority|lease|worker/i);
+  assert.equal(store.listApplications()[0]?.status, "applying");
+
+  store.raw().prepare("UPDATE applications SET worker=? WHERE id=?")
+    .run("worker-stale", claim.applicationId);
+  assert.throws(() => store.recordValidatedReceipt({
+    ...claim, worker: "worker-stale", receipt: strict.receipt,
+    receiptHash: strict.receipt.receiptHash,
+  }), /authority|lease|worker/i);
+  store.raw().prepare("UPDATE applications SET worker=? WHERE id=?")
+    .run(claim.worker, claim.applicationId);
+
+  store.raw().prepare("UPDATE application_attempts SET lease_id=? WHERE attempt_id=?")
+    .run("wrong-lease", claim.attemptId);
+  assert.throws(() => store.recordValidatedReceipt({
+    ...claim, receipt: strict.receipt, receiptHash: strict.receipt.receiptHash,
+  }), /authority|lease/i);
+  store.raw().prepare("UPDATE application_attempts SET lease_id=? WHERE attempt_id=?")
+    .run(claim.leaseId, claim.attemptId);
+
+  store.recordValidatedReceipt({
+    ...claim, receipt: strict.receipt, receiptHash: strict.receipt.receiptHash,
+  });
+  assert.equal(store.listApplications()[0]?.status, "submitted");
+  assert.equal(store.listAttempts()[0]?.status, "submitted");
+  store.close();
 });

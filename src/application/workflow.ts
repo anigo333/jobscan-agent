@@ -4,7 +4,7 @@ import type { ApplicationStatus, Store } from "../store.js";
 import {
   validateReceipt,
   type ApplicationReceipt,
-  type ReceiptIdentity,
+  type StrictReceipt,
 } from "./receipts.js";
 
 export type WorkflowContext = Readonly<{
@@ -21,7 +21,12 @@ export type WorkflowContext = Readonly<{
 }>;
 
 export type WorkflowResult =
-  | Readonly<{ status: "external_confirmation"; receipt: unknown }>
+  | Readonly<{ status: "strict_receipt"; receipt: StrictReceipt }>
+  | Readonly<{
+      status: "external_confirmation";
+      receipt: unknown;
+      reason?: string;
+    }>
   | Readonly<{
       status:
         | "blocked_missing_fact"
@@ -114,24 +119,13 @@ export class ApplicationCoordinator {
           };
       }
       if (result.status === "external_confirmation") {
-        const expected: ReceiptIdentity = {
-          schemaVersion: 1,
-          jobId: job.id,
-          applicantId: bindings.applicantId,
-          profileId: claim.profileId,
-          profileVersion: claim.profileVersion,
-          attemptId: claim.attemptId,
-          workflow: this.workflow.name,
-          company: job.company,
-          role: job.title,
-          requisition: job.requisition ?? "",
-          canonicalUrl: job.canonicalUrl,
-          jobContentHash: claim.jobContentHash,
-          resumeHash: bindings.resumeHash,
-          auditHash: bindings.auditHash,
+        result = {
+          status: "failed_terminal",
+          reason: "legacy external confirmation lacks strict receipt authority",
         };
-        const receipt = validateReceipt(result.receipt, expected);
-        this.#submit(claim, receipt);
+      }
+      if (result.status === "strict_receipt") {
+        this.#submit(claim, result.receipt);
         return "submitted";
       }
       this.store.finishAttempt(claim.applicationId, result.status, {
@@ -164,12 +158,12 @@ export class ApplicationCoordinator {
       attemptId: string;
       worker: string;
     }>,
-    receipt: ApplicationReceipt,
+    receipt: StrictReceipt,
   ) {
     this.store.recordValidatedReceipt({
       ...claim,
       receipt,
-      receiptHash: this.#receiptHash(receipt),
+      receiptHash: receipt.receiptHash,
     });
   }
 

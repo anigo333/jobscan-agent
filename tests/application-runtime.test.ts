@@ -307,7 +307,7 @@ test("v5 attempt storage migrates heartbeat metadata without losing rows", async
   migrated.close();
 });
 
-test("attempts persist exact bindings and only validated workflow receipts can submit", async () => {
+test("legacy external confirmation cannot mark an attempt submitted", async () => {
   const { store } = await queuedStore(["one", "two"]);
   const coordinator = new ApplicationCoordinator(store, {
     name: "greenhouse",
@@ -342,9 +342,9 @@ test("attempts persist exact bindings and only validated workflow receipts can s
   });
 
   const firstStatus = await coordinator.processNext("worker", hashes);
-  assert.equal(firstStatus, "submitted", store.listApplications()[0]?.reason);
-  assert.equal(store.listApplications()[0]?.status, "submitted");
-  assert.equal(store.listAttempts()[0]?.status, "submitted");
+  assert.equal(firstStatus, "failed_terminal", store.listApplications()[0]?.reason);
+  assert.equal(store.listApplications()[0]?.status, "failed_terminal");
+  assert.equal(store.listAttempts()[0]?.status, "failed_terminal");
   assert.equal(store.listAttempts()[0]?.resumeHash, hashes.resumeHash);
   assert.throws(
     () =>
@@ -394,7 +394,7 @@ test("attempt workflow binding comes from the executing ATS rather than the sour
     reconcile: async () => ({ status: "not_submitted" }),
   });
 
-  assert.equal(await coordinator.processNext("worker", hashes), "submitted");
+  assert.equal(await coordinator.processNext("worker", hashes), "failed_terminal");
   assert.equal(store.listAttempts()[0]?.workflow, "greenhouse");
   store.close();
 });
@@ -518,14 +518,14 @@ test("malformed and duplicate receipts cannot create submitted applications", as
     reconcile: async () => ({ status: "not_submitted" }),
   });
   const firstStatus = await coordinator.processNext("worker", hashes);
-  assert.equal(firstStatus, "submitted", store.listApplications()[0]?.reason);
+  assert.equal(firstStatus, "failed_terminal", store.listApplications()[0]?.reason);
   assert.equal(
     await coordinator.processNext("worker", hashes),
     "failed_terminal",
   );
   assert.deepEqual(
     store.listApplications().map((row) => row.status),
-    ["submitted", "failed_terminal"],
+    ["failed_terminal", "failed_terminal"],
   );
   store.close();
 });
