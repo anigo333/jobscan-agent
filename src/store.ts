@@ -1092,6 +1092,76 @@ DROP TABLE applications_v01;`);
     }
   }
 
+  recordReconciledValidatedReceipt(input: {
+    applicationId: number;
+    attemptId: string;
+    worker: string;
+    leaseId: string;
+    receipt: unknown;
+    receiptHash: string;
+    now?: Date;
+  }) {
+    const now = input.now ?? new Date();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const authority = this.db.prepare(
+        `SELECT a.job_id,a.status,a.attempt_id,
+                t.status AS attempt_status,t.worker,t.lease_id
+         FROM applications a JOIN application_attempts t
+           ON t.application_id=a.id AND t.attempt_id=a.attempt_id
+         WHERE a.id=? AND a.status='submission_uncertain'`,
+      ).get(input.applicationId) as any;
+      if (!authority || authority.attempt_id !== input.attemptId ||
+          authority.attempt_status !== "submission_uncertain" ||
+          authority.worker !== input.worker || authority.lease_id !== input.leaseId)
+        throw new Error("reconciliation authority is stale");
+      const receipt = input.receipt as StrictReceipt;
+      assertValidatedStrictReceipt(receipt);
+      const binding = this.db.prepare(
+        `SELECT t.job_id,t.resume_hash,t.audit_hash,t.lease_id,
+                j.company,j.title,j.requisition,j.canonical_url
+         FROM application_attempts t JOIN jobs j ON j.id=t.job_id
+         WHERE t.application_id=? AND t.attempt_id=? AND t.status='submission_uncertain'`,
+      ).get(input.applicationId, input.attemptId) as any;
+      if (!binding || receipt.jobId !== binding.job_id ||
+          receipt.attemptId !== input.attemptId || receipt.leaseId !== binding.lease_id ||
+          receipt.leaseId !== input.leaseId ||
+          receipt.company !== binding.company || receipt.role !== binding.title ||
+          receipt.requisition !== (binding.requisition ?? "") ||
+          receipt.canonicalUrl !== binding.canonical_url ||
+          receipt.resumeHash !== binding.resume_hash || receipt.auditHash !== binding.audit_hash)
+        throw new Error("strict receipt does not match uncertain attempt authority");
+      const { receiptHash, ...content } = receipt;
+      if (receiptHash !== strictReceiptHash(content) || input.receiptHash !== receiptHash)
+        throw new Error("strict receipt hash does not match validated authority");
+      this.receiptWriteAuthorized = true;
+      try {
+        this.db.prepare(
+          "INSERT INTO application_receipts(attempt_id,application_id,receipt_hash,receipt_json,created_at) VALUES(?,?,?,?,?)",
+        ).run(input.attemptId, input.applicationId, receiptHash, JSON.stringify(receipt), this.now(now));
+      } finally {
+        this.receiptWriteAuthorized = false;
+      }
+      const application = this.db.prepare(
+        "UPDATE applications SET status='submitted',worker=NULL,lease_until=NULL,reason=NULL,updated_at=?,submitted_at=? WHERE id=? AND status='submission_uncertain' AND attempt_id=?",
+      ).run(this.now(now), this.now(now), input.applicationId, input.attemptId);
+      const attempt = this.db.prepare(
+        "UPDATE application_attempts SET status='submitted',finished_at=?,reason=NULL WHERE application_id=? AND attempt_id=? AND status='submission_uncertain'",
+      ).run(this.now(now), input.applicationId, input.attemptId);
+      if (!application.changes || !attempt.changes)
+        throw new Error("reconciliation authority changed");
+      this.event(authority.job_id, "application.reconciled_submitted", {
+        applicationId: input.applicationId,
+        attemptId: input.attemptId,
+        receiptHash,
+      });
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
   recordUnresolvedReconciliation(applicationId: number, reason: string) {
     if (!reason.trim())
       throw new Error("unresolved reconciliation needs a reason");

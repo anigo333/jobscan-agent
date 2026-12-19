@@ -612,3 +612,72 @@ test("only a validated strict receipt with the current worker and lease can pers
   assert.equal(store.listAttempts()[0]?.status, "submitted");
   store.close();
 });
+
+test("reconciliation persists a strict receipt only for exact uncertain worker and lease authority", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "jobscan-stage6b-reconcile-store-"));
+  const store = new Store(path.join(root, "jobscan.db"));
+  const job = {
+    id: "synthetic-job-reconcile", provider: "synthetic", sourceKey: "synthetic",
+    title: target.title, company: target.company, canonicalUrl: target.canonicalUrl,
+    requisition: target.requisition, description: "Synthetic fixture only.",
+    locations: [{ country: "US", remote: true }],
+  };
+  store.upsertJob(job);
+  const evaluation = store.recordEvaluation({
+    job, profileId: "synthetic-profile", profileVersion: 1,
+    criteriaVersion: "synthetic-v1", jobContentHash: "c".repeat(64),
+    decision: "eligible", reasons: [],
+  });
+  store.queueEvaluation(evaluation.id);
+  const claim = store.claimAttempt({
+    worker: "worker-current", leaseSeconds: 1,
+    applicantId: "synthetic-applicant", workflow: "synthetic",
+    resumeHash: "a".repeat(64), auditHash: "b".repeat(64),
+    now: new Date("2026-12-19T14:00:00.000Z"),
+  })!;
+  const attemptDirectory = path.join(root, "applications", job.id, claim.attemptId);
+  const reviewDigest = "d".repeat(64);
+  const artifacts = {
+    screenshot: await artifact(attemptDirectory, "screenshots/post-submit.png", "post submit"),
+    review: await artifact(attemptDirectory, "pre-submit-review.json", `${JSON.stringify({ reviewDigest })}\n`),
+    audit: await artifact(attemptDirectory, "audit.json", "attempt audit"),
+    resume: await artifact(attemptDirectory, "resume.pdf", "attempt resume"),
+  };
+  store.raw().prepare("UPDATE application_attempts SET resume_hash=?,audit_hash=? WHERE attempt_id=?")
+    .run(artifacts.resume.sha256, artifacts.audit.sha256, claim.attemptId);
+  const strict = await validateAuthoritativeReceipt({
+    expected: target,
+    authority: { attemptId: claim.attemptId, leaseId: claim.leaseId },
+    observeAuthority: async () => ({ attemptId: claim.attemptId, leaseId: claim.leaseId }),
+    submission: submission({ authority: { attemptId: claim.attemptId, leaseId: claim.leaseId }, reviewDigest }),
+    receipt: exactReceipt, artifacts,
+    artifactBinding: {
+      privateRoot: root, jobId: job.id, attemptId: claim.attemptId, reviewDigest,
+      auditHash: artifacts.audit.sha256, resumeHash: artifacts.resume.sha256,
+    },
+  });
+  assert.equal(strict.status, "validated");
+  if (strict.status !== "validated") return;
+  assert.equal(store.recoverExpired(new Date("2026-12-19T14:00:02.000Z")), 1);
+
+  const persist = (worker: string, leaseId: string) => store.recordReconciledValidatedReceipt({
+    applicationId: claim.applicationId,
+    attemptId: claim.attemptId,
+    worker,
+    leaseId,
+    receipt: strict.receipt,
+    receiptHash: strict.receipt.receiptHash,
+  });
+  assert.throws(() => persist("worker-stale", claim.leaseId), /authority/i);
+  assert.throws(() => persist(claim.worker, "lease-stale"), /authority/i);
+  assert.equal(store.listApplications()[0]?.status, "submission_uncertain");
+  persist(claim.worker, claim.leaseId);
+  assert.equal(store.listApplications()[0]?.status, "submitted");
+  assert.equal(store.listAttempts()[0]?.status, "submitted");
+  assert.throws(() => persist(claim.worker, claim.leaseId), /authority/i);
+  assert.equal(
+    Number((store.raw().prepare("SELECT count(*) AS n FROM application_receipts").get() as { n: number }).n),
+    1,
+  );
+  store.close();
+});

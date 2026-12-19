@@ -27,7 +27,9 @@ export type WorkflowResult =
         | "blocked_missing_fact"
         | "automation_blocked"
         | "failed_retryable"
-        | "failed_terminal";
+        | "failed_terminal"
+        | "submission_uncertain"
+        | "needs_human";
       reason: string;
     }>
   | Readonly<{ status: "challenge_retry"; reason: string; retry: true }>;
@@ -41,7 +43,11 @@ export interface AtsWorkflow {
   reconcile(
     context: WorkflowContext,
   ): Promise<
-    | Readonly<{ status: "submitted"; receipt: unknown }>
+    | Readonly<{
+        status: "submitted";
+        receipt: unknown;
+        authority?: Readonly<{ attemptId: string; leaseId: string; worker: string }>;
+      }>
     | Readonly<{ status: "not_submitted" }>
     | Readonly<{ status: "unresolved"; reason: string }>
   >;
@@ -237,9 +243,36 @@ export class ApplicationCoordinator {
       this.store.reconcileNotSubmitted(applicationId, attempt.attemptId);
       return "queued";
     }
+    if (result.status === "submitted" && result.receipt) {
+      try {
+        if (!result.authority)
+          throw new Error("validated reconciliation authority is absent");
+        this.store.recordReconciledValidatedReceipt({
+          applicationId,
+          attemptId: attempt.attemptId,
+          worker: result.authority.worker,
+          leaseId: result.authority.leaseId,
+          receipt: result.receipt,
+          receiptHash:
+            typeof result.receipt === "object" && result.receipt !== null &&
+            "receiptHash" in result.receipt
+              ? String(result.receipt.receiptHash)
+              : "",
+        });
+        return "submitted";
+      } catch (error) {
+        this.store.recordUnresolvedReconciliation(
+          applicationId,
+          error instanceof Error
+            ? error.message
+            : "adapter lifecycle assertion lacks validated strict receipt authority",
+        );
+        return "submission_uncertain";
+      }
+    }
     this.store.recordUnresolvedReconciliation(
       applicationId,
-      "adapter lifecycle assertion lacks validated strict receipt authority",
+      "reconciliation evidence is unresolved",
     );
     return "submission_uncertain";
   }

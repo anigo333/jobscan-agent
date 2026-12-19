@@ -1,9 +1,16 @@
 import type { AgentRuntime } from "../agent/runtime.js";
-import type { BrowserAction, BrowserWorker } from "../browser/runtime.js";
+import type { BrowserWorker, PageSnapshot } from "../browser/runtime.js";
+import { AtsAdapterRegistry } from "./adapters/registry.js";
+import { greenhouseAdapter } from "./adapters/greenhouse.js";
+import type {
+  DetectionInput,
+  PageClassificationObservation,
+} from "./adapters/types.js";
+import { AuthoritativeAnswers } from "./answers.js";
 import {
-  AuthoritativeAnswers,
-  MissingAuthoritativeFactError,
-} from "./answers.js";
+  AtsApplicationEngine,
+  type ApplicationEngineOperations,
+} from "./engine.js";
 import { createReceipt } from "./receipts.js";
 import type {
   AtsWorkflow,
@@ -25,185 +32,219 @@ type Options = Readonly<{
   now?: () => Date;
 }>;
 
+type FixtureState = {
+  snapshot?: PageSnapshot;
+  identity?: Readonly<{ fullName: string; email: string }>;
+  narrative?: string;
+  confirmation?: PageSnapshot;
+};
+
+const detectFixture = (snapshot: PageSnapshot): DetectionInput => ({
+  url: snapshot.url,
+  dom: {
+    frameUrls: ["https://boards.greenhouse.io/embed/job_app"],
+    markers: ["greenhouse", "form#application"],
+  },
+});
+
 export class GreenhouseFixtureWorkflow implements AtsWorkflow {
   readonly name = "greenhouse";
-  constructor(readonly options: Options) {}
+  readonly #engine: AtsApplicationEngine;
 
-  #checkCancelled(signal: AbortSignal) {
-    if (signal.aborted) throw signal.reason ?? new Error("workflow cancelled");
+  constructor(readonly options: Options) {
+    this.#engine = new AtsApplicationEngine(
+      new AtsAdapterRegistry([greenhouseAdapter]),
+      this.#operations(),
+    );
   }
 
-  async #step(action: BrowserAction, signal: AbortSignal) {
-    this.#checkCancelled(signal);
-    await this.options.heartbeat();
-    this.#checkCancelled(signal);
-    const result = await this.options.browser.execute(action);
-    this.#checkCancelled(signal);
-    return result;
-  }
-
-  async execute(
-    context: WorkflowContext,
-    options: Readonly<{ signal: AbortSignal }> = {
-      signal: new AbortController().signal,
-    },
-  ): Promise<WorkflowResult> {
-    const { signal } = options;
-    if (this.options.applicationsEnabled !== true)
-      return {
-        status: "automation_blocked",
-        reason: "applications are disabled",
-      };
-    let url: URL;
-    try {
-      url = new URL(context.job.canonicalUrl);
-    } catch {
-      return { status: "automation_blocked", reason: "invalid canonical URL" };
-    }
-    if (
-      context.job.provider !== "greenhouse" ||
-      url.protocol !== "https:" ||
-      !url.hostname.endsWith(".test")
-    )
-      return {
-        status: "automation_blocked",
-        reason:
-          "fixture Greenhouse workflow accepts synthetic .test pages only",
-      };
-
-    try {
-      const fullName = this.options.answers.fact("full_name");
-      const email = this.options.answers.fact("email");
-      if (typeof fullName !== "string" || typeof email !== "string")
-        throw new MissingAuthoritativeFactError("full_name or email");
-      await this.options.heartbeat();
-      this.#checkCancelled(signal);
-      await this.options.browser.openAttempt({
-        attemptId: context.attemptId,
-        profileSnapshot: {
-          profileId: context.profileId,
-          profileVersion: context.profileVersion,
-        },
-        jobEvaluation: {
-          jobId: context.job.id,
-          company: context.job.company,
-          role: context.job.title,
-          requisition: context.job.requisition,
-          canonicalUrl: context.job.canonicalUrl,
-        },
-        artifactDirectory: this.options.artifactDirectory ?? "",
-        policy: { applicationsEnabled: this.options.applicationsEnabled },
-      });
-      await this.#step(
-        { type: "navigate", url: context.job.canonicalUrl },
-        signal,
-      );
-      const identity = await this.options.browser.snapshot();
-      this.#checkCancelled(signal);
-      await this.options.heartbeat();
-      if (
-        identity.url !== context.job.canonicalUrl ||
-        !identity.title.includes(context.job.title) ||
-        !identity.text.includes(context.job.company) ||
-        !identity.text.includes(context.job.title) ||
-        !context.job.requisition ||
-        !identity.text.includes(context.job.requisition)
-      )
+  #operations(): ApplicationEngineOperations {
+    const state: FixtureState = {};
+    const step = async (
+      action: Parameters<BrowserWorker["execute"]>[0],
+      signal: AbortSignal,
+    ) => {
+      if (signal.aborted) throw signal.reason ?? new Error("workflow cancelled");
+      const result = await this.options.browser.execute(action);
+      if (signal.aborted) throw signal.reason ?? new Error("workflow cancelled");
+      return result;
+    };
+    const observation = (snapshot: PageSnapshot): PageClassificationObservation => ({
+      url: snapshot.url,
+      textSignals: [snapshot.text],
+      formPresent: !snapshot.url.endsWith("/confirmation"),
+      submitControlPresent: !snapshot.url.endsWith("/confirmation"),
+      validationErrors: [],
+      network: [],
+      diagnostics: [],
+    });
+    return {
+      applicationsEnabled: this.options.applicationsEnabled === true,
+      heartbeat: async () => this.options.heartbeat(),
+      open: async (context) => {
+        try {
+          state.identity = {
+            fullName: String(this.options.answers.fact("full_name")),
+            email: String(this.options.answers.fact("email")),
+          };
+        } catch (error) {
+          return {
+            status: "blocked_missing_fact",
+            reason: error instanceof Error ? error.message : String(error),
+          };
+        }
+        await this.options.browser.openAttempt({
+          attemptId: context.attemptId,
+          profileSnapshot: {
+            profileId: context.profileId,
+            profileVersion: context.profileVersion,
+          },
+          jobEvaluation: {
+            jobId: context.job.id,
+            company: context.job.company,
+            role: context.job.title,
+            requisition: context.job.requisition,
+            canonicalUrl: context.job.canonicalUrl,
+          },
+          artifactDirectory: this.options.artifactDirectory ?? "",
+          policy: { applicationsEnabled: this.options.applicationsEnabled },
+        });
+        return { sessionHandle: context.attemptId };
+      },
+      navigate: async (url) => {
+        await this.options.browser.execute({ type: "navigate", url });
+      },
+      detection: async () => {
+        state.snapshot = await this.options.browser.snapshot();
+        return detectFixture(state.snapshot);
+      },
+      observeTarget: async (_adapter, context) => {
+        const snapshot = state.snapshot ?? (await this.options.browser.snapshot());
+        const exactIdentity =
+          snapshot.url === context.job.canonicalUrl &&
+          snapshot.title.includes(context.job.title) &&
+          snapshot.text.includes(context.job.company) &&
+          snapshot.text.includes(context.job.title) &&
+          Boolean(context.job.requisition) &&
+          snapshot.text.includes(context.job.requisition ?? "");
+        if (!exactIdentity)
+          return {
+            status: "automation_blocked",
+            reason: "Greenhouse target identity mismatch",
+          };
+        const canonical = new URL(context.job.canonicalUrl);
         return {
-          status: "automation_blocked",
-          reason: "Greenhouse target identity mismatch",
+          finalUrl: `https://boards.greenhouse.io${canonical.pathname}`,
+          company: exactIdentity ? context.job.company : null,
+          title: exactIdentity ? context.job.title : null,
+          requisition: exactIdentity ? (context.job.requisition ?? null) : null,
+          active: true,
+          formPresent: true,
+          applyControlPresent: true,
+          surfaceKind: "direct",
         };
-      if (/captcha|recaptcha|hcaptcha/i.test(identity.text)) {
-        const challenge = await this.#step(
+      },
+      discover: async () => ({ status: "discovered" }),
+      plan: async () => ({ status: "planned" }),
+      execute: async (_adapter, _plan, context, signal) => {
+        const generated = await this.options.runtime.run(
           {
-            type: "challenge",
-            text: identity.text,
+            objective: "Select only authoritative evidence IDs for the leadership answer",
+            untrustedContent: {
+              job: context.job.description,
+              webpage: state.snapshot?.text ?? "",
+            },
+            context: {
+              attemptId: context.attemptId,
+              profileSnapshot: {
+                profileId: context.profileId,
+                profileVersion: context.profileVersion,
+              },
+              jobEvaluation: {
+                jobId: context.job.id,
+                company: context.job.company,
+                role: context.job.title,
+                requisition: context.job.requisition,
+                canonicalUrl: context.job.canonicalUrl,
+              },
+              artifactDirectory: this.options.artifactDirectory ?? "",
+              policy: { applicationsEnabled: this.options.applicationsEnabled },
+            },
           },
-          signal,
+          { signal },
         );
-        if (!challenge.ok)
+        const evidenceIds = (generated.output as { evidenceIds?: unknown }).evidenceIds;
+        if (!Array.isArray(evidenceIds) || !evidenceIds.every((id) => typeof id === "string"))
           return {
-            status: "automation_blocked",
-            reason: `${challenge.challenge ?? "unknown"} challenge exhausted after ${challenge.attempts ?? 0} attempts`,
+            status: "blocked_missing_fact",
+            reason: "missing authoritative fact: leadership_evidence",
           };
-      }
-
-      const generated = await this.options.runtime.run(
-        {
-          objective:
-            "Select only authoritative evidence IDs for the leadership answer",
-          untrustedContent: {
-            job: context.job.description,
-            webpage: identity.text,
-          },
-          context: {
-            attemptId: context.attemptId,
-            profileSnapshot: {
-              profileId: context.profileId,
-              profileVersion: context.profileVersion,
-            },
-            jobEvaluation: {
-              jobId: context.job.id,
-              company: context.job.company,
-              role: context.job.title,
-              requisition: context.job.requisition,
-              canonicalUrl: context.job.canonicalUrl,
-            },
-            artifactDirectory: this.options.artifactDirectory ?? "",
-            policy: { applicationsEnabled: this.options.applicationsEnabled },
-          },
-        },
-        { signal },
-      );
-      const evidenceIds = (generated.output as { evidenceIds?: unknown })
-        .evidenceIds;
-      if (
-        !Array.isArray(evidenceIds) ||
-        !evidenceIds.every((id) => typeof id === "string")
-      )
-        throw new MissingAuthoritativeFactError("leadership_evidence");
-      const narrative = this.options.answers.narrative(evidenceIds);
-
-      const populatedFields = [
-        ["#name", fullName],
-        ["#email", email],
-        ["#leadership", narrative.text],
-      ] as const;
-      for (const [selector, value] of populatedFields)
-        await this.#step({ type: "fill", selector, value }, signal);
-      await this.#step(
-        {
-          type: "upload",
-          selector: "#resume",
-          path: this.options.resumePath,
-        },
-        signal,
-      );
-      const expectedReadbacks = [
-        ...populatedFields,
-        ["#resume", this.options.resumePath] as const,
-      ];
-      for (const [selector, expected] of expectedReadbacks) {
-        const readback = await this.#step({ type: "read", selector }, signal);
-        if (readback.observed !== expected)
+        try {
+          state.narrative = this.options.answers.narrative(evidenceIds).text;
+        } catch (error) {
           return {
-            status: "automation_blocked",
-            reason:
-              selector === "#resume"
-                ? "uploaded resume identity mismatch"
-                : `populated field identity mismatch for ${selector}`,
+            status: "blocked_missing_fact",
+            reason: error instanceof Error ? error.message : String(error),
           };
-      }
-      await this.#step({ type: "click", selector: "#submit" }, signal);
-      const confirmation = await this.options.browser.snapshot();
-      this.#checkCancelled(signal);
-      await this.options.heartbeat();
-      if (!/application received/i.test(confirmation.text))
+        }
+        for (const [selector, value] of [
+          ["#name", state.identity!.fullName],
+          ["#email", state.identity!.email],
+          ["#leadership", state.narrative],
+        ] as const)
+          await step({ type: "fill", selector, value }, signal);
+        return { status: "executed" };
+      },
+      upload: async (_adapter, _context, signal) => {
+        await step({ type: "upload", selector: "#resume", path: this.options.resumePath }, signal);
+        return { status: "uploaded" };
+      },
+      validate: async (_adapter, _context, signal) => {
+        const expected = [
+          ["#name", state.identity!.fullName],
+          ["#email", state.identity!.email],
+          ["#leadership", state.narrative!],
+          ["#resume", this.options.resumePath],
+        ] as const;
+        for (const [selector, value] of expected) {
+          const readback = await step({ type: "read", selector }, signal);
+          if (readback.observed !== value)
+            return {
+              status: "automation_blocked",
+              reason:
+                selector === "#resume"
+                  ? "uploaded resume identity mismatch"
+                  : `populated field identity mismatch for ${selector}`,
+            };
+        }
+        return { status: "valid" };
+      },
+      bindReview: async () => ({ status: "reviewed", digest: "fixture-review" }),
+      handleChallenge: async (adapter, _context, signal) => {
+        const snapshot = await this.options.browser.snapshot();
+        const challenge = await adapter.classifyChallenge(observation(snapshot));
+        if (challenge.kind === "none") return { status: "continue" };
+        const result = await step({ type: "challenge", text: snapshot.text }, signal);
+        return result.ok
+          ? { status: "continue" }
+          : {
+              status: "automation_blocked",
+              reason: `${result.challenge ?? "unknown"} challenge exhausted after ${result.attempts ?? 0} attempts`,
+            };
+      },
+      submit: async (_adapter, _review, _context, signal) => {
+        await step({ type: "click", selector: "#submit" }, signal);
+        state.confirmation = await this.options.browser.snapshot();
+        if (!/application received/i.test(state.confirmation.text))
+          return { status: "automation_blocked", reason: "external confirmation not observed" };
         return {
-          status: "automation_blocked",
-          reason: "external confirmation not observed",
+          status: "receipt_candidate",
+          page: observation(state.confirmation),
+          observation: state.confirmation,
         };
-      return {
+      },
+      persistArtifacts: async () => ({ status: "persisted" }),
+      validateReceipt: async (_adapter, _submission, _receipt, _artifacts, context) => ({
         status: "external_confirmation",
         receipt: createReceipt(
           {
@@ -223,24 +264,26 @@ export class GreenhouseFixtureWorkflow implements AtsWorkflow {
             auditHash: context.auditHash,
           },
           {
-            confirmationText: confirmation.text,
+            confirmationText: state.confirmation!.text,
             submittedAt: (this.options.now?.() ?? new Date()).toISOString(),
-            receiptUrl: confirmation.url,
+            receiptUrl: state.confirmation!.url,
             screenshotPath: this.options.screenshotPath,
           },
         ),
-      };
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      if (
-        error instanceof MissingAuthoritativeFactError ||
-        /authoritative evidence/i.test(message)
-      )
-        return { status: "blocked_missing_fact", reason: message };
-      throw error;
-    } finally {
-      await this.options.browser.close();
-    }
+      }),
+      reconcile: async () => ({ status: "not_submitted" }),
+      loadReconciliationArtifacts: async () => ({}),
+      close: async () => this.options.browser.close(),
+    };
+  }
+
+  async execute(
+    context: WorkflowContext,
+    options: Readonly<{ signal: AbortSignal }> = {
+      signal: new AbortController().signal,
+    },
+  ): Promise<WorkflowResult> {
+    return this.#engine.execute(context, options);
   }
 
   async reconcile(): Promise<Readonly<{ status: "not_submitted" }>> {
