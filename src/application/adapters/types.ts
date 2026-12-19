@@ -105,10 +105,24 @@ export type PageClassificationObservation = Readonly<{
   textSignals: readonly string[];
   formPresent: boolean;
   submitControlPresent: boolean;
+  validationErrors?: readonly string[];
+  network?: readonly Readonly<{
+    method: string;
+    redactedUrl: string;
+    status?: number;
+  }>[];
+  diagnostics?: readonly string[];
 }>;
 
 export type SubmitObservation = PageClassificationObservation &
-  Readonly<{ submitClicked: boolean; responseStatus?: number }>;
+  Readonly<{
+    submitClicked: boolean;
+    submitActionObserved?: boolean;
+    responseStatus?: number;
+    initialUrl?: string;
+    submittedAt?: string;
+    challengeKind?: ChallengeClassification["kind"];
+  }>;
 
 export type ChallengeClassification = Readonly<{
   kind:
@@ -128,8 +142,14 @@ export type SubmissionClassification = Readonly<{
 }>;
 
 export type ReceiptObservation = Readonly<{
-  confirmationText: string;
+  surface?: "page" | "dedicated" | "portal-status";
+  confirmationText?: string;
+  portalStatus?: string;
   receiptUrl: string;
+  company?: string;
+  role?: string;
+  requisition?: string;
+  canonicalUrl?: string;
 }>;
 
 export type ReconciliationContext = Readonly<{
