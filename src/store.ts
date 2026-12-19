@@ -154,7 +154,58 @@ UPDATE application_attempts SET
       this.db.exec(
         "ALTER TABLE application_challenge_progress ADD COLUMN verification_code_recoveries INTEGER NOT NULL DEFAULT 0",
       );
+    this.migrateLegacyChallengeRecoverySentinels();
     this.finalizeSchema();
+  }
+  private migrateLegacyChallengeRecoverySentinels() {
+    const kinds = [
+      ["reset", "reset_recoveries"],
+      ["verification_code", "verification_code_recoveries"],
+    ] as const;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const [kind, column] of kinds) {
+        const rows = this.db.prepare(
+          `SELECT attempt_id,application_id,updated_at FROM application_challenge_progress WHERE ${column}<0`,
+        ).all() as Array<{ attempt_id: string; application_id: number; updated_at: string }>;
+        const reserve = this.db.prepare(
+          `INSERT INTO application_challenge_recovery_reservations(
+             attempt_id,application_id,kind,token,owner,phase,reserved_at,updated_at
+           ) VALUES(?,?,?,?,?,'action_started',?,?)
+           ON CONFLICT(attempt_id,kind) DO NOTHING`,
+        );
+        const clear = this.db.prepare(
+          `UPDATE application_challenge_progress SET ${column}=0
+           WHERE attempt_id=? AND application_id=? AND ${column}<0`,
+        );
+        for (const row of rows) {
+          const reserved = reserve.run(
+            row.attempt_id,
+            row.application_id,
+            kind,
+            `legacy-unknown-${kind}`,
+            "legacy-unknown",
+            row.updated_at,
+            row.updated_at,
+          );
+          const marker = reserved.changes === 1 || this.db.prepare(
+            `SELECT 1 FROM application_challenge_recovery_reservations
+             WHERE attempt_id=? AND application_id=? AND kind=? AND phase='action_started'`,
+          ).get(row.attempt_id, row.application_id, kind);
+          if (!marker) throw new Error(`cannot migrate legacy ${kind} recovery uncertainty`);
+          if (clear.run(row.attempt_id, row.application_id).changes !== 1)
+            throw new Error(`cannot clear legacy ${kind} recovery sentinel`);
+        }
+      }
+      const negative = this.db.prepare(
+        "SELECT 1 FROM application_challenge_progress WHERE reset_recoveries<0 OR verification_code_recoveries<0 LIMIT 1",
+      ).get();
+      if (negative) throw new Error("legacy challenge recovery sentinel remains after migration");
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
   private finalizeSchema() {
     this.db.exec(`
@@ -1461,7 +1512,7 @@ DROP TABLE applications_v01;`);
         "SELECT owner,phase FROM application_challenge_recovery_reservations WHERE application_id=? AND attempt_id=? AND kind=?",
       ).get(input.applicationId, input.attemptId, input.kind) as { owner: string; phase: string } | undefined;
       let result: { status: "reserved"; token: string } | { status: "blocked" | "uncertain" };
-      if (progress.recoveries >= 1) result = { status: "blocked" };
+      if (progress.recoveries !== 0) result = { status: "blocked" };
       else if (existing?.owner === this.challengeRecoveryOwner) result = { status: "blocked" };
       else if (existing?.phase === "action_started") result = { status: "uncertain" };
       else {
@@ -1490,12 +1541,23 @@ DROP TABLE applications_v01;`);
     this.db.exec("BEGIN IMMEDIATE");
     try {
       this.assertLiveChallengeAuthority({ ...input, permittedStatuses: ["applying"], now });
-      const reservation = this.db.prepare(
-        "DELETE FROM application_challenge_recovery_reservations WHERE application_id=? AND attempt_id=? AND kind=? AND token=? AND owner=? AND phase='action_started' RETURNING token",
-      ).get(input.applicationId, input.attemptId, input.kind, input.token, this.challengeRecoveryOwner);
-      const finalized = reservation !== undefined && this.db.prepare(
-        `UPDATE application_challenge_progress SET ${column}=1,updated_at=? WHERE application_id=? AND attempt_id=? AND ${column}=0`,
-      ).run(this.now(now), input.applicationId, input.attemptId).changes === 1;
+      const finalized = this.db.prepare(
+        `UPDATE application_challenge_progress SET ${column}=1,updated_at=?
+         WHERE application_id=? AND attempt_id=? AND ${column}=0
+         AND EXISTS(
+           SELECT 1 FROM application_challenge_recovery_reservations
+           WHERE application_id=? AND attempt_id=? AND kind=? AND token=? AND owner=? AND phase='action_started'
+         )`,
+      ).run(
+        this.now(now), input.applicationId, input.attemptId,
+        input.applicationId, input.attemptId, input.kind, input.token, this.challengeRecoveryOwner,
+      ).changes === 1;
+      if (finalized) {
+        const deleted = this.db.prepare(
+          "DELETE FROM application_challenge_recovery_reservations WHERE application_id=? AND attempt_id=? AND kind=? AND token=? AND owner=? AND phase='action_started'",
+        ).run(input.applicationId, input.attemptId, input.kind, input.token, this.challengeRecoveryOwner);
+        if (deleted.changes !== 1) throw new Error("challenge recovery reservation changed during finalization");
+      }
       this.db.exec("COMMIT");
       return finalized;
     } catch (error) {

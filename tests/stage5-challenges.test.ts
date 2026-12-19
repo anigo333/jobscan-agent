@@ -629,6 +629,156 @@ test("a pre-action reservation is durably replaced after restart and only the cu
   reopened.close();
 });
 
+for (const method of ["begin", "finalize", "release"] as const) {
+  for (const mismatch of ["token", "owner"] as const) {
+    test(`${method} rejects a ${mismatch === "token" ? "current-owner wrong-token" : "stale-owner correct-token"} recovery reservation`, async () => {
+      const { store, claim } = await claimedStore();
+      const reservation = store.reserveChallengeRecovery({ ...claim, kind: "reset" });
+      assert.equal(reservation.status, "reserved");
+      if (reservation.status !== "reserved") assert.fail("reservation expected");
+      if (method === "finalize")
+        assert.equal(store.beginChallengeRecoveryAction({ ...claim, kind: "reset", token: reservation.token }), true);
+      if (mismatch === "owner")
+        store.raw().prepare(
+          "UPDATE application_challenge_recovery_reservations SET owner='stale-owner' WHERE attempt_id=? AND kind='reset'",
+        ).run(claim.attemptId);
+      const token = mismatch === "token" ? "00000000-0000-4000-8000-000000000099" : reservation.token;
+      const accepted = method === "begin"
+        ? store.beginChallengeRecoveryAction({ ...claim, kind: "reset", token })
+        : method === "finalize"
+          ? store.finalizeChallengeRecovery({ ...claim, kind: "reset", token })
+          : (store.releaseChallengeRecovery({ ...claim, kind: "reset", token }), false);
+      if (method !== "release") assert.equal(accepted, false);
+      const row = store.raw().prepare(
+        "SELECT token,owner,phase FROM application_challenge_recovery_reservations WHERE attempt_id=? AND kind='reset'",
+      ).get(claim.attemptId) as { token: string; owner: string; phase: string } | undefined;
+      assert.ok(row);
+      assert.equal(row.token, reservation.token);
+      if (mismatch === "owner") assert.equal(row.owner, "stale-owner");
+      assert.equal(row.phase, method === "finalize" ? "action_started" : "reserved");
+      store.close();
+    });
+  }
+}
+
+for (const method of ["begin", "finalize", "release"] as const) {
+  test(`${method} rejects the exact current recovery reservation in the wrong phase`, async () => {
+    const { store, claim } = await claimedStore();
+    const reservation = store.reserveChallengeRecovery({ ...claim, kind: "reset" });
+    assert.equal(reservation.status, "reserved");
+    if (reservation.status !== "reserved") assert.fail("reservation expected");
+    const wrongPhase = method === "finalize" ? "reserved" : "action_started";
+    store.raw().prepare(
+      "UPDATE application_challenge_recovery_reservations SET phase=? WHERE attempt_id=? AND kind='reset'",
+    ).run(wrongPhase, claim.attemptId);
+    const accepted = method === "begin"
+      ? store.beginChallengeRecoveryAction({ ...claim, kind: "reset", token: reservation.token })
+      : method === "finalize"
+        ? store.finalizeChallengeRecovery({ ...claim, kind: "reset", token: reservation.token })
+        : (store.releaseChallengeRecovery({ ...claim, kind: "reset", token: reservation.token }), false);
+    if (method !== "release") assert.equal(accepted, false);
+    const retained = store.raw().prepare(
+      "SELECT phase FROM application_challenge_recovery_reservations WHERE attempt_id=? AND kind='reset'",
+    ).get(claim.attemptId) as { phase: string };
+    assert.equal(retained.phase, wrongPhase);
+    store.close();
+  });
+}
+
+test("finalize retains an eligible action-started reservation when progress cannot commit", async () => {
+  const { store, claim } = await claimedStore();
+  const reservation = store.reserveChallengeRecovery({ ...claim, kind: "reset" });
+  assert.equal(reservation.status, "reserved");
+  if (reservation.status !== "reserved") assert.fail("reservation expected");
+  assert.equal(store.beginChallengeRecoveryAction({ ...claim, kind: "reset", token: reservation.token }), true);
+  store.raw().prepare("UPDATE application_challenge_progress SET reset_recoveries=-1 WHERE attempt_id=?").run(claim.attemptId);
+
+  assert.equal(store.finalizeChallengeRecovery({ ...claim, kind: "reset", token: reservation.token }), false);
+  const retained = store.raw().prepare(
+    "SELECT token,phase FROM application_challenge_recovery_reservations WHERE attempt_id=? AND kind='reset'",
+  ).get(claim.attemptId) as { token: string; phase: string };
+  assert.equal(retained.token, reservation.token);
+  assert.equal(retained.phase, "action_started");
+  store.close();
+});
+
+test("negative challenge progress is never accepted as an available recovery budget", async () => {
+  const { store, claim } = await claimedStore();
+  assert.equal(store.consumeChallengeRecovery({ ...claim, kind: "reset" }), true);
+  store.raw().prepare(
+    "UPDATE application_challenge_progress SET reset_recoveries=-1 WHERE attempt_id=?",
+  ).run(claim.attemptId);
+  assert.deepEqual(store.reserveChallengeRecovery({ ...claim, kind: "reset" }), { status: "blocked" });
+  const reservations = store.raw().prepare(
+    "SELECT count(*) AS n FROM application_challenge_recovery_reservations WHERE attempt_id=? AND kind='reset'",
+  ).get(claim.attemptId) as { n: number };
+  assert.equal(reservations.n, 0);
+  store.close();
+});
+
+for (const legacyKind of ["reset", "verification_code"] as const) {
+  test(`legacy ${legacyKind} negative recovery migrates to durable uncertainty without another external action`, async () => {
+    const { file, store, claim } = await claimedStore();
+    const negativeColumn = legacyKind === "reset" ? "reset_recoveries" : "verification_code_recoveries";
+    const otherColumn = legacyKind === "reset" ? "verification_code_recoveries" : "reset_recoveries";
+    store.raw().prepare(
+      `INSERT INTO application_challenge_progress(attempt_id,application_id,reset_recoveries,verification_code_recoveries,updated_at)
+       VALUES(?,?,0,0,'2000-01-01T00:00:00.000Z')`,
+    ).run(claim.attemptId, claim.applicationId);
+    store.raw().prepare(
+      `UPDATE application_challenge_progress SET ${negativeColumn}=-1,${otherColumn}=1 WHERE attempt_id=?`,
+    ).run(claim.attemptId);
+    store.raw().exec("DROP TABLE application_challenge_recovery_reservations");
+    store.close();
+
+    let callbacks = 0;
+    for (let reopen = 0; reopen < 2; reopen += 1) {
+      const migrated = new Store(file);
+      const progress = migrated.raw().prepare(
+        "SELECT reset_recoveries,verification_code_recoveries,updated_at FROM application_challenge_progress WHERE attempt_id=?",
+      ).get(claim.attemptId) as Record<string, number | string>;
+      assert.equal(progress[negativeColumn], 0);
+      assert.equal(progress[otherColumn], 1);
+      assert.equal(progress.updated_at, "2000-01-01T00:00:00.000Z");
+      const negatives = migrated.raw().prepare(
+        "SELECT count(*) AS n FROM application_challenge_progress WHERE reset_recoveries<0 OR verification_code_recoveries<0",
+      ).get() as { n: number };
+      assert.equal(negatives.n, 0);
+      const marker = migrated.raw().prepare(
+        "SELECT application_id,kind,phase FROM application_challenge_recovery_reservations WHERE attempt_id=?",
+      ).get(claim.attemptId) as { application_id: number; kind: string; phase: string };
+      assert.equal(marker.application_id, claim.applicationId);
+      assert.equal(marker.kind, legacyKind);
+      assert.equal(marker.phase, "action_started");
+      assert.equal(migrated.consumeChallengeRecovery({ ...claim, kind: legacyKind }), false);
+      const engine = new ChallengeEngine(migrated, {
+        maxRediscoveryAttempts: 1,
+        verificationCodeProvider: {
+          async waitForCode() { return { status: "received", code: "synthetic-legacy-code" }; },
+        },
+      });
+      const result = await engine.decide({
+        authority: claim,
+        adapter: greenhouseAdapter,
+        sessionHandle: "legacy-unknown",
+        screenshotPath: "screenshots/legacy.png",
+        completedControls: [],
+        expiresAt: new Date(Date.now() + 120_000).toISOString(),
+        observation: legacyKind === "reset"
+          ? { ...base, formReset: true, textSignals: ["CAPTCHA solved"] }
+          : { ...base, tokenPresent: true, textSignals: ["verification code"] },
+        signal: new AbortController().signal,
+        rediscover: async () => { callbacks += 1; },
+        revalidate: async () => { callbacks += 1; return true; },
+        consumeVerificationCode: async () => { callbacks += 1; },
+      });
+      assert.equal(result.status, "submission_uncertain");
+      assert.equal(callbacks, 0);
+      migrated.close();
+    }
+  });
+}
+
 test("restart retries a crash before action but fails closed after an action starts", async () => {
   const before = await claimedStore();
   const preAction = before.store.reserveChallengeRecovery({ ...before.claim, kind: "reset" });
