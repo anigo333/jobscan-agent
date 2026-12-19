@@ -609,6 +609,116 @@ test("an in-flight recovery reservation prevents a concurrent external action", 
   store.close();
 });
 
+test("a pre-action reservation is durably replaced after restart and only the current token can start or finalize", async () => {
+  const { file, store, claim } = await claimedStore();
+  const abandoned = store.reserveChallengeRecovery({ ...claim, kind: "reset" });
+  assert.equal(abandoned.status, "reserved");
+  if (abandoned.status !== "reserved") assert.fail("reservation expected");
+  store.close();
+
+  const reopened = new Store(file);
+  const replacement = reopened.reserveChallengeRecovery({ ...claim, kind: "reset" });
+  assert.equal(replacement.status, "reserved");
+  if (replacement.status !== "reserved") assert.fail("replacement reservation expected");
+  assert.notEqual(replacement.token, abandoned.token);
+  assert.equal(reopened.beginChallengeRecoveryAction({ ...claim, kind: "reset", token: abandoned.token }), false);
+  assert.equal(reopened.beginChallengeRecoveryAction({ ...claim, kind: "reset", token: replacement.token }), true);
+  assert.equal(reopened.finalizeChallengeRecovery({ ...claim, kind: "reset", token: abandoned.token }), false);
+  assert.equal(reopened.finalizeChallengeRecovery({ ...claim, kind: "reset", token: replacement.token }), true);
+  assert.equal(reopened.finalizeChallengeRecovery({ ...claim, kind: "reset", token: replacement.token }), false);
+  reopened.close();
+});
+
+test("restart retries a crash before action but fails closed after an action starts", async () => {
+  const before = await claimedStore();
+  const preAction = before.store.reserveChallengeRecovery({ ...before.claim, kind: "reset" });
+  assert.equal(preAction.status, "reserved");
+  before.store.close();
+  const beforeRestart = new Store(before.file);
+  let beforeCallbacks = 0;
+  const beforeResult = await new ChallengeEngine(beforeRestart, {
+    maxRediscoveryAttempts: 1,
+    verificationCodeProvider: new NoneVerificationCodeProvider(),
+  }).decide({
+    authority: before.claim,
+    adapter: greenhouseAdapter,
+    sessionHandle: "pre-action-restart",
+    screenshotPath: "screenshots/pre-action.png",
+    completedControls: [],
+    expiresAt: new Date(Date.now() + 120_000).toISOString(),
+    observation: { ...base, formReset: true, textSignals: ["CAPTCHA solved"] },
+    signal: new AbortController().signal,
+    rediscover: async () => { beforeCallbacks += 1; },
+    revalidate: async () => true,
+  });
+  assert.equal(beforeResult.status, "challenge_retry");
+  assert.equal(beforeCallbacks, 1);
+  beforeRestart.close();
+
+  const after = await claimedStore();
+  let afterCallbacks = 0;
+  const crashing = new ChallengeEngine(after.store, {
+    maxRediscoveryAttempts: 1,
+    verificationCodeProvider: new NoneVerificationCodeProvider(),
+  });
+  await assert.rejects(() => crashing.decide({
+    authority: after.claim,
+    adapter: greenhouseAdapter,
+    sessionHandle: "post-action-restart",
+    screenshotPath: "screenshots/post-action.png",
+    completedControls: [],
+    expiresAt: new Date(Date.now() + 120_000).toISOString(),
+    observation: { ...base, formReset: true, textSignals: ["CAPTCHA solved"] },
+    signal: new AbortController().signal,
+    rediscover: async () => {
+      afterCallbacks += 1;
+      throw new Error("synthetic crash after external success");
+    },
+    revalidate: async () => true,
+  }), /synthetic crash/);
+  assert.equal(afterCallbacks, 1);
+  after.store.close();
+  const afterRestart = new Store(after.file);
+  const blocked = await new ChallengeEngine(afterRestart, {
+    maxRediscoveryAttempts: 1,
+    verificationCodeProvider: new NoneVerificationCodeProvider(),
+  }).decide({
+    authority: after.claim,
+    adapter: greenhouseAdapter,
+    sessionHandle: "post-action-restart",
+    screenshotPath: "screenshots/post-action.png",
+    completedControls: [],
+    expiresAt: new Date(Date.now() + 120_000).toISOString(),
+    observation: { ...base, formReset: true, textSignals: ["CAPTCHA solved"] },
+    signal: new AbortController().signal,
+    rediscover: async () => { afterCallbacks += 1; },
+    revalidate: async () => true,
+  });
+  assert.deepEqual(blocked, {
+    status: "submission_uncertain",
+    reason: "challenge reset recovery action outcome is uncertain",
+  });
+  assert.equal(afterCallbacks, 1);
+  afterRestart.close();
+});
+
+test("legacy recovery consumption cannot mutate or bypass a durable reservation", async () => {
+  const { store, claim } = await claimedStore();
+  const reservation = store.reserveChallengeRecovery({ ...claim, kind: "verification_code" });
+  assert.equal(reservation.status, "reserved");
+  assert.equal(store.consumeChallengeRecovery({ ...claim, kind: "verification_code" }), false);
+  const row = store.raw().prepare(
+    "SELECT verification_code_recoveries FROM application_challenge_progress WHERE attempt_id=?",
+  ).get(claim.attemptId) as { verification_code_recoveries: number };
+  assert.equal(row.verification_code_recoveries, 0);
+  const concurrent = store.reserveChallengeRecovery({ ...claim, kind: "verification_code" });
+  assert.equal(concurrent.status, "blocked");
+  if (reservation.status !== "reserved") assert.fail("reservation expected");
+  assert.equal(store.beginChallengeRecoveryAction({ ...claim, kind: "verification_code", token: reservation.token }), true);
+  assert.equal(store.consumeChallengeRecovery({ ...claim, kind: "verification_code" }), false);
+  store.close();
+});
+
 test("resume rejects expired or session-mutated authority before or between callbacks", async () => {
   for (const boundary of ["before", "rediscover", "revalidate"] as const) {
     const { store, claim } = await claimedStore();

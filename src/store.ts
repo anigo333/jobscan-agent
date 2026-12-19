@@ -50,6 +50,7 @@ const ReceiptSchema = z
   });
 export class Store {
   private db: DatabaseSync;
+  private readonly challengeRecoveryOwner = randomUUID();
   private reconciliationWriteAuthorized = false;
   private receiptWriteAuthorized = false;
   constructor(
@@ -80,6 +81,7 @@ CREATE TABLE IF NOT EXISTS application_attempts(attempt_id TEXT PRIMARY KEY,appl
 CREATE TABLE IF NOT EXISTS application_receipts(id INTEGER PRIMARY KEY,attempt_id TEXT NOT NULL UNIQUE,application_id INTEGER NOT NULL,receipt_hash TEXT NOT NULL UNIQUE,receipt_json TEXT NOT NULL,created_at TEXT NOT NULL,FOREIGN KEY(attempt_id) REFERENCES application_attempts(attempt_id));
 CREATE TABLE IF NOT EXISTS application_challenge_handoffs(application_id INTEGER PRIMARY KEY,attempt_id TEXT NOT NULL,lease_id TEXT NOT NULL,worker TEXT NOT NULL,session_handle TEXT NOT NULL,url TEXT NOT NULL,screenshot_path TEXT NOT NULL,completed_controls_json TEXT NOT NULL,expires_at TEXT NOT NULL,challenge_kind TEXT NOT NULL,required_user_action TEXT NOT NULL,reset_recoveries INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL,FOREIGN KEY(application_id) REFERENCES applications(id),FOREIGN KEY(attempt_id) REFERENCES application_attempts(attempt_id));
 CREATE TABLE IF NOT EXISTS application_challenge_progress(attempt_id TEXT PRIMARY KEY,application_id INTEGER NOT NULL,reset_recoveries INTEGER NOT NULL DEFAULT 0,verification_code_recoveries INTEGER NOT NULL DEFAULT 0,updated_at TEXT NOT NULL,FOREIGN KEY(attempt_id) REFERENCES application_attempts(attempt_id));
+CREATE TABLE IF NOT EXISTS application_challenge_recovery_reservations(attempt_id TEXT NOT NULL,application_id INTEGER NOT NULL,kind TEXT NOT NULL CHECK(kind IN ('reset','verification_code')),token TEXT NOT NULL,owner TEXT NOT NULL,phase TEXT NOT NULL CHECK(phase IN ('reserved','action_started')),reserved_at TEXT NOT NULL,updated_at TEXT NOT NULL,PRIMARY KEY(attempt_id,kind),FOREIGN KEY(attempt_id) REFERENCES application_attempts(attempt_id));
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,job_id TEXT,type TEXT NOT NULL,payload_json TEXT NOT NULL,created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS source_health(source_key TEXT PRIMARY KEY,provider TEXT NOT NULL,status TEXT NOT NULL,row_count INTEGER NOT NULL DEFAULT 0,latency_ms INTEGER NOT NULL DEFAULT 0,warning TEXT,last_success TEXT,updated_at TEXT NOT NULL);
 CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT,'events are immutable'); END;
@@ -1429,8 +1431,10 @@ DROP TABLE applications_v01;`);
         "INSERT INTO application_challenge_progress(attempt_id,application_id,reset_recoveries,verification_code_recoveries,updated_at) VALUES(?,?,0,0,?) ON CONFLICT(attempt_id) DO NOTHING",
       ).run(input.attemptId, input.applicationId, this.now(now));
       const consumed = this.db.prepare(
-        `UPDATE application_challenge_progress SET ${column}=${column}+1,updated_at=? WHERE application_id=? AND attempt_id=? AND ${column}<1`,
-      ).run(this.now(now), input.applicationId, input.attemptId).changes === 1;
+        `UPDATE application_challenge_progress SET ${column}=${column}+1,updated_at=?
+         WHERE application_id=? AND attempt_id=? AND ${column}=0
+         AND NOT EXISTS(SELECT 1 FROM application_challenge_recovery_reservations WHERE application_id=? AND attempt_id=? AND kind=?)`,
+      ).run(this.now(now), input.applicationId, input.attemptId, input.applicationId, input.attemptId, input.kind).changes === 1;
       this.db.exec("COMMIT");
       return consumed;
     } catch (error) {
@@ -1447,21 +1451,31 @@ DROP TABLE applications_v01;`);
     this.db.exec("BEGIN IMMEDIATE");
     try {
       this.assertLiveChallengeAuthority({ ...input, permittedStatuses: ["applying"], now });
+      this.db.prepare(
+        "INSERT INTO application_challenge_progress(attempt_id,application_id,reset_recoveries,verification_code_recoveries,updated_at) VALUES(?,?,0,0,?) ON CONFLICT(attempt_id) DO NOTHING",
+      ).run(input.attemptId, input.applicationId, this.now(now));
       const progress = this.db.prepare(
         `SELECT ${column} AS recoveries FROM application_challenge_progress WHERE application_id=? AND attempt_id=?`,
-      ).get(input.applicationId, input.attemptId) as { recoveries: number } | undefined;
-      let reserved = false;
-      if (!progress) {
-        reserved = this.db.prepare(
-          `INSERT INTO application_challenge_progress(attempt_id,application_id,reset_recoveries,verification_code_recoveries,updated_at) VALUES(?,?,${input.kind === "reset" ? -1 : 0},${input.kind === "verification_code" ? -1 : 0},?) ON CONFLICT(attempt_id) DO NOTHING`,
-        ).run(input.attemptId, input.applicationId, this.now(now)).changes === 1;
-      } else if (progress.recoveries === 0) {
-        reserved = this.db.prepare(
-          `UPDATE application_challenge_progress SET ${column}=-1 WHERE application_id=? AND attempt_id=? AND ${column}=0`,
-        ).run(input.applicationId, input.attemptId).changes === 1;
+      ).get(input.applicationId, input.attemptId) as { recoveries: number };
+      const existing = this.db.prepare(
+        "SELECT owner,phase FROM application_challenge_recovery_reservations WHERE application_id=? AND attempt_id=? AND kind=?",
+      ).get(input.applicationId, input.attemptId, input.kind) as { owner: string; phase: string } | undefined;
+      let result: { status: "reserved"; token: string } | { status: "blocked" | "uncertain" };
+      if (progress.recoveries >= 1) result = { status: "blocked" };
+      else if (existing?.owner === this.challengeRecoveryOwner) result = { status: "blocked" };
+      else if (existing?.phase === "action_started") result = { status: "uncertain" };
+      else {
+        const token = randomUUID();
+        this.db.prepare(
+          `INSERT INTO application_challenge_recovery_reservations(attempt_id,application_id,kind,token,owner,phase,reserved_at,updated_at)
+           VALUES(?,?,?,?,?,'reserved',?,?)
+           ON CONFLICT(attempt_id,kind) DO UPDATE SET application_id=excluded.application_id,token=excluded.token,owner=excluded.owner,phase='reserved',reserved_at=excluded.reserved_at,updated_at=excluded.updated_at
+           WHERE application_challenge_recovery_reservations.phase='reserved' AND application_challenge_recovery_reservations.owner<>excluded.owner`,
+        ).run(input.attemptId, input.applicationId, input.kind, token, this.challengeRecoveryOwner, this.now(now), this.now(now));
+        result = { status: "reserved", token };
       }
       this.db.exec("COMMIT");
-      return reserved;
+      return result;
     } catch (error) {
       this.db.exec("ROLLBACK");
       throw error;
@@ -1469,15 +1483,18 @@ DROP TABLE applications_v01;`);
   }
   finalizeChallengeRecovery(input: {
     applicationId: number; attemptId: string; leaseId: string; worker: string;
-    kind: "reset" | "verification_code"; now?: Date;
+    kind: "reset" | "verification_code"; token: string; now?: Date;
   }) {
     const now = input.now ?? new Date();
     const column = input.kind === "reset" ? "reset_recoveries" : "verification_code_recoveries";
     this.db.exec("BEGIN IMMEDIATE");
     try {
       this.assertLiveChallengeAuthority({ ...input, permittedStatuses: ["applying"], now });
-      const finalized = this.db.prepare(
-        `UPDATE application_challenge_progress SET ${column}=1,updated_at=? WHERE application_id=? AND attempt_id=? AND ${column}=-1`,
+      const reservation = this.db.prepare(
+        "DELETE FROM application_challenge_recovery_reservations WHERE application_id=? AND attempt_id=? AND kind=? AND token=? AND owner=? AND phase='action_started' RETURNING token",
+      ).get(input.applicationId, input.attemptId, input.kind, input.token, this.challengeRecoveryOwner);
+      const finalized = reservation !== undefined && this.db.prepare(
+        `UPDATE application_challenge_progress SET ${column}=1,updated_at=? WHERE application_id=? AND attempt_id=? AND ${column}=0`,
       ).run(this.now(now), input.applicationId, input.attemptId).changes === 1;
       this.db.exec("COMMIT");
       return finalized;
@@ -1486,19 +1503,36 @@ DROP TABLE applications_v01;`);
       throw error;
     }
   }
+  beginChallengeRecoveryAction(input: {
+    applicationId: number; attemptId: string; leaseId: string; worker: string;
+    kind: "reset" | "verification_code"; token: string; now?: Date;
+  }) {
+    const now = input.now ?? new Date();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.assertLiveChallengeAuthority({ ...input, permittedStatuses: ["applying"], now });
+      const started = this.db.prepare(
+        "UPDATE application_challenge_recovery_reservations SET phase='action_started',updated_at=? WHERE application_id=? AND attempt_id=? AND kind=? AND token=? AND owner=? AND phase='reserved'",
+      ).run(this.now(now), input.applicationId, input.attemptId, input.kind, input.token, this.challengeRecoveryOwner).changes === 1;
+      this.db.exec("COMMIT");
+      return started;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
   releaseChallengeRecovery(input: {
     applicationId: number; attemptId: string;
-    kind: "reset" | "verification_code"; now?: Date;
+    kind: "reset" | "verification_code"; token: string; now?: Date;
   }) {
-    const column = input.kind === "reset" ? "reset_recoveries" : "verification_code_recoveries";
     this.db.exec("BEGIN IMMEDIATE");
     try {
       this.db.prepare(
-        `UPDATE application_challenge_progress SET ${column}=0 WHERE application_id=? AND attempt_id=? AND ${column}=-1`,
-      ).run(input.applicationId, input.attemptId);
+        "DELETE FROM application_challenge_recovery_reservations WHERE application_id=? AND attempt_id=? AND kind=? AND token=? AND owner=? AND phase='reserved'",
+      ).run(input.applicationId, input.attemptId, input.kind, input.token, this.challengeRecoveryOwner);
       this.db.prepare(
-        "DELETE FROM application_challenge_progress WHERE application_id=? AND attempt_id=? AND reset_recoveries=0 AND verification_code_recoveries=0",
-      ).run(input.applicationId, input.attemptId);
+        "DELETE FROM application_challenge_progress WHERE application_id=? AND attempt_id=? AND reset_recoveries=0 AND verification_code_recoveries=0 AND NOT EXISTS(SELECT 1 FROM application_challenge_recovery_reservations WHERE application_id=? AND attempt_id=?)",
+      ).run(input.applicationId, input.attemptId, input.applicationId, input.attemptId);
       this.db.exec("COMMIT");
     } catch (error) {
       this.db.exec("ROLLBACK");
@@ -1601,6 +1635,7 @@ DROP TABLE applications_v01;`);
       "application_receipts",
       "application_challenge_handoffs",
       "application_challenge_progress",
+      "application_challenge_recovery_reservations",
       "events",
       "source_health",
       "profiles",
