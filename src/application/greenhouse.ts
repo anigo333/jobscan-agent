@@ -8,10 +8,10 @@ import type {
 } from "./adapters/types.js";
 import { AuthoritativeAnswers } from "./answers.js";
 import {
-  AtsApplicationEngine,
   type ApplicationEngineOperations,
+  ProductionApplicationWorkflow,
 } from "./engine.js";
-import { createReceipt } from "./receipts.js";
+
 import type {
   AtsWorkflow,
   WorkflowContext,
@@ -29,6 +29,7 @@ type Options = Readonly<{
   auditHash: string;
   screenshotPath: string;
   artifactDirectory?: string;
+  applicationSurface?: "direct" | "embedded";
   now?: () => Date;
 }>;
 
@@ -39,22 +40,34 @@ type FixtureState = {
   confirmation?: PageSnapshot;
 };
 
-const detectFixture = (snapshot: PageSnapshot): DetectionInput => ({
+const detectFixture = (
+  snapshot: PageSnapshot,
+  surface: "direct" | "embedded",
+): DetectionInput => ({
   url: snapshot.url,
   dom: {
-    frameUrls: ["https://boards.greenhouse.io/embed/job_app"],
+    frameUrls:
+      surface === "embedded"
+        ? ["https://boards.greenhouse.io/embed/job_app"]
+        : [],
     markers: ["greenhouse", "form#application"],
   },
 });
 
 export class GreenhouseFixtureWorkflow implements AtsWorkflow {
   readonly name = "greenhouse";
-  readonly #engine: AtsApplicationEngine;
+  readonly productionWorkflow: ProductionApplicationWorkflow;
 
   constructor(readonly options: Options) {
-    this.#engine = new AtsApplicationEngine(
+    this.productionWorkflow = new ProductionApplicationWorkflow(
+      this.name,
       new AtsAdapterRegistry([greenhouseAdapter]),
       this.#operations(),
+      (context) => ({
+        attemptId: context.attemptId,
+        leaseId: context.leaseId ?? "reconciliation-unavailable",
+        worker: context.worker ?? "reconciliation-unavailable",
+      }),
     );
   }
 
@@ -114,9 +127,25 @@ export class GreenhouseFixtureWorkflow implements AtsWorkflow {
       navigate: async (url) => {
         await this.options.browser.execute({ type: "navigate", url });
       },
-      detection: async () => {
-        state.snapshot = await this.options.browser.snapshot();
-        return detectFixture(state.snapshot);
+      detection: async (context) => {
+        try {
+          state.snapshot = await this.options.browser.snapshot();
+          return detectFixture(
+            state.snapshot,
+            this.options.applicationSurface ?? "embedded",
+          );
+        } catch {
+          return {
+            url: context.job.canonicalUrl,
+            dom: {
+              frameUrls:
+                this.options.applicationSurface !== "direct"
+                  ? ["https://boards.greenhouse.io/embed/job_app"]
+                  : [],
+              markers: ["greenhouse", "form#application"],
+            },
+          };
+        }
       },
       observeTarget: async (_adapter, context) => {
         const snapshot = state.snapshot ?? (await this.options.browser.snapshot());
@@ -141,7 +170,7 @@ export class GreenhouseFixtureWorkflow implements AtsWorkflow {
           active: true,
           formPresent: true,
           applyControlPresent: true,
-          surfaceKind: "direct",
+          surfaceKind: this.options.applicationSurface ?? "embedded",
         };
       },
       discover: async () => ({ status: "discovered" }),
@@ -244,34 +273,28 @@ export class GreenhouseFixtureWorkflow implements AtsWorkflow {
         };
       },
       persistArtifacts: async () => ({ status: "persisted" }),
-      validateReceipt: async (_adapter, _submission, _receipt, _artifacts, context) => ({
-        status: "external_confirmation",
-        receipt: createReceipt(
-          {
-            schemaVersion: 1,
-            jobId: context.job.id,
-            applicantId: context.applicantId,
-            profileId: context.profileId,
-            profileVersion: context.profileVersion,
-            attemptId: context.attemptId,
-            workflow: context.workflow,
+      validateReceipt: async () => ({
+        status: "rejected",
+        reason: "authoritative receipt not observed",
+      }),
+      reconcile: async (adapter, context) => {
+        const result = await adapter.reconcile({
+          expected: {
             company: context.job.company,
-            role: context.job.title,
+            title: context.job.title,
             requisition: context.job.requisition ?? "",
             canonicalUrl: context.job.canonicalUrl,
-            jobContentHash: context.jobContentHash,
-            resumeHash: context.resumeHash,
-            auditHash: context.auditHash,
           },
-          {
-            confirmationText: state.confirmation!.text,
-            submittedAt: (this.options.now?.() ?? new Date()).toISOString(),
-            receiptUrl: state.confirmation!.url,
-            screenshotPath: this.options.screenshotPath,
-          },
-        ),
-      }),
-      reconcile: async () => ({ status: "not_submitted" }),
+        });
+        if (result.status === "submitted")
+          return {
+            status: "submitted",
+            receipt: result.receipt,
+            submission: { reconciled: true },
+          };
+        if (result.status === "not-submitted") return { status: "not_submitted" };
+        return { status: "unresolved", reason: result.reason };
+      },
       loadReconciliationArtifacts: async () => ({}),
       close: async () => this.options.browser.close(),
     };
@@ -283,10 +306,10 @@ export class GreenhouseFixtureWorkflow implements AtsWorkflow {
       signal: new AbortController().signal,
     },
   ): Promise<WorkflowResult> {
-    return this.#engine.execute(context, options);
+    return this.productionWorkflow.execute(context, options);
   }
 
-  async reconcile(): Promise<Readonly<{ status: "not_submitted" }>> {
-    return { status: "not_submitted" };
+  async reconcile(context: WorkflowContext) {
+    return this.productionWorkflow.reconcile(context);
   }
 }

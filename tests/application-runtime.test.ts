@@ -307,36 +307,13 @@ test("v5 attempt storage migrates heartbeat metadata without losing rows", async
   migrated.close();
 });
 
-test("legacy external confirmation cannot mark an attempt submitted", async () => {
+test("non-strict workflow evidence cannot mark an attempt submitted", async () => {
   const { store } = await queuedStore(["one", "two"]);
   const coordinator = new ApplicationCoordinator(store, {
     name: "greenhouse",
-    execute: async (context) => ({
-      status: "external_confirmation",
-      receipt: createReceipt(
-        {
-          schemaVersion: 1,
-          jobId: context.job.id,
-          applicantId: context.applicantId,
-          profileId: context.profileId,
-          profileVersion: context.profileVersion,
-          attemptId: context.attemptId,
-          workflow: context.workflow,
-          company: context.job.company,
-          role: context.job.title,
-          requisition: context.job.requisition!,
-          canonicalUrl: context.job.canonicalUrl,
-          jobContentHash: context.jobContentHash,
-          resumeHash: context.resumeHash,
-          auditHash: context.auditHash,
-        },
-        {
-          confirmationText: "Application received",
-          submittedAt: "2026-12-13T20:00:00.000Z",
-          receiptUrl: `${context.job.canonicalUrl}/confirmation`,
-          screenshotPath: "/private/synthetic/confirmation.png",
-        },
-      ),
+    execute: async () => ({
+      status: "failed_terminal",
+      reason: "non-strict evidence has no receipt authority",
     }),
     reconcile: async () => ({ status: "not_submitted" }),
   });
@@ -364,32 +341,9 @@ test("attempt workflow binding comes from the executing ATS rather than the sour
   store.raw().prepare("UPDATE jobs SET provider='synthetic-feed'").run();
   const coordinator = new ApplicationCoordinator(store, {
     name: "greenhouse",
-    execute: async (context) => ({
-      status: "external_confirmation",
-      receipt: createReceipt(
-        {
-          schemaVersion: 1,
-          jobId: context.job.id,
-          applicantId: context.applicantId,
-          profileId: context.profileId,
-          profileVersion: context.profileVersion,
-          attemptId: context.attemptId,
-          workflow: context.workflow,
-          company: context.job.company,
-          role: context.job.title,
-          requisition: context.job.requisition!,
-          canonicalUrl: context.job.canonicalUrl,
-          jobContentHash: context.jobContentHash,
-          resumeHash: context.resumeHash,
-          auditHash: context.auditHash,
-        },
-        {
-          confirmationText: "Application received",
-          submittedAt: "2026-12-13T20:00:00.000Z",
-          receiptUrl: `${context.job.canonicalUrl}/confirmation`,
-          screenshotPath: "/private/synthetic/confirmation.png",
-        },
-      ),
+    execute: async () => ({
+      status: "failed_terminal",
+      reason: "non-strict evidence has no receipt authority",
     }),
     reconcile: async () => ({ status: "not_submitted" }),
   });
@@ -478,43 +432,12 @@ test("receipt persistence cannot trust a caller to pre-validate forged evidence"
 
 test("malformed and duplicate receipts cannot create submitted applications", async () => {
   const { store } = await queuedStore(["one", "two"]);
-  let firstReceipt: unknown;
   const coordinator = new ApplicationCoordinator(store, {
     name: "greenhouse",
-    execute: async (context) => {
-      const receipt = createReceipt(
-        {
-          schemaVersion: 1,
-          jobId: context.job.id,
-          applicantId: context.applicantId,
-          profileId: context.profileId,
-          profileVersion: context.profileVersion,
-          attemptId: context.attemptId,
-          workflow: context.workflow,
-          company: context.job.company,
-          role: context.job.title,
-          requisition: context.job.requisition!,
-          canonicalUrl: context.job.canonicalUrl,
-          jobContentHash: context.jobContentHash,
-          resumeHash: context.resumeHash,
-          auditHash: context.auditHash,
-        },
-        {
-          confirmationText: "Application received",
-          submittedAt: "2026-12-13T20:00:00.000Z",
-          receiptUrl: `${context.job.canonicalUrl}/confirmation`,
-          screenshotPath: "/private/synthetic/confirmation.png",
-        },
-      );
-      if (!firstReceipt) {
-        firstReceipt = receipt;
-        return { status: "external_confirmation" as const, receipt };
-      }
-      return {
-        status: "external_confirmation" as const,
-        receipt: firstReceipt,
-      };
-    },
+    execute: async () => ({
+      status: "failed_terminal",
+      reason: "non-strict evidence has no receipt authority",
+    }),
     reconcile: async () => ({ status: "not_submitted" }),
   });
   const firstStatus = await coordinator.processNext("worker", hashes);

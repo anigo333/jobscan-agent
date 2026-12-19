@@ -5,6 +5,7 @@ import * as path from "node:path";
 import test from "node:test";
 import { AgentRuntime, type AttemptContext } from "../src/agent/runtime.js";
 import { AuthoritativeAnswers } from "../src/application/answers.js";
+import { ProductionApplicationWorkflow } from "../src/application/engine.js";
 import { GreenhouseFixtureWorkflow } from "../src/application/greenhouse.js";
 import {
   BrowserWorker,
@@ -84,7 +85,7 @@ const workflowBindings = {
   auditHash: "b".repeat(64),
 } as const;
 
-test("fixture Greenhouse execution uses authoritative answers and returns external confirmation observations without claiming submission", async () => {
+test("fixture Greenhouse execution uses authoritative answers and remains uncertain without a strict receipt", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "jobscan-greenhouse-"));
   const resumePath = path.join(root, "synthetic-resume.pdf");
   await writeFile(resumePath, "synthetic resume fixture");
@@ -138,6 +139,7 @@ test("fixture Greenhouse execution uses authoritative answers and returns extern
     now: () => new Date("2026-12-13T20:00:00.000Z"),
   });
 
+  assert.ok(workflow.productionWorkflow instanceof ProductionApplicationWorkflow);
   const result = await workflow.execute({
     applicationId: 1,
     attemptId: context.attemptId,
@@ -157,29 +159,9 @@ test("fixture Greenhouse execution uses authoritative answers and returns extern
     },
   });
 
-  assert.equal(result.status, "external_confirmation");
-  if (result.status !== "external_confirmation") return;
-  assert.deepEqual(result.receipt, {
-    schemaVersion: 1,
-    jobId: "greenhouse:synthetic:1",
-    applicantId: workflowBindings.applicantId,
-    profileId: "synthetic-profile",
-    profileVersion: 3,
-    attemptId: context.attemptId,
-    workflow: workflowBindings.workflow,
-    company: "Synthetic Corp",
-    role: "Synthetic Engineer",
-    requisition: "SYN-1",
-    canonicalUrl: "https://boards.example.test/jobs/SYN-1",
-    confirmationText: "Application received",
-    submittedAt: "2026-12-13T20:00:00.000Z",
-    receiptUrl: "https://boards.example.test/jobs/SYN-1/confirmation",
-    screenshotPath: "/tmp/synthetic-attempt/confirmation.png",
-    jobContentHash: workflowBindings.jobContentHash,
-    resumeHash: "a".repeat(64),
-    auditHash: "b".repeat(64),
-    requestHash: (result.receipt as { requestHash: string }).requestHash,
-    evidenceHash: (result.receipt as { evidenceHash: string }).evidenceHash,
+  assert.deepEqual(result, {
+    status: "submission_uncertain",
+    reason: "authoritative receipt not observed",
   });
   assert.equal(workflow.name, "greenhouse");
   assert.equal(transport.values.get("#name"), "Synthetic Candidate");
@@ -404,7 +386,7 @@ test("fixture Greenhouse retries a supported challenge and continues after succe
     },
   });
 
-  assert.equal(result.status, "external_confirmation");
+  assert.equal(result.status, "submission_uncertain");
   assert.equal(transport.challengeAttempts, 2);
 });
 
@@ -624,4 +606,63 @@ test("fixture Greenhouse blocks exhausted CAPTCHA before click", async () => {
   });
   assert.equal(transport.challengeAttempts, 2);
   assert.equal(transport.url.endsWith("/confirmation"), false);
+});
+
+test("direct and iframe Greenhouse fixtures drive the same production workflow composition", () => {
+  const workflows = (["direct", "embedded"] as const).map((applicationSurface) =>
+    new GreenhouseFixtureWorkflow({
+      runtime: {} as AgentRuntime,
+      browser: {} as BrowserWorker,
+      answers: new AuthoritativeAnswers({ facts: {}, evidence: {} }),
+      resumePath: "/synthetic/resume.pdf",
+      heartbeat: async () => {},
+      applicationsEnabled: true,
+      applicationSurface,
+      resumeHash: "a".repeat(64),
+      auditHash: "b".repeat(64),
+      screenshotPath: "/synthetic/confirmation.png",
+    }),
+  );
+  assert.ok(workflows.every(
+    (workflow) => workflow.productionWorkflow instanceof ProductionApplicationWorkflow,
+  ));
+  assert.equal(
+    workflows[0]?.productionWorkflow.constructor,
+    workflows[1]?.productionWorkflow.constructor,
+  );
+});
+
+test("fixture Greenhouse reconciliation uses the engine and stays uncertain when unsupported", async () => {
+  const workflow = new GreenhouseFixtureWorkflow({
+    runtime: {} as AgentRuntime,
+    browser: {} as BrowserWorker,
+    answers: new AuthoritativeAnswers({ facts: {}, evidence: {} }),
+    resumePath: "/synthetic/resume.pdf",
+    heartbeat: async () => {},
+    applicationsEnabled: true,
+    resumeHash: "a".repeat(64),
+    auditHash: "b".repeat(64),
+    screenshotPath: "/synthetic/confirmation.png",
+  });
+  assert.deepEqual(await workflow.reconcile({
+    applicationId: 1,
+    attemptId: context.attemptId,
+    ...workflowBindings,
+    profileId: "synthetic-profile",
+    profileVersion: 3,
+    job: {
+      id: "greenhouse:synthetic:1",
+      provider: "greenhouse",
+      sourceKey: "synthetic",
+      title: "Synthetic Engineer",
+      company: "Synthetic Corp",
+      canonicalUrl: "https://boards.example.test/jobs/SYN-1",
+      requisition: "SYN-1",
+      description: "Synthetic fixture only.",
+      locations: [{ country: "US", remote: true }],
+    },
+  }), {
+    status: "unresolved",
+    reason: "authoritative Greenhouse reconciliation is not implemented",
+  });
 });

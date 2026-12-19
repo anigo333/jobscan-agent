@@ -5,6 +5,8 @@ import type { StrictReceipt } from "./receipts.js";
 export type WorkflowContext = Readonly<{
   applicationId: number;
   attemptId: string;
+  leaseId?: string;
+  worker?: string;
   applicantId: string;
   profileId: string;
   profileVersion: number;
@@ -17,11 +19,6 @@ export type WorkflowContext = Readonly<{
 
 export type WorkflowResult =
   | Readonly<{ status: "strict_receipt"; receipt: StrictReceipt }>
-  | Readonly<{
-      status: "external_confirmation";
-      receipt: unknown;
-      reason?: string;
-    }>
   | Readonly<{
       status:
         | "blocked_missing_fact"
@@ -118,12 +115,6 @@ export class ApplicationCoordinator {
             status: "automation_blocked",
             reason: "challenge retry exhausted",
           };
-      }
-      if (result.status === "external_confirmation") {
-        result = {
-          status: "failed_terminal",
-          reason: "legacy external confirmation lacks strict receipt authority",
-        };
       }
       if (result.status === "strict_receipt") {
         this.#submit(claim, result.receipt);
@@ -225,6 +216,8 @@ export class ApplicationCoordinator {
     const context: WorkflowContext = {
       applicationId,
       attemptId: attempt.attemptId,
+      leaseId: attempt.leaseId,
+      worker: attempt.worker,
       applicantId: attempt.applicantId,
       profileId: attempt.profileId,
       profileVersion: attempt.profileVersion,

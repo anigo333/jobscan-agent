@@ -123,7 +123,7 @@ test("one ATS-neutral production engine performs every operation in fail-closed 
   const events: string[] = [];
   const engine = new AtsApplicationEngine(new AtsAdapterRegistry([adapter()]), operations(events));
   const result = await engine.execute(context, { signal: new AbortController().signal });
-  assert.deepEqual(result, { status: "failed_terminal", reason: "synthetic strict validator proof" });
+  assert.deepEqual(result, { status: "submission_uncertain", reason: "synthetic strict validator proof" });
   assert.deepEqual(nonHeartbeat(events), [
     "open", "navigate", "detection", "target-observation", "challenge", "discover", "plan",
     "execute", "upload", "validate", "review", "submit",
@@ -136,7 +136,7 @@ test("shared engine is adapter-neutral and never selects from context.job.provid
   const selected = adapter("selected-by-detection");
   const engine = new AtsApplicationEngine(new AtsAdapterRegistry([selected]), operations(events));
   const result = await engine.execute(context, { signal: new AbortController().signal });
-  assert.equal(result.status, "failed_terminal");
+  assert.equal(result.status, "submission_uncertain");
   assert.ok(events.includes("discover"));
 });
 
@@ -314,4 +314,47 @@ test("abort returned from an awaited seam prevents the next operation", async ()
   });
   assert.equal(events.includes("plan"), false);
   assert.equal(events.at(-1), "close");
+});
+
+test("generic post-await abort guard stops a resolved operation without relying on another heartbeat", async () => {
+  const events: string[] = [];
+  const controller = new AbortController();
+  const configured = operations(events);
+  configured.validateReceipt = async () => {
+    events.push("strict-receipt");
+    controller.abort("cancel-as-final-await-resolves");
+    return { status: "rejected", reason: "must not become terminal retryable" };
+  };
+  const result = await new AtsApplicationEngine(
+    new AtsAdapterRegistry([adapter()]),
+    configured,
+  ).execute(context, { signal: controller.signal });
+  assert.deepEqual(result, {
+    status: "submission_uncertain",
+    reason: "workflow cancelled after final submit began",
+  });
+  assert.equal(events.at(-1), "close");
+});
+
+test("every failure after final submit begins remains uncertain", async (t) => {
+  const cases = [
+    ["rejected receipt", (ops: ApplicationEngineOperations) => {
+      ops.validateReceipt = async () => ({ status: "rejected", reason: "strict receipt rejected" });
+    }],
+    ["unknown exception", (ops: ApplicationEngineOperations) => {
+      ops.persistArtifacts = async () => { throw new Error("post-submit exploded"); };
+    }],
+    ["close error", (ops: ApplicationEngineOperations) => {
+      ops.close = async () => { throw new Error("close failed"); };
+    }],
+  ] as const;
+  for (const [name, configure] of cases) await t.test(name, async () => {
+    const ops = operations([]);
+    configure(ops);
+    const result = await new AtsApplicationEngine(
+      new AtsAdapterRegistry([adapter()]),
+      ops,
+    ).execute(context, { signal: new AbortController().signal });
+    assert.equal(result.status, "submission_uncertain");
+  });
 });

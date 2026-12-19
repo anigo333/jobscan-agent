@@ -1617,7 +1617,7 @@ DROP TABLE applications_v01;`);
     return (
       this.db
         .prepare(
-          "SELECT attempt_id,application_id,job_id,applicant_id,profile_id,profile_version,workflow,job_content_hash,evaluation_id,resume_hash,audit_hash,status,worker,lease_until,heartbeat_at,started_at,finished_at,reason FROM application_attempts ORDER BY started_at,attempt_id",
+          "SELECT attempt_id,application_id,job_id,applicant_id,profile_id,profile_version,workflow,job_content_hash,evaluation_id,resume_hash,audit_hash,status,worker,lease_id,lease_until,heartbeat_at,started_at,finished_at,reason FROM application_attempts ORDER BY started_at,attempt_id",
         )
         .all() as any[]
     ).map((row) => ({
@@ -1634,6 +1634,7 @@ DROP TABLE applications_v01;`);
       auditHash: row.audit_hash,
       status: row.status,
       worker: row.worker,
+      leaseId: row.lease_id,
       leaseUntil: row.lease_until,
       heartbeatAt: row.heartbeat_at,
       startedAt: row.started_at,

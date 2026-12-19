@@ -8,7 +8,7 @@ import type {
   TargetObservation,
 } from "./adapters/types.js";
 import type { StrictReceipt } from "./receipts.js";
-import type { WorkflowContext, WorkflowResult } from "./workflow.js";
+import type { AtsWorkflow, WorkflowContext, WorkflowResult } from "./workflow.js";
 
 export type PrepareApplicationInput = Readonly<{
   detection: DetectionInput;
@@ -56,7 +56,6 @@ export type ApplicationEngineOperations = {
   persistArtifacts(adapter: AtsAdapter, submission: unknown, receipt: ReceiptObservation, context: WorkflowContext, signal: AbortSignal): Promise<EngineStage<unknown>>;
   validateReceipt(adapter: AtsAdapter, submission: unknown, receipt: ReceiptObservation, artifacts: unknown, context: WorkflowContext, signal: AbortSignal): Promise<
     | Readonly<{ status: "validated"; receipt: StrictReceipt }>
-    | Readonly<{ status: "external_confirmation"; receipt: unknown }>
     | Readonly<{ status: "rejected"; reason: string }>
   >;
   reconcile?(adapter: AtsAdapter, context: WorkflowContext): Promise<
@@ -111,6 +110,14 @@ export class AtsApplicationEngine {
       return { status: "automation_blocked", reason: "applications are disabled" };
     let opened = false;
     let preserveSession = false;
+    let finalSubmitBegan = false;
+    const cancelled = (): WorkflowResult =>
+      finalSubmitBegan
+        ? {
+            status: "submission_uncertain",
+            reason: "workflow cancelled after final submit began",
+          }
+        : terminal("workflow cancelled");
     const stage = async <T>(operation: () => Promise<T>): Promise<T | undefined> => {
       if (options.signal.aborted) return undefined;
       await operations.heartbeat(context);
@@ -188,13 +195,20 @@ export class AtsApplicationEngine {
       if (!review) return terminal("workflow cancelled");
       if (isBlock(review)) return review;
       if (!("digest" in review)) return terminal("pre-submit review was not bound");
+      finalSubmitBegan = true;
       const submission = await stage(() => operations.submit(adapter, review, context, options.signal));
-      if (!submission) return terminal("workflow cancelled");
-      if (isBlock(submission)) return submission;
+      if (!submission) return cancelled();
+      if (isBlock(submission))
+        return submission.status === "submission_uncertain"
+          ? submission
+          : { status: "submission_uncertain", reason: submission.reason };
       if (submission.status !== "receipt_candidate")
-        return terminal(submission.reason ?? submission.status);
+        return {
+          status: "submission_uncertain",
+          reason: submission.reason ?? submission.status,
+        };
       const receipt = await adapter.observeReceipt(submission.page);
-      if (options.signal.aborted) return terminal("workflow cancelled");
+      if (options.signal.aborted) return cancelled();
       const observedReceipt: ReceiptObservation = receipt ?? {
         surface: "page",
         receiptUrl: submission.page.url,
@@ -202,18 +216,43 @@ export class AtsApplicationEngine {
       };
       const artifacts = await stage(() =>
         operations.persistArtifacts(adapter, submission.observation, observedReceipt, context, options.signal));
-      if (!artifacts) return terminal("workflow cancelled");
-      if (isBlock(artifacts)) return artifacts;
+      if (!artifacts) return cancelled();
+      if (isBlock(artifacts))
+        return {
+          status: "submission_uncertain",
+          reason: artifacts.reason,
+        };
       const strict = await stage(() =>
         operations.validateReceipt(adapter, submission.observation, observedReceipt, artifacts, context, options.signal));
-      if (!strict) return terminal("workflow cancelled");
-      if (strict.status === "external_confirmation") return strict;
-      if (strict.status !== "validated") return terminal(strict.reason);
+      if (!strict) return cancelled();
+      if (strict.status !== "validated")
+        return { status: "submission_uncertain", reason: strict.reason };
       return { status: "strict_receipt", receipt: strict.receipt };
     } catch (error) {
-      return terminal(error instanceof Error ? error.message : String(error));
+      const reason = error instanceof Error ? error.message : String(error);
+      return finalSubmitBegan
+        ? { status: "submission_uncertain", reason }
+        : terminal(reason);
     } finally {
-      if (opened && !preserveSession) await operations.close();
+      if (opened && !preserveSession) {
+        try {
+          await operations.close();
+        } catch (error) {
+          if (finalSubmitBegan) {
+            // The close failure is the final authoritative outcome after an
+            // irreversible submit began; it must override an earlier return.
+            // eslint-disable-next-line no-unsafe-finally
+            return {
+              status: "submission_uncertain",
+              reason: error instanceof Error ? error.message : String(error),
+            };
+          }
+          // A pre-submit close failure is terminal and must not be hidden by
+          // an earlier return from the guarded workflow.
+          // eslint-disable-next-line no-unsafe-finally
+          throw error;
+        }
+      }
     }
   }
 
@@ -260,5 +299,38 @@ export class AtsApplicationEngine {
         reason: error instanceof Error ? error.message : String(error),
       };
     }
+  }
+}
+
+export class ProductionApplicationWorkflow implements AtsWorkflow {
+  readonly engine: AtsApplicationEngine;
+
+  constructor(
+    readonly name: string,
+    registry: AtsAdapterRegistry,
+    operations: ApplicationEngineOperations,
+    readonly reconciliationAuthority: (
+      context: WorkflowContext,
+    ) => Readonly<{ attemptId: string; leaseId: string; worker: string }>,
+  ) {
+    this.engine = new AtsApplicationEngine(registry, operations);
+  }
+
+  execute(
+    context: WorkflowContext,
+    options: Readonly<{ signal: AbortSignal }>,
+  ) {
+    return this.engine.execute(context, options);
+  }
+
+  async reconcile(context: WorkflowContext) {
+    const authority = this.reconciliationAuthority(context);
+    const result = await this.engine.reconcile(context, authority);
+    if (result.status !== "validated") return result;
+    return {
+      status: "submitted" as const,
+      receipt: result.receipt,
+      authority,
+    };
   }
 }
