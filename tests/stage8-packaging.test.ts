@@ -54,26 +54,30 @@ test("installed-artifact fixture smoke exercises every registered adapter and re
   );
   assert.equal(report.restart.receiptsBefore, report.restart.receiptsAfter);
   assert.equal(report.permissions.private, true);
-  const replay = await runStandaloneFixtureSmoke(home, fixtureRoot);
-  assert.equal(replay.restart.jobsAfter, 7);
-  assert.equal(replay.restart.applicationsAfter, 7);
-  assert.equal(replay.restart.receiptsAfter, 7);
 });
 
-test("fixture smoke refuses an existing home that it did not initialize", async () => {
+test("fixture smoke refuses every existing home even with the legacy marker and preserves its bytes", async () => {
   const home = await temporaryHome("jobscan-stage8-existing-home-");
+  await writeFile(
+    path.join(home, ".standalone-fixture-smoke"),
+    "synthetic fixture home only\n",
+  );
   await writeFile(
     path.join(home, "valuable-user-state"),
     "must remain unchanged\n",
   );
   await assert.rejects(
     () => runStandaloneFixtureSmoke(home, fixtureRoot),
-    /fresh isolated|fixture smoke marker/i,
+    /fresh isolated|must not already exist/i,
   );
   assert.equal(
     await readFile(path.join(home, "valuable-user-state"), "utf8"),
     "must remain unchanged\n",
   );
+  assert.deepEqual((await readdir(home)).sort(), [
+    ".standalone-fixture-smoke",
+    "valuable-user-state",
+  ]);
 });
 
 test("Stage 8 scripts retain standalone, sandboxed, persistent, fail-closed contracts", async () => {
@@ -87,7 +91,7 @@ test("Stage 8 scripts retain standalone, sandboxed, persistent, fail-closed cont
       readFile("fixtures/standalone/canary-manifest.test.json", "utf8"),
     ]);
   assert.match(pack, /JOBSCAN_HOME/);
-  assert.match(pack, /standalone-fixture-smoke/);
+  assert.match(pack, /fixture_home="\$tmp\/fixture-home"/);
   assert.match(pack, /dist\/release\/standalone-fixture-smoke\.js/);
   assert.match(pack, /env -u HERMES/i);
   assert.match(pack, /node_modules\/jobscan-agent/);
@@ -97,7 +101,11 @@ test("Stage 8 scripts retain standalone, sandboxed, persistent, fail-closed cont
   assert.match(pack, /\[\[ ! -e "\$tmp\/no-hermes-bin\/hermes" \]\]/);
   assert.match(pack, /unset HERMES_HOME HERMES_PROFILE HERMES_SESSION_ID/);
   assert.doesNotMatch(pack, /\$root\/src\/|\$root\/tests\/|\btests\//);
-  assert.match(composeSmoke, /standalone-fixture-smoke/);
+  assert.match(composeSmoke, /\/tmp\/standalone-fixture-home/);
+  assert.doesNotMatch(
+    composeSmoke,
+    /runStandaloneFixtureSmoke\('\/data'|runStandaloneFixtureSmoke\("\/data"/,
+  );
   assert.match(composeSmoke, /restart/);
   assert.match(composeSmoke, /receipts.*Before/s);
   assert.match(dockerfile, /USER jobscan/);
@@ -246,4 +254,47 @@ test("canary installer rejects every exact-target field mutation through the ind
     assert.notEqual(result.status, 0, String(key));
     assert.match(result.stderr, /authorization digest mismatch/i, String(key));
   }
+});
+
+test("canary authorization rejects missing, malformed, future, expired, and stale time bounds before install", async () => {
+  const root = await temporaryHome("jobscan-stage8-canary-time-");
+  const tarball = path.join(root, "package.tgz");
+  const manifest = path.join(root, "manifest.json");
+  await writeFile(path.join(root, "resume.test.txt"), "synthetic resume\n", { mode: 0o600 });
+  await writeFile(tarball, "invalid package proves only validation reaches install\n", { mode: 0o600 });
+  const now = Date.now();
+  const base = {
+    employer: "Example Test Company", title: "Synthetic Platform Engineer", requisition: "SYN-1",
+    canonicalUrl: "https://canary.example.test/jobs/SYN-1", profileVersion: 1,
+    resumePath: "resume.test.txt", resumeSha256: "a64f7221d13d924fe589fd070e57a8c8df806d5ddb1e788170d5aed275a6a754",
+    backend: "playwright", quota: 1,
+  };
+  const cases: ReadonlyArray<readonly [string, unknown, RegExp]> = [
+    ["missing", base, /issuedAtUtc.*required|time bound/i],
+    ["malformed", { ...base, issuedAtUtc: "today", expiresAtUtc: "later" }, /timestamp|time bound/i],
+    ["impossible-calendar", { ...base, issuedAtUtc: "2026-02-30T00:00:00.000Z", expiresAtUtc: "2026-02-30T00:05:00.000Z" }, /canonical ISO-8601 UTC/i],
+    ["space-separated", { ...base, issuedAtUtc: new Date(now - 60_000).toISOString().replace("T", " "), expiresAtUtc: new Date(now + 5 * 60_000).toISOString().replace("T", " ") }, /canonical ISO-8601 UTC/i],
+    ["missing-milliseconds", { ...base, issuedAtUtc: new Date(now - 60_000).toISOString().replace(/\.\d{3}Z$/, "Z"), expiresAtUtc: new Date(now + 5 * 60_000).toISOString().replace(/\.\d{3}Z$/, "Z") }, /canonical ISO-8601 UTC/i],
+    ["future", { ...base, issuedAtUtc: new Date(now + 60_000).toISOString(), expiresAtUtc: new Date(now + 120_000).toISOString() }, /future/i],
+    ["expired", { ...base, issuedAtUtc: new Date(now - 120_000).toISOString(), expiresAtUtc: new Date(now - 60_000).toISOString() }, /expired/i],
+    ["stale", { ...base, issuedAtUtc: new Date(now - 16 * 60_000).toISOString(), expiresAtUtc: new Date(now + 60_000).toISOString() }, /stale|lifetime/i],
+  ];
+  for (const [name, value, message] of cases) {
+    await writeFile(manifest, JSON.stringify(value), { mode: 0o600 });
+    const digest = spawnSync("sha256sum", [manifest], { encoding: "utf8" }).stdout.split(" ")[0]!;
+    const home = path.join(root, `home-${name}`);
+    const result = spawnSync("bash", ["scripts/package-canary.sh", "--tarball", tarball, "--home", home, "--manifest", manifest, "--authorize-exact-target", digest], { encoding: "utf8" });
+    assert.notEqual(result.status, 0, name);
+    assert.match(result.stderr, message, name);
+    await assert.rejects(() => stat(home), name);
+  }
+
+  await writeFile(manifest, JSON.stringify({ ...base, issuedAtUtc: new Date(now - 60_000).toISOString(), expiresAtUtc: new Date(now + 5 * 60_000).toISOString() }), { mode: 0o600 });
+  const digest = spawnSync("sha256sum", [manifest], { encoding: "utf8" }).stdout.split(" ")[0]!;
+  const validHome = path.join(root, "home-current");
+  const valid = spawnSync("bash", ["scripts/package-canary.sh", "--tarball", tarball, "--home", validHome, "--manifest", manifest, "--authorize-exact-target", digest], { encoding: "utf8" });
+  assert.notEqual(valid.status, 0);
+  assert.doesNotMatch(valid.stderr, /authorization|manifest validation|time bound/i);
+  assert.match(valid.stderr, /npm|package|tarball|archive/i);
+  assert.equal((await stat(validHome)).isDirectory(), true);
 });

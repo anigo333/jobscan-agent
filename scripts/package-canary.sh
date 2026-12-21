@@ -37,9 +37,22 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const manifestPath = process.argv[2];
 const value = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-for (const key of ['employer','title','requisition','canonicalUrl','profileVersion','resumePath','resumeSha256','backend','quota']) {
+for (const key of ['employer','title','requisition','canonicalUrl','profileVersion','resumePath','resumeSha256','backend','quota','issuedAtUtc','expiresAtUtc']) {
   if (value[key] === undefined || value[key] === '') throw new Error(`manifest ${key} is required`);
 }
+const now = Date.now();
+const issued = Date.parse(value.issuedAtUtc);
+const expires = Date.parse(value.expiresAtUtc);
+const maximumLifetimeMs = 15 * 60 * 1000;
+const canonicalUtc = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+if (!Number.isFinite(issued) || !Number.isFinite(expires) ||
+    !canonicalUtc.test(value.issuedAtUtc) || !canonicalUtc.test(value.expiresAtUtc) ||
+    new Date(issued).toISOString() !== value.issuedAtUtc || new Date(expires).toISOString() !== value.expiresAtUtc) {
+  throw new Error('manifest time bounds must be canonical ISO-8601 UTC timestamps');
+}
+if (issued > now) throw new Error('manifest authorization is future-issued');
+if (expires <= now) throw new Error('manifest authorization is expired');
+if (expires <= issued || expires - issued > maximumLifetimeMs || now - issued > maximumLifetimeMs) throw new Error('manifest authorization is stale or exceeds the 15-minute maximum lifetime');
 if (value.quota !== 1) throw new Error('manifest quota must equal 1');
 if (!Number.isInteger(value.profileVersion) || value.profileVersion < 1) throw new Error('manifest profileVersion must be positive');
 const url = new URL(value.canonicalUrl);

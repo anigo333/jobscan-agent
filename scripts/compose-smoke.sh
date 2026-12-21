@@ -31,8 +31,8 @@ grep '"available": true' /tmp/jobscan-compose-browser-doctor.json >/dev/null
 docker compose exec -T jobscan node /app/dist/cli.js --home /data doctor > /tmp/jobscan-compose-doctor.json 2>&1 || true
 grep 'model provider is not configured' /tmp/jobscan-compose-doctor.json >/dev/null
 
-docker compose exec -T jobscan sh -c "printf '%s\\n' 'synthetic fixture home only' > /data/.standalone-fixture-smoke && chmod 600 /data/.standalone-fixture-smoke"
-docker compose exec -T jobscan node --input-type=module -e "import { runStandaloneFixtureSmoke } from '/app/dist/release/standalone-fixture-smoke.js'; console.log(JSON.stringify(await runStandaloneFixtureSmoke('/data', '/app/fixtures/standalone')))" > /tmp/jobscan-compose-standalone-fixture-smoke.json
+docker compose exec -T jobscan rm -rf /tmp/standalone-fixture-home
+docker compose exec -T jobscan node --input-type=module -e "import { runStandaloneFixtureSmoke } from '/app/dist/release/standalone-fixture-smoke.js'; console.log(JSON.stringify(await runStandaloneFixtureSmoke('/tmp/standalone-fixture-home', '/app/fixtures/standalone')))" > /tmp/jobscan-compose-standalone-fixture-smoke.json
 node - /tmp/jobscan-compose-standalone-fixture-smoke.json <<'NODE'
 const fs = require('node:fs');
 const report = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
@@ -50,13 +50,6 @@ const before = JSON.parse(process.argv[2]);
 const after = JSON.parse(process.argv[3]);
 if (before.jobs !== after.jobs) throw new Error('jobs did not persist across restart');
 if (JSON.stringify(before.applications) !== JSON.stringify(after.applications)) throw new Error('application state changed across restart');
-NODE
-# An identical fixture run must not add jobs, applications, or a duplicate submission receipt.
-docker compose exec -T jobscan node --input-type=module -e "import { runStandaloneFixtureSmoke } from '/app/dist/release/standalone-fixture-smoke.js'; console.log(JSON.stringify(await runStandaloneFixtureSmoke('/data', '/app/fixtures/standalone')))" > /tmp/jobscan-compose-rerun.json
-node - /tmp/jobscan-compose-rerun.json <<'NODE'
-const fs = require('node:fs');
-const report = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
-if (report.restart.jobsAfter !== 7 || report.restart.applicationsAfter !== 7 || report.restart.receiptsAfter !== 7) throw new Error('restart rerun produced duplicate durable state');
 NODE
 docker compose exec -T jobscan grep -Eq '^  enabled: false$' /data/config.yaml
 

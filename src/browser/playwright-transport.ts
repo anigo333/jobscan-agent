@@ -77,6 +77,7 @@ export async function diagnosePlaywright(
   let browser: Browser | undefined;
   try {
     browser = await chromium.launch({
+      chromiumSandbox: true,
       headless: options.headless ?? true,
       executablePath: options.executablePath,
     });
@@ -165,6 +166,7 @@ export async function createPlaywrightTransport(
   options: Options,
 ): Promise<PlaywrightTransport> {
   const browser = await chromium.launch({
+    chromiumSandbox: true,
     headless: options.headless,
     executablePath: options.executablePath,
   });

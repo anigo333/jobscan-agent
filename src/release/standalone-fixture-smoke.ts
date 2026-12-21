@@ -51,7 +51,6 @@ export type StandaloneFixtureReport = Readonly<{
 }>;
 
 type Fixture = Readonly<{ detection: DetectionInput; expected: JobIdentity }>;
-const markerName = ".standalone-fixture-smoke";
 const greenhouseFixture: Fixture = {
   detection: {
     url: "https://boards.greenhouse.io/example/jobs/EX-12345",
@@ -70,19 +69,11 @@ const greenhouseFixture: Fixture = {
 
 async function initializeIsolatedHome(home: string) {
   try {
-    const entries = await readdir(home);
-    if (!entries.includes(markerName))
-      throw new Error(
-        "fixture smoke requires a fresh isolated home or its fixture smoke marker",
-      );
+    await mkdir(home, { mode: 0o700 });
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    await mkdir(home, { recursive: true, mode: 0o700 });
-    await writeFile(
-      path.join(home, markerName),
-      "synthetic fixture home only\n",
-      { mode: 0o600 },
-    );
+    if ((error as NodeJS.ErrnoException).code === "EEXIST")
+      throw new Error("fixture smoke home must not already exist");
+    throw error;
   }
   await initHome(home);
 }

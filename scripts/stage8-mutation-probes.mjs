@@ -6,6 +6,34 @@ import * as path from "node:path";
 const root = process.cwd();
 const probes = [
   [
+    "playwright-chromium-sandbox",
+    "src/browser/playwright-transport.ts",
+    "      chromiumSandbox: true,\n",
+    "",
+    "tests/browser-playwright-transport.test.ts",
+  ],
+  [
+    "fixture-existing-home",
+    "src/release/standalone-fixture-smoke.ts",
+    '    if ((error as NodeJS.ErrnoException).code === "EEXIST")\n      throw new Error("fixture smoke home must not already exist");',
+    '    if ((error as NodeJS.ErrnoException).code === "EEXIST") return;',
+    "tests/stage8-packaging.test.ts",
+  ],
+  [
+    "canary-expiry",
+    "scripts/package-canary.sh",
+    "if (expires <= now) throw new Error('manifest authorization is expired');",
+    "true; // mutation bypasses expiry",
+    "tests/stage8-packaging.test.ts",
+  ],
+  [
+    "canary-canonical-time",
+    "scripts/package-canary.sh",
+    "    !canonicalUtc.test(value.issuedAtUtc) || !canonicalUtc.test(value.expiresAtUtc) ||\n    new Date(issued).toISOString() !== value.issuedAtUtc || new Date(expires).toISOString() !== value.expiresAtUtc",
+    "    false",
+    "tests/stage8-packaging.test.ts",
+  ],
+  [
     "checkout-leakage",
     "scripts/pack-smoke.sh",
     'cli="$installed/dist/cli.js"',
@@ -68,7 +96,7 @@ const probes = [
   ],
 ];
 let failed = false;
-for (const [name, relative, before, after] of probes) {
+for (const [name, relative, before, after, testFile = "tests/stage8-packaging.test.ts"] of probes) {
   const file = path.join(root, relative);
   const original = await readFile(file, "utf8");
   if (!original.includes(before)) {
@@ -85,7 +113,7 @@ for (const [name, relative, before, after] of probes) {
         "tsx",
         "--test",
         "--test-concurrency=1",
-        "tests/stage8-packaging.test.ts",
+        testFile,
       ],
       { cwd: root, encoding: "utf8" },
     );

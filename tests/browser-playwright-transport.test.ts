@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createServer, type Server } from "node:http";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import test from "node:test";
@@ -128,4 +128,27 @@ test("Playwright diagnostic reports an exact missing executable gate", async () 
   assert.equal(result.ready, false);
   assert.match(result.detail, /browser executable is missing/i);
   assert.equal(result.detail.includes(tmpdir()), false);
+});
+
+test("Playwright diagnostic and transport preserve the Chromium sandbox at the real launch seam", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "jobscan-playwright-launch-"));
+  const executable = path.join(root, "chromium-probe");
+  const argumentsFile = path.join(root, "arguments.txt");
+  await writeFile(
+    executable,
+    `#!/bin/sh\nprintf '%s\\n' "$@" >> ${JSON.stringify(argumentsFile)}\nexit 1\n`,
+  );
+  await chmod(executable, 0o700);
+  try {
+    const diagnostic = await diagnosePlaywright({ executablePath: executable });
+    assert.equal(diagnostic.ready, false);
+    await assert.rejects(() =>
+      createPlaywrightTransport({ headless: true, executablePath: executable }),
+    );
+    const launchArguments = await readFile(argumentsFile, "utf8");
+    assert.equal(launchArguments.match(/--user-data-dir=/g)?.length, 2);
+    assert.doesNotMatch(launchArguments, /--no-sandbox/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
