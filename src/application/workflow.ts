@@ -37,13 +37,15 @@ export interface AtsWorkflow {
     context: WorkflowContext,
     options: Readonly<{ signal: AbortSignal }>,
   ): Promise<WorkflowResult>;
-  reconcile(
-    context: WorkflowContext,
-  ): Promise<
+  reconcile(context: WorkflowContext): Promise<
     | Readonly<{
         status: "submitted";
         receipt: unknown;
-        authority?: Readonly<{ attemptId: string; leaseId: string; worker: string }>;
+        authority?: Readonly<{
+          attemptId: string;
+          leaseId: string;
+          worker: string;
+        }>;
       }>
     | Readonly<{ status: "not_submitted" }>
     | Readonly<{ status: "unresolved"; reason: string }>
@@ -61,18 +63,46 @@ export class ApplicationCoordinator {
   constructor(
     readonly store: Store,
     readonly workflow: AtsWorkflow,
-    readonly options: Readonly<{ executionTimeoutMs?: number }> = {},
+    readonly options: Readonly<{
+      executionTimeoutMs?: number;
+      heartbeatIntervalMs?: number;
+      shutdownSignal?: AbortSignal;
+      maxApplicationsPerDay?: number;
+      maxConcurrent?: number;
+      frozenIdentity?: Readonly<{
+        profileId: string;
+        profileVersion: number;
+        criteriaVersion: string;
+        jobContentHash: string;
+      }>;
+      timeoutScheduler?: Readonly<{
+        set(callback: () => void, delayMs: number): unknown;
+        clear(handle: unknown): void;
+      }>;
+    }> = {},
   ) {}
 
   async #execute(context: WorkflowContext) {
     const timeoutMs = this.options.executionTimeoutMs ?? 300_000;
     const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    const shutdown = () =>
+      controller.abort(this.options.shutdownSignal?.reason);
+    this.options.shutdownSignal?.addEventListener("abort", shutdown, {
+      once: true,
+    });
+    if (this.options.shutdownSignal?.aborted) shutdown();
+    const scheduler = this.options.timeoutScheduler ?? {
+      set: (callback: () => void, delayMs: number) =>
+        setTimeout(callback, delayMs),
+      clear: (handle: unknown) =>
+        clearTimeout(handle as ReturnType<typeof setTimeout>),
+    };
+    let timer: unknown;
     try {
       return await Promise.race([
         this.workflow.execute(context, { signal: controller.signal }),
         new Promise<never>((_, reject) => {
-          timer = setTimeout(() => {
+          timer = scheduler.set(() => {
             const error = new WorkflowExecutionTimeoutError();
             reject(error);
             controller.abort(error);
@@ -80,7 +110,8 @@ export class ApplicationCoordinator {
         }),
       ]);
     } finally {
-      if (timer) clearTimeout(timer);
+      if (timer !== undefined) scheduler.clear(timer);
+      this.options.shutdownSignal?.removeEventListener("abort", shutdown);
     }
   }
 
@@ -90,12 +121,17 @@ export class ApplicationCoordinator {
       applicantId: string;
       resumeHash: string;
       auditHash: string;
+      applicationId?: number;
     }>,
   ): Promise<ApplicationStatus | undefined> {
+    if (this.options.shutdownSignal?.aborted) return undefined;
     const claim = this.store.claimAttempt({
       worker,
       leaseSeconds: 300,
       workflow: this.workflow.name,
+      maxApplicationsPerDay: this.options.maxApplicationsPerDay,
+      maxConcurrent: this.options.maxConcurrent,
+      expectedIdentity: this.options.frozenIdentity,
       ...bindings,
     });
     if (!claim) return undefined;
@@ -106,8 +142,26 @@ export class ApplicationCoordinator {
       workflow: this.workflow.name,
       job,
     };
+    const heartbeat = setInterval(() => {
+      try {
+        this.store.heartbeatAttempt({
+          applicationId: claim.applicationId,
+          worker: claim.worker,
+          attemptId: claim.attemptId,
+          leaseSeconds: 300,
+        });
+      } catch {
+        // The terminal write remains authoritative if it raced this timer.
+      }
+    }, this.options.heartbeatIntervalMs ?? 60_000);
+    heartbeat.unref();
     try {
       let result = await this.#execute(context);
+      if (this.options.shutdownSignal?.aborted)
+        result = {
+          status: "submission_uncertain",
+          reason: "process termination interrupted application execution",
+        };
       if (result.status === "challenge_retry") {
         result = await this.#execute(context);
         if (result.status === "challenge_retry")
@@ -128,6 +182,7 @@ export class ApplicationCoordinator {
       return result.status;
     } catch (error) {
       const status =
+        this.options.shutdownSignal?.aborted ||
         error instanceof WorkflowExecutionTimeoutError
           ? "submission_uncertain"
           : "failed_terminal";
@@ -137,9 +192,10 @@ export class ApplicationCoordinator {
         attemptId: claim.attemptId,
       });
       return status;
+    } finally {
+      clearInterval(heartbeat);
     }
   }
-
 
   #submit(
     claim: Readonly<{
@@ -162,6 +218,7 @@ export class ApplicationCoordinator {
       applicantId: string;
       resumeHash: string;
       auditHash: string;
+      applicationId?: number;
     }>,
     limit: number,
   ) {
@@ -191,17 +248,11 @@ export class ApplicationCoordinator {
     const application = this.store
       .listApplications()
       .find((row) => row.id === applicationId);
-    const attempt = this.store
-      .listAttempts()
-      .filter((row) => row.applicationId === applicationId)
-      .at(-1);
+    if (application?.status === "queued") return "queued";
+    const attempt = this.store.getApplicationAttempt(applicationId);
     if (application?.status === "submitted" && attempt?.status === "submitted")
       return "submitted";
-    if (
-      application?.status === "queued" &&
-      attempt?.status === "failed_retryable"
-    )
-      return "queued";
+
     if (
       !application ||
       !attempt ||
@@ -247,7 +298,8 @@ export class ApplicationCoordinator {
           leaseId: result.authority.leaseId,
           receipt: result.receipt,
           receiptHash:
-            typeof result.receipt === "object" && result.receipt !== null &&
+            typeof result.receipt === "object" &&
+            result.receipt !== null &&
             "receiptHash" in result.receipt
               ? String(result.receipt.receiptHash)
               : "",

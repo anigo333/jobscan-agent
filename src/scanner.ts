@@ -40,6 +40,20 @@ export const jobContentHash = (job: NormalizedJob) =>
     compensation: job.compensation ?? null,
     active: job.active !== false,
   });
+export type FrozenEvaluationIdentity = Readonly<{
+  profileId: string;
+  profileVersion: number;
+  criteriaVersion: string;
+  jobContentHash: string;
+}>;
+export const frozenEvaluationIdentityMatches = (
+  queued: FrozenEvaluationIdentity,
+  current: FrozenEvaluationIdentity,
+) =>
+  queued.profileId === current.profileId &&
+  queued.profileVersion === current.profileVersion &&
+  queued.criteriaVersion === current.criteriaVersion &&
+  queued.jobContentHash === current.jobContentHash;
 export type ScanProfile = {
   profileId: string;
   profileVersion: number;

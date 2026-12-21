@@ -4,6 +4,7 @@ import { mkdtemp, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { Store } from "../src/store.js";
 import {
@@ -252,6 +253,56 @@ test("run dry-run does not modify the database", async () => {
   const after = await stat(path.join(root, "jobscan.db"));
   assert.equal(after.mtimeMs, before.mtimeMs);
   assert.equal(after.size, before.size);
+});
+
+test("run dry-run leaves a valid legacy config exactly unchanged", async () => {
+  const root = await mkdtemp(
+    path.join(tmpdir(), "jobscan-run-dry-legacy-config-"),
+  );
+  assert.equal(run(root, "init").status, 0);
+  const configPath = path.join(root, "config.yaml");
+  const legacyConfig = YAML.stringify({
+    version: 1,
+    maxApplicationsPerDay: 3,
+    sources: [],
+    criteria: {
+      includeTitles: ["Engineering"],
+      excludeTitles: [],
+      countries: ["US"],
+      remote: true,
+      relocation: false,
+      currency: "USD",
+      postedWithinDays: 30,
+      excludedCompanies: [],
+      requiredKeywords: [],
+      excludedKeywords: [],
+      requireWorkAuthorizationMatch: true,
+    },
+    application: {
+      enabled: false,
+      autoSubmit: false,
+      resumeSource: "./resume.md",
+      candidateProfile: "./candidate.yaml",
+      hermesCommand: "legacy-only",
+    },
+  });
+  await writeFile(configPath, legacyConfig, { mode: 0o600 });
+  const beforeBytes = await readFile(configPath);
+  const beforeHash = createHash("sha256").update(beforeBytes).digest("hex");
+  const beforeStat = await stat(configPath);
+  const beforeEntries = await readdir(root);
+
+  const result = run(root, "run", "--dry-run");
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(result.stdout).dryRun, true);
+  const afterBytes = await readFile(configPath);
+  const afterStat = await stat(configPath);
+  assert.deepEqual(afterBytes, beforeBytes);
+  assert.equal(createHash("sha256").update(afterBytes).digest("hex"), beforeHash);
+  assert.equal(afterStat.mode, beforeStat.mode);
+  assert.equal(afterStat.mtimeMs, beforeStat.mtimeMs);
+  assert.deepEqual(await readdir(root), beforeEntries);
 });
 
 test("run dry-run does not migrate a legacy database", async () => {

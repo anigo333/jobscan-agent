@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { homedir } from "node:os";
 import { initHome, loadCandidate, loadConfig } from "./config.js";
 import { Store, ApplicationStatusSchema } from "./store.js";
-import { scan } from "./scanner.js";
+import { criteriaVersion, scan } from "./scanner.js";
 import {
   backupDatabase,
   backupHome,
@@ -24,17 +24,59 @@ import {
   installCamofoxRuntime,
   removeCamofoxRuntime,
 } from "./browser/runtime-manager.js";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   diagnosePlaywright,
   installPlaywrightChromium,
 } from "./browser/playwright-transport.js";
+import {
+  assembleStandaloneAuthority,
+  executeApplicationQueue,
+  inspectApplicationQueue,
+  parseApplicationLimit,
+  type StandaloneRuntimeOverrides,
+} from "./application/runtime-factory.js";
 function option(args: string[], name: string, def?: string) {
   const i = args.indexOf(name);
   return i >= 0 ? args[i + 1] : def;
 }
 function output(v: unknown) {
   console.log(JSON.stringify(v, null, 2));
+}
+function autonomousResultOutput(
+  results: readonly Readonly<{ status: string; reason?: string }>[],
+) {
+  return results.map(({ status, reason }) => ({
+    status,
+    ...(reason ? { reason } : {}),
+  }));
+}
+async function applicationRuntimeOverrides(
+  home: string,
+  jobId: string,
+): Promise<StandaloneRuntimeOverrides> {
+  const modulePath = process.env.JOBSCAN_TEST_RUNTIME_MODULE;
+  if (!modulePath) return {};
+  const resolved = path.resolve(modulePath);
+  const fixtureRoot = `${path.resolve("tests/fixtures")}${path.sep}`;
+  if (
+    process.env.NODE_ENV !== "test" ||
+    !resolved.startsWith(fixtureRoot) ||
+    !resolved.endsWith(".ts") ||
+    !jobId.startsWith("synthetic:")
+  )
+    throw new Error(
+      "test runtime composition is restricted to synthetic fixtures",
+    );
+  const module = (await import(pathToFileURL(resolved).href)) as {
+    createApplicationRuntimeOverrides?: (input: {
+      home: string;
+      jobId: string;
+    }) => Promise<StandaloneRuntimeOverrides>;
+  };
+  if (!module.createApplicationRuntimeOverrides)
+    throw new Error("test runtime composition module is invalid");
+  return module.createApplicationRuntimeOverrides({ home, jobId });
 }
 async function provisionCamofox(home: string, python: string) {
   const sourceWorker = fileURLToPath(
@@ -220,7 +262,8 @@ async function main() {
     return;
   }
   const databaseFile = path.join(home, "jobscan.db");
-  const readOnlyRun = command === "run" && rest.includes("--dry-run");
+  const readOnlyRun =
+    (command === "run" || command === "apply") && rest.includes("--dry-run");
   const db = new Store(databaseFile, { readOnly: readOnlyRun });
   try {
     if (command === "status") {
@@ -241,9 +284,15 @@ async function main() {
       return;
     }
     if (command === "scan" || command === "run") {
-      const config = await loadConfig(home);
+      const config = await loadConfig(home, {
+        migrate: !(command === "run" && rest.includes("--dry-run")),
+      });
       if (command === "run" && rest.includes("--dry-run")) {
-        await apply(home, config, db, true);
+        await apply(home, config, db, [
+          "--profile",
+          config.activeProfile ?? "",
+          "--dry-run",
+        ]);
         return;
       }
       const candidate = await loadCandidate(
@@ -279,12 +328,79 @@ async function main() {
       }
       output(await scan(config, scannerIdentity, db));
       if (command === "scan") return;
-      await apply(home, config, db, rest.includes("--dry-run"));
+      await apply(home, config, db, rest);
       return;
     }
     if (command === "apply") {
-      await apply(home, await loadConfig(home), db, rest.includes("--dry-run"));
+      await apply(home, await loadConfig(home, { migrate: false }), db, rest);
       return;
+    }
+    if (command === "applications") {
+      const [action, rawId] = rest;
+      if (action === "list") {
+        output({ applications: db.listApplications() });
+        return;
+      }
+      const id = Number(rawId);
+      if (!Number.isInteger(id) || id < 1)
+        throw new Error("application id must be a positive integer");
+      const application = db.listApplications().find((row) => row.id === id);
+      if (!application) throw new Error("application not found");
+      if (action === "show") {
+        output({
+          application,
+          attempts: db.listAttempts().filter((row) => row.applicationId === id),
+        });
+        return;
+      }
+      if (action === "retry") {
+        db.retryAttempt(id);
+        output({ applicationId: id, status: "queued" });
+        return;
+      }
+      if (action === "reconcile") {
+        if (
+          application.status !== "submission_uncertain" &&
+          application.status !== "queued" &&
+          application.status !== "submitted"
+        )
+          throw new Error("application is not awaiting reconciliation");
+        if (application.status !== "submission_uncertain") {
+          output({ status: application.status });
+          return;
+        }
+        const attempt = db.getApplicationAttempt(id);
+        if (!attempt) throw new Error("application attempt not found");
+        const profiles = new ProfileStore(home);
+        try {
+          const profile = profiles
+            .list()
+            .find((row) => row.id === attempt.profileId);
+          if (!profile)
+            throw new Error("application profile authority not found");
+          const config = await loadConfig(home, { migrate: false });
+          const overrides = await applicationRuntimeOverrides(
+            home,
+            String(application.jobId),
+          );
+          const authority = await assembleStandaloneAuthority({
+            home,
+            config,
+            store: db,
+            profileSlug: String(profile.slug),
+            jobId: String(application.jobId),
+            allowUncertain: true,
+            ...overrides,
+          });
+          const status = await authority.coordinator.reconcile(id);
+          output({ status });
+          if (status === "submission_uncertain") process.exitCode = 1;
+          return;
+        } finally {
+          profiles.close();
+        }
+      }
+      throw new Error(`Unknown applications command: ${action ?? ""}`);
     }
     if (command === "retry") {
       db.retryAttempt(Number(rest[0]));
@@ -460,20 +576,108 @@ async function apply(
   home: string,
   config: Awaited<ReturnType<typeof loadConfig>>,
   db: Store,
-  dry: boolean,
+  args: string[],
 ) {
+  const dry = args.includes("--dry-run");
+  const profileSlug = option(args, "--profile") ?? config.activeProfile;
+  if (!profileSlug && !dry) throw new Error("--profile is required");
   if (!config.application.enabled && !dry)
     throw new Error("applications are disabled");
+  const requestedLimit = dry
+    ? config.application.maxApplicationsPerDay
+    : parseApplicationLimit(option(args, "--limit"));
+  if (!dry && option(args, "--mode") !== "autonomous")
+    throw new Error("--mode autonomous is required");
   if (dry) {
     output({
       dryRun: true,
-      queued: db.listQueued(config.maxApplicationsPerDay),
+      profile: profileSlug ?? null,
+      queued: db.listQueued(requestedLimit),
     });
     return;
   }
-  throw new Error(
-    "built-in application runtime is not implemented; no external worker was launched",
-  );
+  if (!profileSlug) throw new Error("--profile is required");
+  const shutdown = new AbortController();
+  const terminate = () => shutdown.abort(new Error("SIGTERM"));
+  process.once("SIGTERM", terminate);
+  const profiles = new ProfileStore(home);
+  try {
+    const active = profiles.show(profileSlug);
+    if (active.status !== "active")
+      throw new Error("application profile is not active");
+    if (config.activeProfile && config.activeProfile !== profileSlug)
+      throw new Error("requested profile is not the configured active profile");
+    const readiness = profiles.readiness(profileSlug, "apply", true);
+    if (!readiness.ready)
+      throw new Error(
+        `application profile is not ready: ${readiness.blockers.join(",")}`,
+      );
+    const adapters = (
+      await applicationRuntimeOverrides(home, "synthetic:queue-inspection")
+    ).adapters;
+    const admission = inspectApplicationQueue(db, {
+      profileId: active.id,
+      profileVersion: active.version,
+      criteriaVersion: criteriaVersion(config.criteria),
+      allowedAdapters: config.application.allowedAdapters,
+      maxApplicationsPerDay: config.application.maxApplicationsPerDay,
+      // Expired attempts still count as applying until authorized recovery runs.
+      // Defer only this lifecycle-dependent gate; every other admission gate is checked first.
+      maxConcurrent: Number.MAX_SAFE_INTEGER,
+      limit: requestedLimit,
+      terminationSignal: shutdown.signal,
+      adapters,
+    });
+    if (
+      admission.length > 0 &&
+      !admission.some(({ status }) => status === "eligible")
+    ) {
+      output({
+        mode: "autonomous",
+        limit: requestedLimit,
+        results: autonomousResultOutput(admission),
+      });
+      return;
+    }
+    db.recoverExpired();
+    const results = await executeApplicationQueue(db, {
+      profileId: active.id,
+      profileVersion: active.version,
+      criteriaVersion: criteriaVersion(config.criteria),
+      allowedAdapters: config.application.allowedAdapters,
+      maxApplicationsPerDay: config.application.maxApplicationsPerDay,
+      maxConcurrent: config.application.maxConcurrent,
+      limit: requestedLimit,
+      terminationSignal: shutdown.signal,
+      adapters,
+      execute: async (item) => {
+        const overrides = await applicationRuntimeOverrides(home, item.jobId);
+        const authority = await assembleStandaloneAuthority({
+          home,
+          config,
+          store: db,
+          profileSlug,
+          jobId: item.jobId,
+          shutdownSignal: shutdown.signal,
+          ...overrides,
+        });
+        return authority.coordinator.processNext(`jobscan-cli-${process.pid}`, {
+          applicationId: item.applicationId,
+          applicantId: authority.profile.profileId,
+          resumeHash: authority.resume.resumeHash,
+          auditHash: authority.resume.auditHash,
+        });
+      },
+    });
+    output({
+      mode: "autonomous",
+      limit: requestedLimit,
+      results: autonomousResultOutput(results),
+    });
+  } finally {
+    process.removeListener("SIGTERM", terminate);
+    profiles.close();
+  }
 }
 main().catch((e) => {
   console.error(e instanceof Error ? e.message : e);

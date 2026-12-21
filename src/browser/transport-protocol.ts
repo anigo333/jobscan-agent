@@ -92,6 +92,18 @@ export const pageObservationSchema = z
           .strict(),
       )
       .max(20),
+    frameUrls: z.array(z.url().max(2048)).max(20).optional(),
+    providerMarkers: z.array(z.string().min(1).max(256)).max(50).optional(),
+    target: z
+      .object({
+        company: z.string().min(1).max(512).nullable(),
+        title: z.string().min(1).max(512).nullable(),
+        requisition: z.string().min(1).max(256).nullable(),
+        active: z.boolean(),
+        surfaceKind: z.enum(["direct", "embedded", "branded-wrapper"]),
+      })
+      .strict()
+      .optional(),
   })
   .strict();
 

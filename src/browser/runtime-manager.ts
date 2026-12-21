@@ -255,3 +255,21 @@ export async function removeCamofoxRuntime(home: string) {
   await rm(finalRoot(home), { recursive: true, force: true });
   await rm(stagingRoot(home), { recursive: true, force: true });
 }
+
+export async function managedCamofoxRuntimeDoctor(home: string) {
+  const report = await camofoxRuntimeDoctor(home);
+  return report.available
+    ? {
+        ready: true as const,
+        detail: "managed Camoufox runtime launch verified",
+      }
+    : { ready: false as const, detail: report.detail };
+}
+
+export function managedCamofoxRuntimePaths(home: string) {
+  const root = finalRoot(home);
+  return {
+    command: path.join(root, "venv", "bin", "python"),
+    workerPath: path.join(root, "camoufox_worker.py"),
+  };
+}

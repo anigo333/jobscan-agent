@@ -55,7 +55,7 @@ jobscan setup --non-interactive
 # Replace the neutral files in ~/.jobscan with your private facts and resume.
 jobscan doctor
 jobscan scan
-jobscan apply --dry-run
+jobscan apply --profile <id> --dry-run
 ```
 
 Node.js 22+ is required for npm installs. **Hermes is not required** for setup, scanning, the UI, backup/restore, or application runtime contracts.
@@ -73,7 +73,7 @@ The service binds only to `127.0.0.1:3210`, runs as an unprivileged user, persis
 
 ## Commands
 
-`setup`, `doctor`, `start`, `scan`, `status`, `jobs`, `apply`, `run`, `retry`, `application start`, `application heartbeat`, `application finish`, and `backup create|verify|restore`.
+`setup`, `doctor`, `start`, `scan`, `status`, `jobs`, `apply --profile <id> --dry-run`, `apply --profile <id> --mode autonomous --limit <n>`, `applications list|show|retry|reconcile`, and `backup create|verify|restore`. Legacy `application start|heartbeat|finish` callbacks remain compatibility-only and are not standalone execution authority.
 
 Use `JOBSCAN_HOME` or `--home` to select the private state directory.
 

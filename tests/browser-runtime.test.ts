@@ -255,7 +255,8 @@ test("BrowserWorker rejects malformed transport observations at the trust bounda
   await assert.rejects(() => worker.discoverControls());
 
   const valid = new LiveControlFixtureTransport().observation;
-  transport.observePage = async () => ({ ...valid, text: "private page text" }) as never;
+  transport.observePage = async () =>
+    ({ ...valid, text: "private page text" }) as never;
   await assert.rejects(() => worker.observePage());
   transport.observePage = async () =>
     ({
@@ -319,11 +320,12 @@ test("BrowserWorker rejects unsafe screenshot and upload readback metadata", asy
   });
   await worker.openAttempt(attempt("attempt-adversarial-files"));
 
-  transport.captureScreenshot = async () => ({
-    name: "../../escape.png",
-    bytes: Buffer.from("synthetic image"),
-    contents: "private screenshot",
-  }) as never;
+  transport.captureScreenshot = async () =>
+    ({
+      name: "../../escape.png",
+      bytes: Buffer.from("synthetic image"),
+      contents: "private screenshot",
+    }) as never;
   await assert.rejects(() => worker.captureScreenshot("before-submit.png"));
 
   transport.captureScreenshot = async () => ({
@@ -534,8 +536,8 @@ test("Camofox and Playwright capabilities and readiness are independent and hone
     snapshots: true,
   });
   assert.deepEqual(await diagnoseBrowserBackends([camofox, playwright]), {
-    camofox: { ready: false, detail: "fixture endpoint unavailable" },
-    playwright: { ready: true, detail: "fixture chromium launched" },
+    camofox: { ready: false, detail: "browser diagnostic unavailable" },
+    playwright: { ready: true, detail: "browser diagnostic ready" },
   });
 
   const first = await playwright.open(attempt("pw-one"));
@@ -561,13 +563,56 @@ test("backend diagnostics do not claim readiness without running a real probe", 
   assert.deepEqual(await diagnoseBrowserBackends([camofox, playwright]), {
     camofox: {
       ready: false,
-      detail: "Camofox diagnostic was not configured or run",
+      detail: "browser diagnostic unavailable",
     },
     playwright: {
       ready: false,
-      detail: "Playwright diagnostic was not configured or run",
+      detail: "browser diagnostic unavailable",
     },
   });
+});
+
+test("backend diagnostics and nested probe failures expose only stable redacted state", async () => {
+  const privateValues = [
+    "candidate@example.test",
+    "https://user:pass@browser.example.test/session?token=private",
+    "/private/profile/browser-state.json",
+    "private-api-key",
+  ];
+  const backend = {
+    name: "synthetic-private-diagnostic",
+    capabilities: {
+      autonomousChallengeHandling: false,
+      reactiveControls: true,
+      fileUploads: true,
+      snapshots: true,
+    },
+    async diagnose() {
+      return {
+        ready: false,
+        detail: privateValues.join(" "),
+        error: {
+          message: privateValues[0],
+          cause: { url: privateValues[1], path: privateValues[2] },
+        },
+      } as never;
+    },
+    async open() {
+      throw new Error(privateValues[3]);
+    },
+  };
+
+  const diagnostics = await diagnoseBrowserBackends([backend]);
+
+  assert.deepEqual(diagnostics, {
+    "synthetic-private-diagnostic": {
+      ready: false,
+      detail: "browser diagnostic unavailable",
+    },
+  });
+  const serialized = JSON.stringify(diagnostics);
+  for (const privateValue of privateValues)
+    assert.equal(serialized.includes(privateValue), false, privateValue);
 });
 
 test("Camofox is preferred and Playwright is selected only as a ready fallback", async () => {

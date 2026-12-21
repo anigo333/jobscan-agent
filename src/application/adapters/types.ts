@@ -9,6 +9,20 @@ export const adapterReadinessTiers = [
   "production-ready",
 ] as const;
 
+const exactTargetCanarySchema = z
+  .object({
+    authorized: z.literal(true),
+    adapterId: z.string().min(1).max(64),
+    company: z.string().min(1).max(512),
+    title: z.string().min(1).max(512),
+    requisition: z.string().min(1).max(256),
+    canonicalUrl: z.url().max(2048),
+    receiptHash: z.string().regex(/^[a-f0-9]{64}$/),
+    restartDedupeVerified: z.literal(true),
+    reconciliationVerified: z.literal(true),
+  })
+  .strict();
+
 const operationReadinessSchema = z
   .object({
     detection: z.boolean(),
@@ -28,6 +42,7 @@ export const adapterReadinessSchema = z
     evidence: z.array(z.string().min(1)).max(50),
     missingGates: z.array(z.string().min(1)).max(50),
     operations: operationReadinessSchema,
+    exactTargetCanary: exactTargetCanarySchema.optional(),
   })
   .strict();
 

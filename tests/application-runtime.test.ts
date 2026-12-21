@@ -224,6 +224,63 @@ test("receipt validation requires exact identities, hashes, and external confirm
   );
 });
 
+test("durable final-submit reservation is single-use and bound to live attempt authority", async () => {
+  const { store } = await queuedStore();
+  const claim = store.claimAttempt({
+    worker: "worker",
+    leaseSeconds: 300,
+    ...hashes,
+  })!;
+  const first = store.reserveFinalSubmitAction({
+    applicationId: claim.applicationId,
+    attemptId: claim.attemptId,
+    leaseId: claim.leaseId,
+    worker: claim.worker,
+    reviewDigest: "d".repeat(64),
+  });
+  assert.match(first!, /^[0-9a-f-]{36}$/);
+  assert.equal(
+    store.reserveFinalSubmitAction({
+      applicationId: claim.applicationId,
+      attemptId: claim.attemptId,
+      leaseId: claim.leaseId,
+      worker: claim.worker,
+      reviewDigest: "d".repeat(64),
+    }),
+    undefined,
+  );
+  assert.throws(
+    () =>
+      store.reserveFinalSubmitAction({
+        applicationId: claim.applicationId,
+        attemptId: claim.attemptId,
+        leaseId: "stale-lease",
+        worker: claim.worker,
+        reviewDigest: "d".repeat(64),
+      }),
+    /authority|lease/i,
+  );
+  assert.throws(
+    () =>
+      store
+        .raw()
+        .prepare(
+          "UPDATE application_submit_actions SET review_digest=? WHERE attempt_id=?",
+        )
+        .run("e".repeat(64), claim.attemptId),
+    /immutable/i,
+  );
+  assert.throws(
+    () =>
+      store
+        .raw()
+        .prepare("DELETE FROM application_submit_actions WHERE attempt_id=?")
+        .run(claim.attemptId),
+    /immutable/i,
+  );
+  store.close();
+});
+
 const syntheticJob = (id: string): NormalizedJob => ({
   id,
   provider: "greenhouse",
@@ -302,7 +359,7 @@ test("v5 attempt storage migrates heartbeat metadata without losing rows", async
         user_version: number;
       }
     ).user_version,
-    8,
+    9,
   );
   migrated.close();
 });
@@ -319,7 +376,11 @@ test("non-strict workflow evidence cannot mark an attempt submitted", async () =
   });
 
   const firstStatus = await coordinator.processNext("worker", hashes);
-  assert.equal(firstStatus, "failed_terminal", store.listApplications()[0]?.reason);
+  assert.equal(
+    firstStatus,
+    "failed_terminal",
+    store.listApplications()[0]?.reason,
+  );
   assert.equal(store.listApplications()[0]?.status, "failed_terminal");
   assert.equal(store.listAttempts()[0]?.status, "failed_terminal");
   assert.equal(store.listAttempts()[0]?.resumeHash, hashes.resumeHash);
@@ -336,6 +397,161 @@ test("non-strict workflow evidence cannot mark an attempt submitted", async () =
   store.close();
 });
 
+test("coordinator periodically renews the claim during a long browser operation", async () => {
+  const { store } = await queuedStore();
+  let release!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const coordinator = new ApplicationCoordinator(
+    store,
+    {
+      name: "greenhouse",
+      execute: async () => {
+        await waiting;
+        return { status: "failed_terminal", reason: "synthetic completion" };
+      },
+      reconcile: async () => ({ status: "not_submitted" }),
+    },
+    { heartbeatIntervalMs: 10 },
+  );
+  const processing = coordinator.processNext("worker", hashes);
+  await new Promise((resolve) => setTimeout(resolve, 35));
+  const attempt = store.listAttempts()[0]!;
+  assert.notEqual(attempt.heartbeatAt, attempt.startedAt);
+  release();
+  assert.equal(await processing, "failed_terminal");
+  store.close();
+});
+
+test("coordinator treats process termination as uncertain and preserves the attempt", async () => {
+  const { store } = await queuedStore();
+  const shutdown = new AbortController();
+  const coordinator = new ApplicationCoordinator(
+    store,
+    {
+      name: "greenhouse",
+      execute: async (_context, options) => {
+        await new Promise<void>((_resolve, reject) =>
+          options.signal.addEventListener(
+            "abort",
+            () => reject(options.signal.reason),
+            { once: true },
+          ),
+        );
+        return { status: "submitted", reason: "must not escape shutdown" };
+      },
+      reconcile: async () => ({ status: "not_submitted" }),
+    },
+    { shutdownSignal: shutdown.signal },
+  );
+  const processing = coordinator.processNext("worker", hashes);
+  shutdown.abort(new Error("SIGTERM"));
+  assert.equal(await processing, "submission_uncertain");
+  const application = store.listApplications()[0]!;
+  const attempt = store.listAttempts()[0]!;
+  assert.equal(application.status, "submission_uncertain");
+  assert.equal(attempt.status, "submission_uncertain");
+  assert.notEqual(application.status, "submitted");
+  assert.notEqual(application.status, "failed_retryable");
+  assert.notEqual(application.status, "failed_terminal");
+  assert.notEqual(attempt.status, "submitted");
+  assert.notEqual(attempt.status, "failed_retryable");
+  assert.notEqual(attempt.status, "failed_terminal");
+  assert.throws(() => store.retryAttempt(application.id), /reconcil/i);
+  assert.equal(store.listAttempts().length, 1);
+  store.close();
+});
+
+test("coordinator reconciles the attempt persisted on the application instead of timestamp order", async () => {
+  const { store } = await queuedStore();
+  const applicationId = store.listApplications()[0]!.id;
+  const older = store.claimAttempt({
+    worker: "older-worker",
+    leaseSeconds: 300,
+    ...hashes,
+  })!;
+  store.finishAttempt(applicationId, "submission_uncertain", {
+    worker: older.worker,
+    attemptId: older.attemptId,
+    reason: "synthetic uncertain older lineage",
+  });
+  const authoritativeAttemptId = "00000000-0000-4000-8000-000000000099";
+  store
+    .raw()
+    .prepare(
+      `INSERT INTO application_attempts(
+         attempt_id,application_id,job_id,applicant_id,profile_id,profile_version,
+         workflow,job_content_hash,evaluation_id,resume_hash,audit_hash,status,
+         worker,lease_id,lease_until,heartbeat_at,started_at,finished_at,reason
+       )
+       SELECT ?,application_id,job_id,applicant_id,profile_id,profile_version,
+         workflow,job_content_hash,evaluation_id,resume_hash,audit_hash,status,
+         'authoritative-worker','authoritative-lease',lease_until,
+         '2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z',finished_at,reason
+       FROM application_attempts WHERE attempt_id=?`,
+    )
+    .run(authoritativeAttemptId, older.attemptId);
+  store
+    .raw()
+    .prepare("UPDATE applications SET attempt_id=? WHERE id=?")
+    .run(authoritativeAttemptId, applicationId);
+  store
+    .raw()
+    .prepare(
+      "UPDATE application_attempts SET started_at='2026-12-31T00:00:00.000Z' WHERE attempt_id=?",
+    )
+    .run(older.attemptId);
+  let reconciledAttemptId: string | undefined;
+  const coordinator = new ApplicationCoordinator(store, {
+    name: "greenhouse",
+    execute: async () => ({ status: "failed_terminal", reason: "unused" }),
+    reconcile: async (context) => {
+      reconciledAttemptId = context.attemptId;
+      return { status: "not_submitted" };
+    },
+  });
+
+  assert.equal(await coordinator.reconcile(applicationId), "queued");
+  assert.equal(reconciledAttemptId, authoritativeAttemptId);
+  const attempts = store.listAttempts();
+  assert.equal(
+    attempts.find((attempt) => attempt.attemptId === authoritativeAttemptId)
+      ?.status,
+    "failed_retryable",
+  );
+  assert.equal(
+    attempts.find((attempt) => attempt.attemptId === older.attemptId)?.status,
+    "submission_uncertain",
+  );
+  store.close();
+});
+
+test("coordinator termination before claim leaves queued work untouched", async () => {
+  const { store } = await queuedStore();
+  const shutdown = new AbortController();
+  shutdown.abort(new Error("SIGTERM"));
+  let executions = 0;
+  const coordinator = new ApplicationCoordinator(
+    store,
+    {
+      name: "greenhouse",
+      execute: async () => {
+        executions += 1;
+        return { status: "failed_terminal", reason: "must not execute" };
+      },
+      reconcile: async () => ({ status: "not_submitted" }),
+    },
+    { shutdownSignal: shutdown.signal },
+  );
+
+  assert.equal(await coordinator.processNext("worker", hashes), undefined);
+  assert.equal(executions, 0);
+  assert.equal(store.listApplications()[0]?.status, "queued");
+  assert.deepEqual(store.listAttempts(), []);
+  store.close();
+});
+
 test("attempt workflow binding comes from the executing ATS rather than the source provider", async () => {
   const { store } = await queuedStore();
   store.raw().prepare("UPDATE jobs SET provider='synthetic-feed'").run();
@@ -348,8 +564,61 @@ test("attempt workflow binding comes from the executing ATS rather than the sour
     reconcile: async () => ({ status: "not_submitted" }),
   });
 
-  assert.equal(await coordinator.processNext("worker", hashes), "failed_terminal");
+  assert.equal(
+    await coordinator.processNext("worker", hashes),
+    "failed_terminal",
+  );
   assert.equal(store.listAttempts()[0]?.workflow, "greenhouse");
+  store.close();
+});
+
+test("coordinator claims the selected eligible application without consuming an earlier blocked queue item", async () => {
+  const { store } = await queuedStore(["blocked", "eligible"]);
+  const applications = store.listApplications();
+  const coordinator = new ApplicationCoordinator(store, {
+    name: "greenhouse",
+    execute: async () => ({
+      status: "failed_terminal",
+      reason: "synthetic execution",
+    }),
+    reconcile: async () => ({ status: "not_submitted" }),
+  });
+
+  assert.equal(
+    await coordinator.processNext("worker", {
+      ...hashes,
+      applicationId: applications[1]!.id,
+    }),
+    "failed_terminal",
+  );
+  assert.equal(store.listApplications()[0]!.status, "queued");
+  assert.equal(store.listApplications()[1]!.status, "failed_terminal");
+  store.close();
+});
+
+test("coordinator atomically refuses a selected application whose frozen eligibility changed before claim", async () => {
+  const { store } = await queuedStore();
+  const application = store.listApplications()[0]!;
+  store.raw().exec("DROP TRIGGER evaluations_no_update");
+  store.raw().prepare("UPDATE evaluations SET decision='rejected'").run();
+  const coordinator = new ApplicationCoordinator(store, {
+    name: "greenhouse",
+    execute: async () => ({
+      status: "failed_terminal",
+      reason: "must not execute",
+    }),
+    reconcile: async () => ({ status: "not_submitted" }),
+  });
+
+  assert.equal(
+    await coordinator.processNext("worker", {
+      ...hashes,
+      applicationId: application.id,
+    }),
+    undefined,
+  );
+  assert.equal(store.listApplications()[0]!.status, "queued");
+  assert.deepEqual(store.listAttempts(), []);
   store.close();
 });
 
@@ -441,7 +710,11 @@ test("malformed and duplicate receipts cannot create submitted applications", as
     reconcile: async () => ({ status: "not_submitted" }),
   });
   const firstStatus = await coordinator.processNext("worker", hashes);
-  assert.equal(firstStatus, "failed_terminal", store.listApplications()[0]?.reason);
+  assert.equal(
+    firstStatus,
+    "failed_terminal",
+    store.listApplications()[0]?.reason,
+  );
   assert.equal(
     await coordinator.processNext("worker", hashes),
     "failed_terminal",
@@ -521,6 +794,54 @@ test("workflow execution timeout becomes submission uncertain", async () => {
   );
   assert.equal(store.listApplications()[0]?.status, "submission_uncertain");
   assert.equal(store.listAttempts()[0]?.status, "submission_uncertain");
+  store.close();
+});
+
+test("attempt timeout uses the injected deterministic timer and cannot report success or retryable", async () => {
+  const { store } = await queuedStore();
+  let expire!: () => void;
+  let cleared = false;
+  const coordinator = new ApplicationCoordinator(
+    store,
+    {
+      name: "greenhouse",
+      execute: async (_context, options) => {
+        await new Promise<void>((resolve) =>
+          options.signal.addEventListener("abort", () => resolve(), {
+            once: true,
+          }),
+        );
+        return {
+          status: "failed_retryable",
+          reason: "must not escape timeout",
+        };
+      },
+      reconcile: async () => ({ status: "not_submitted" }),
+    },
+    {
+      executionTimeoutMs: 30_000,
+      timeoutScheduler: {
+        set(callback) {
+          expire = callback;
+          return 1;
+        },
+        clear(handle) {
+          assert.equal(handle, 1);
+          cleared = true;
+        },
+      },
+    },
+  );
+
+  const processing = coordinator.processNext("worker", hashes);
+  await Promise.resolve();
+  expire();
+
+  assert.equal(await processing, "submission_uncertain");
+  assert.equal(cleared, true);
+  assert.equal(store.listApplications()[0]?.status, "submission_uncertain");
+  assert.notEqual(store.listApplications()[0]?.status, "submitted");
+  assert.notEqual(store.listApplications()[0]?.status, "failed_retryable");
   store.close();
 });
 
@@ -672,6 +993,38 @@ test("unresolved reconciliation remains uncertain and cannot become retry eligib
   assert.match(store.listApplications()[0]?.reason ?? "", /portal status/i);
   assert.throws(() => store.retryAttempt(claim.applicationId), /reconcil/i);
   assert.equal(await coordinator.processNext("worker", hashes), undefined);
+  store.close();
+});
+
+test("post-submit uncertainty preserves the authoritative attempt identity for reconciliation", async () => {
+  const { store } = await queuedStore();
+  const coordinator = new ApplicationCoordinator(store, {
+    name: "greenhouse",
+    execute: async () => ({
+      status: "submission_uncertain",
+      reason: "synthetic ambiguous transport termination",
+    }),
+    reconcile: async () => ({ status: "not_submitted" }),
+  });
+
+  assert.equal(
+    await coordinator.processNext("worker", hashes),
+    "submission_uncertain",
+  );
+  const application = store.listApplications()[0]!;
+  const attempt = store.listAttempts()[0]!;
+  assert.equal(application.status, "submission_uncertain");
+  assert.equal(attempt.status, "submission_uncertain");
+  assert.equal(
+    (
+      store
+        .raw()
+        .prepare("SELECT attempt_id AS attemptId FROM applications WHERE id=?")
+        .get(application.id) as { attemptId: string }
+    ).attemptId,
+    attempt.attemptId,
+  );
+  assert.equal(await coordinator.reconcile(application.id), "queued");
   store.close();
 });
 

@@ -136,6 +136,10 @@ export class BrowserWorker {
     return this.#transport;
   }
 
+  activeTransport(): BrowserTransport {
+    return this.#active();
+  }
+
   async execute(action: BrowserAction): Promise<BrowserResult> {
     const transport = this.#active();
     switch (action.type) {
@@ -196,9 +200,9 @@ export class BrowserWorker {
     const transport = this.#active();
     if (!transport.discoverControls)
       throw new Error("browser backend does not support control discovery");
-    return pageControlObservationSchema.array().parse(
-      await transport.discoverControls(),
-    );
+    return pageControlObservationSchema
+      .array()
+      .parse(await transport.discoverControls());
   }
 
   async observePage(): Promise<PageObservation> {
@@ -245,7 +249,9 @@ export class BrowserWorker {
       );
     const validatedLocator = stableLocatorSchema.parse(locator);
     const readback = await transport.readUploadedFile(validatedLocator);
-    return readback === null ? null : uploadedFileReadbackSchema.parse(readback);
+    return readback === null
+      ? null
+      : uploadedFileReadbackSchema.parse(readback);
   }
 
   async close(): Promise<void> {

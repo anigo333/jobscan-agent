@@ -226,11 +226,12 @@ test("engine reconciliation accepts adapter evidence only through the shared str
     });
   assert.deepEqual(result, { status: "unresolved", reason: "synthetic strict validator proof" });
   assert.deepEqual(events, [
-    "heartbeat",
+    "open",
     "detection",
     "adapter-reconcile",
     "load-artifacts",
     "strict-receipt",
+    "close",
   ]);
 });
 
@@ -250,8 +251,28 @@ test("engine reconciliation preserves proof-not-submitted and unresolved without
         worker: "worker-stage6b",
       });
     assert.deepEqual(observed, result);
-    assert.deepEqual(events, ["heartbeat", "detection"]);
+    assert.deepEqual(events, ["open", "detection", "close"]);
   }
+});
+
+test("engine reconciliation opens and closes an isolated browser session without heartbeating an uncertain lease", async () => {
+  const events: string[] = [];
+  const ops = operations(events);
+  ops.heartbeat = async () => {
+    throw new Error("uncertain attempts have no active heartbeat authority");
+  };
+  ops.reconcile = async () => ({ status: "not_submitted" });
+  ops.loadReconciliationArtifacts = async () => ({});
+  const result = await new AtsApplicationEngine(
+    new AtsAdapterRegistry([adapter()]),
+    ops,
+  ).reconcile(context, {
+    attemptId: context.attemptId,
+    leaseId: "lease-stage6b",
+    worker: "worker-stage6b",
+  });
+  assert.deepEqual(result, { status: "not_submitted" });
+  assert.deepEqual(events, ["open", "detection", "close"]);
 });
 
 test("stale reconciliation authority is rejected before adapter observation", async () => {

@@ -4,8 +4,10 @@ import {
   link,
   mkdir,
   open,
+  readFile,
   realpath,
   rm,
+  writeFile,
 } from "node:fs/promises";
 import * as path from "node:path";
 import { z } from "zod";
@@ -96,6 +98,26 @@ export class AttemptArtifactStore {
       throw new Error(
         "artifact path escapes JOBSCAN_HOME applications directory",
       );
+    const bindingPath = path.join(resolved, ".attempt-binding.json");
+    try {
+      await writeFile(bindingPath, `${JSON.stringify(binding)}\n`, {
+        flag: "wx",
+        mode: 0o600,
+      });
+      await syncDirectory(resolved);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      let existing: AttemptArtifactBinding;
+      try {
+        existing = bindingSchema.parse(
+          JSON.parse(await readFile(bindingPath, "utf8")),
+        );
+      } catch (cause) {
+        throw new Error("attempt artifact binding is invalid", { cause });
+      }
+      if (JSON.stringify(existing) !== JSON.stringify(binding))
+        throw new Error("attempt artifact binding mismatch");
+    }
     return new AttemptArtifactStore(resolved, binding);
   }
 
@@ -159,6 +181,14 @@ export class AttemptArtifactStore {
       "audit.json",
       Buffer.from(`${diagnosticJson(document)}\n`),
     );
+  }
+
+  async writeAuditBytes(bytes: Buffer): Promise<string> {
+    return this.#write("audit.json", bytes);
+  }
+
+  async writeResume(bytes: Buffer): Promise<string> {
+    return this.#write("resume.pdf", bytes);
   }
 
   async writeScreenshot(name: string, bytes: Buffer): Promise<string> {

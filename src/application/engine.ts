@@ -33,6 +33,9 @@ export type ApplicationEngineOperations = {
   applicationsEnabled: boolean;
   heartbeat(context: WorkflowContext): Promise<void>;
   open(context: WorkflowContext): Promise<EngineStage<Readonly<{ sessionHandle: string }>>>;
+  openReconciliation?(context: WorkflowContext): Promise<
+    EngineStage<Readonly<{ sessionHandle: string }>>
+  >;
   navigate(url: string): Promise<void>;
   detection(context: WorkflowContext): Promise<DetectionInput>;
   observeTarget(adapter: AtsAdapter, context: WorkflowContext): Promise<EngineStage<TargetObservation>>;
@@ -269,8 +272,15 @@ export class AtsApplicationEngine {
       return { status: "unresolved", reason: "authoritative reconciliation is not configured" };
     if (authority.attemptId !== context.attemptId)
       return { status: "unresolved", reason: "reconciliation attempt authority is stale" };
+    let opened = false;
     try {
-      await operations.heartbeat(context);
+      const session = await (operations.openReconciliation ?? operations.open)(
+        context,
+      );
+      if (isBlock(session)) return { status: "unresolved", reason: session.reason };
+      if ("status" in session && session.status === "cancelled")
+        return { status: "unresolved", reason: "reconciliation browser session was cancelled" };
+      opened = true;
       const detection = await operations.detection(context);
       const { adapter } = await this.registry.detect(detection);
       const result = await operations.reconcile(adapter, context);
@@ -298,6 +308,8 @@ export class AtsApplicationEngine {
         status: "unresolved",
         reason: error instanceof Error ? error.message : String(error),
       };
+    } finally {
+      if (opened) await operations.close();
     }
   }
 }

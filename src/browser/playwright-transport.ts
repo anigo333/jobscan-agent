@@ -413,6 +413,58 @@ export async function createPlaywrightTransport(
             }));
           }),
         );
+      const frameUrls = page
+        .frames()
+        .map((frame) => frame.url())
+        .filter((url) => url && url !== page.url())
+        .map(sanitizeDiagnosticUrl);
+      const providerMarkers = await page.evaluate(() => {
+        const markers: string[] = [];
+        if (document.querySelector("form#application"))
+          markers.push("form#application");
+        const generator = document
+          .querySelector('meta[name="generator"]')
+          ?.getAttribute("content");
+        if (generator) markers.push(`meta:${generator}`);
+        if (
+          document.querySelector(
+            '[data-ats="greenhouse"],script[src*="greenhouse"]',
+          )
+        )
+          markers.push("dom:greenhouse");
+        return markers;
+      });
+      const target = await page.evaluate(() => {
+        const requisition =
+          document.querySelector<HTMLElement>("[data-requisition-id]")?.dataset
+            .requisitionId ??
+          document
+            .querySelector("[data-requisition],.requisition-id")
+            ?.textContent?.trim() ??
+          null;
+        const company =
+          document.querySelector<HTMLMetaElement>('meta[property="og:site_name"]')
+            ?.content ||
+          document
+            .querySelector("[data-company],.company-name")
+            ?.textContent?.trim() ||
+          null;
+        const title =
+          document.querySelector<HTMLMetaElement>('meta[property="og:title"]')
+            ?.content ||
+          document.querySelector("h1,[data-job-title]")?.textContent?.trim() ||
+          null;
+        if (!company || !title || !requisition) return undefined;
+        return {
+          company,
+          title,
+          requisition,
+          active: !/closed|archived|no longer available/i.test(
+            document.body?.innerText.slice(0, 20_000) ?? "",
+          ),
+          surfaceKind: "direct" as const,
+        };
+      });
       return {
         url: sanitizeDiagnosticUrl(page.url()),
         title: await page.title(),
@@ -426,6 +478,9 @@ export async function createPlaywrightTransport(
         network: [...network],
         screenshots: [...screenshots],
         uploadedFiles,
+        frameUrls,
+        providerMarkers,
+        target,
       };
     },
     async captureScreenshot(name): Promise<ScreenshotCapture> {

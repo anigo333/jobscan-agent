@@ -122,9 +122,26 @@ export async function diagnoseBrowserBackends(
   backends: readonly BrowserBackend[],
 ): Promise<Record<string, BrowserDiagnostic>> {
   const diagnostics = await Promise.all(
-    backends.map(
-      async (backend) => [backend.name, await backend.diagnose()] as const,
-    ),
+    backends.map(async (backend) => {
+      try {
+        const diagnostic = await backend.diagnose();
+        return [
+          backend.name,
+          {
+            ready: diagnostic.ready === true,
+            detail:
+              diagnostic.ready === true
+                ? "browser diagnostic ready"
+                : "browser diagnostic unavailable",
+          },
+        ] as const;
+      } catch {
+        return [
+          backend.name,
+          { ready: false, detail: "browser diagnostic unavailable" },
+        ] as const;
+      }
+    }),
   );
   return Object.fromEntries(diagnostics);
 }

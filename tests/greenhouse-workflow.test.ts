@@ -633,9 +633,18 @@ test("direct and iframe Greenhouse fixtures drive the same production workflow c
 });
 
 test("fixture Greenhouse reconciliation uses the engine and stays uncertain when unsupported", async () => {
+  let opened = false;
+  let closed = false;
   const workflow = new GreenhouseFixtureWorkflow({
     runtime: {} as AgentRuntime,
-    browser: {} as BrowserWorker,
+    browser: {
+      openAttempt: async () => {
+        opened = true;
+      },
+      close: async () => {
+        closed = true;
+      },
+    } as BrowserWorker,
     answers: new AuthoritativeAnswers({ facts: {}, evidence: {} }),
     resumePath: "/synthetic/resume.pdf",
     heartbeat: async () => {},
@@ -665,4 +674,6 @@ test("fixture Greenhouse reconciliation uses the engine and stays uncertain when
     status: "unresolved",
     reason: "authoritative Greenhouse reconciliation is not implemented",
   });
+  assert.equal(opened, true);
+  assert.equal(closed, true);
 });

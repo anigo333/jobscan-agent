@@ -136,3 +136,19 @@ test("attempt artifact store rejects traversal and symlink escape", async () => 
     );
   }
 });
+
+test("attempt artifact store rejects cross-attempt reuse of an existing private directory", async () => {
+  const root = await home();
+  const first = await AttemptArtifactStore.open(root, binding);
+  await first.writeJson("job.json", { synthetic: true });
+
+  await assert.rejects(
+    () =>
+      AttemptArtifactStore.open(root, {
+        ...binding,
+        profileVersion: binding.profileVersion + 1,
+        leaseId: "different-lease",
+      }),
+    /attempt artifact binding mismatch/i,
+  );
+});

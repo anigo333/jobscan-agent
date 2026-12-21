@@ -2,6 +2,9 @@ import { spawn } from "node:child_process";
 import type { NormalizedJob } from "./sources.js";
 import type { Store } from "./store.js";
 export type ApplicationCapabilities = {
+  /** @deprecated Legacy reporting scaffold only; never execution authority. */
+  authority: false;
+  readiness: "declared";
   accountRequired: boolean;
   resumeUpload: boolean;
   reactiveControls: boolean;
@@ -12,6 +15,8 @@ export type ApplicationCapabilities = {
   humanCheckpoints: boolean;
 };
 const cap = (accountRequired = false): ApplicationCapabilities => ({
+  authority: false,
+  readiness: "declared",
   accountRequired,
   resumeUpload: true,
   reactiveControls: true,
@@ -21,6 +26,10 @@ const cap = (accountRequired = false): ApplicationCapabilities => ({
   receiptVerification: true,
   humanCheckpoints: true,
 });
+/**
+ * @deprecated Non-authoritative legacy capability inventory. The standalone
+ * runtime uses src/application/adapters and evidence-based readiness instead.
+ */
 export const applicationAdapters = new Map<string, ApplicationCapabilities>([
   ["ashby", cap()],
   ["greenhouse", cap()],

@@ -124,6 +124,25 @@ export class GreenhouseFixtureWorkflow implements AtsWorkflow {
         });
         return { sessionHandle: context.attemptId };
       },
+      openReconciliation: async (context) => {
+        await this.options.browser.openAttempt({
+          attemptId: context.attemptId,
+          profileSnapshot: {
+            profileId: context.profileId,
+            profileVersion: context.profileVersion,
+          },
+          jobEvaluation: {
+            jobId: context.job.id,
+            company: context.job.company,
+            role: context.job.title,
+            requisition: context.job.requisition,
+            canonicalUrl: context.job.canonicalUrl,
+          },
+          artifactDirectory: this.options.artifactDirectory ?? "",
+          policy: { applicationsEnabled: this.options.applicationsEnabled },
+        });
+        return { sessionHandle: context.attemptId };
+      },
       navigate: async (url) => {
         await this.options.browser.execute({ type: "navigate", url });
       },

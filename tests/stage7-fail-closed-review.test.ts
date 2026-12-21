@@ -105,3 +105,54 @@ test("direct SQLite cannot insert forged receipt evidence", async () => {
   assert.equal(store.listApplications()[0]?.status, "applying");
   store.close();
 });
+
+test("claim atomically enforces maximum concurrency", async () => {
+  const { store, claim } = await uncertainStore();
+  store.reconcileNotSubmitted(claim.applicationId, claim.attemptId);
+  const first = store.claimAttempt({
+    worker: "synthetic-worker-2",
+    leaseSeconds: 300,
+    applicantId: "synthetic-applicant",
+    workflow: "greenhouse",
+    resumeHash: "a".repeat(64),
+    auditHash: "b".repeat(64),
+    maxApplicationsPerDay: 5,
+    maxConcurrent: 1,
+    day: "2026-12-13",
+    now: new Date("2026-12-13T21:00:00.000Z"),
+  });
+  assert.ok(first);
+
+  const secondJob = {
+    ...job,
+    id: `${job.id}:two`,
+    requisition: "SYN-STAGE7-2",
+  };
+  store.upsertJob(secondJob);
+  const evaluation = store.recordEvaluation({
+    job: secondJob,
+    profileId: "synthetic-profile",
+    profileVersion: 1,
+    criteriaVersion: "criteria-v1",
+    jobContentHash: "d".repeat(64),
+    decision: "eligible",
+    reasons: [],
+  });
+  store.queueEvaluation(evaluation.id);
+  assert.equal(
+    store.claimAttempt({
+      worker: "synthetic-worker-3",
+      leaseSeconds: 300,
+      applicantId: "synthetic-applicant",
+      workflow: "greenhouse",
+      resumeHash: "a".repeat(64),
+      auditHash: "b".repeat(64),
+      maxApplicationsPerDay: 5,
+      maxConcurrent: 1,
+      day: "2026-12-13",
+      now: new Date("2026-12-13T21:00:01.000Z"),
+    }),
+    undefined,
+  );
+  store.close();
+});
