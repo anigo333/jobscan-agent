@@ -25,6 +25,23 @@ const run = (root: string, ...args: string[]) =>
     { cwd: process.cwd(), encoding: "utf8" },
   );
 
+test("public root and application help is useful and does not initialize a home", async () => {
+  for (const invocation of [
+    { args: ["--help"], expected: /usage:.*jobscan/is },
+    { args: ["apply", "--help"], expected: /apply.*--mode.*autonomous/is },
+    {
+      args: ["applications", "--help"],
+      expected: /applications.*(?:list|show).*retry.*reconcile/is,
+    },
+  ]) {
+    const root = await mkdtemp(path.join(tmpdir(), "jobscan-help-"));
+    const result = run(root, ...invocation.args);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, invocation.expected);
+    assert.deepEqual(await readdir(root), []);
+  }
+});
+
 test("setup creates a standalone v2 config with applications and Hermes disabled", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "jobscan-setup-"));
   const result = run(root, "setup", "--non-interactive");

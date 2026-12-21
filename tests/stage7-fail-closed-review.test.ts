@@ -61,6 +61,18 @@ test("direct SQLite cannot make an uncertain application retryable before reconc
   store.close();
 });
 
+test("Store retry explicitly rejects uncertainty when the redundant DB guard is neutralized", async () => {
+  const { store, claim } = await uncertainStore();
+  store
+    .raw()
+    .exec("DROP TRIGGER applications_uncertain_retry_requires_reconciliation");
+
+  assert.throws(() => store.retryAttempt(claim.applicationId), /reconcil/i);
+  assert.equal(store.listApplications()[0]?.status, "submission_uncertain");
+  assert.equal(store.listAttempts()[0]?.status, "submission_uncertain");
+  store.close();
+});
+
 test("direct SQLite cannot insert forged receipt evidence", async () => {
   const root = await mkdtemp(
     path.join(tmpdir(), "jobscan-stage7-receipt-review-"),

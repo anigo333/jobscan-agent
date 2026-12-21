@@ -463,6 +463,47 @@ test("inactive autonomous process gate does not recover an expired applying atte
   after.close();
 });
 
+test("active autonomous profile without apply authority blocks before runtime or attempt mutation", async () => {
+  const root = await initialized("jobscan-stage7-not-apply-ready-");
+  const configPath = path.join(root, "config.yaml");
+  const config = YAML.parse(await readFile(configPath, "utf8"));
+  config.activeProfile = "synthetic";
+  config.application.enabled = true;
+  config.application.allowedAdapters = ["synthetic-ready"];
+  await writeFile(configPath, YAML.stringify(config));
+
+  const profiles = new ProfileStore(root);
+  profiles.create("synthetic", "Synthetic Engineer");
+  profiles.addFact("synthetic", {
+    id: "name",
+    field: "identity.name",
+    value: "Synthetic Candidate",
+    authority: "verified",
+    provenance: "synthetic:test",
+    ownership: { profile: "synthetic" },
+  });
+  profiles.activate("synthetic");
+  assert.equal(profiles.show("synthetic").status, "active");
+  assert.equal(profiles.readiness("synthetic", "apply", true).ready, false);
+
+  const store = new Store(path.join(root, "jobscan.db"));
+  queue(store, "synthetic:not-apply-ready:1");
+  const before = store.durableSnapshot();
+  store.close();
+  profiles.close();
+
+  const invocation = spawnProcessEntry(root, "uncertain");
+  const result = await invocation.completed;
+
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /profile is not ready/i);
+  await assert.rejects(() => stat(invocation.eventsPath), /ENOENT/);
+  const after = new Store(path.join(root, "jobscan.db"));
+  assert.deepEqual(after.durableSnapshot(), before);
+  assert.equal(after.listAttempts().length, 0);
+  after.close();
+});
+
 test("authorized autonomous process recovers an expired attempt before executing queued work", async () => {
   const { root } = await processEntryFixture(
     "jobscan-stage7-authorized-recovery-",
@@ -1900,12 +1941,47 @@ test("Greenhouse readiness is not promoted without authorized live evidence", ()
   assert.ok(greenhouse.readiness.missingGates.includes("live-receipt-canary"));
 });
 
-test("legacy runner is labelled non-authoritative and public apply does not import it", async () => {
+test("legacy runner is labelled non-authoritative and absent from the public CLI module graph", async () => {
   const runner = await readFile("src/runner.ts", "utf8");
-  const cli = await readFile("src/cli.ts", "utf8");
   assert.match(runner, /legacy|non-authoritative/i);
   assert.match(runner, /authority:\s*false/);
-  assert.doesNotMatch(cli, /from ["']\.\/runner/);
+
+  const root = await initialized("jobscan-stage7-module-graph-");
+  const coverage = await mkdtemp(
+    path.join(tmpdir(), "jobscan-stage7-module-coverage-"),
+  );
+  const result = spawnSync(
+    process.execPath,
+    [
+      "--import",
+      "tsx",
+      "src/cli.ts",
+      "--home",
+      root,
+      "apply",
+      "--dry-run",
+    ],
+    {
+      cwd: process.cwd(),
+      encoding: "utf8",
+      env: { ...process.env, NODE_V8_COVERAGE: coverage },
+    },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  const loaded = (
+    await Promise.all(
+      (await readdir(coverage)).map(async (file) =>
+        JSON.parse(await readFile(path.join(coverage, file), "utf8")),
+      ),
+    )
+  ).flatMap((report) =>
+    (report.result as { url: string }[]).map(({ url }) => url),
+  );
+  assert.equal(
+    loaded.some((url) => /\/src\/runner\.(?:ts|js)(?:$|\?)/.test(url)),
+    false,
+    `legacy runner entered the CLI module graph: ${loaded.join("\n")}`,
+  );
 });
 
 test("standalone factory composes the accepted ATS-neutral engine without Hermes or runner imports", async () => {

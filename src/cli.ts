@@ -36,6 +36,38 @@ import {
   parseApplicationLimit,
   type StandaloneRuntimeOverrides,
 } from "./application/runtime-factory.js";
+const ROOT_HELP = `Usage: jobscan <command> [options]
+
+Commands:
+  init | setup              Initialize a standalone Jobscan home
+  scan | run                Scan configured sources
+  apply                     Inspect or execute the application queue
+  applications              List, show, retry, or reconcile applications
+  profile | resume          Manage candidate authority and resume artifacts
+  browser | doctor | start  Diagnose or run local services
+
+Run jobscan <command> --help for command details.`;
+const APPLY_HELP = `Usage: jobscan apply [--profile <slug>] [--dry-run]
+       jobscan apply --profile <slug> --mode autonomous [--limit <count>]
+
+Execution is disabled by default and requires an active apply-ready profile.`;
+const APPLICATIONS_HELP = `Usage: jobscan applications <command>
+
+Commands:
+  list
+  show <application-id>
+  retry <application-id>
+  reconcile <application-id>`;
+function helpText(args: readonly string[]) {
+  const filtered = args.filter(
+    (value, index) => value !== "--home" && args[index - 1] !== "--home",
+  );
+  if (filtered[0] === "--help" || filtered[0] === "-h") return ROOT_HELP;
+  if (!filtered.includes("--help") && !filtered.includes("-h")) return undefined;
+  if (filtered[0] === "apply") return APPLY_HELP;
+  if (filtered[0] === "applications") return APPLICATIONS_HELP;
+  return ROOT_HELP;
+}
 function option(args: string[], name: string, def?: string) {
   const i = args.indexOf(name);
   return i >= 0 ? args[i + 1] : def;
@@ -91,6 +123,11 @@ async function provisionCamofox(home: string, python: string) {
 }
 async function main() {
   const args = process.argv.slice(2);
+  const help = helpText(args);
+  if (help) {
+    console.log(help);
+    return;
+  }
   const home = path.resolve(
     option(
       args,
