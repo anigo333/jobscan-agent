@@ -25,6 +25,8 @@
   "files": [
     "dist",
     "src/browser/workers/camoufox_worker.py",
+    "fixtures/standalone",
+    "scripts/package-canary.sh",
     "examples",
     "deploy",
     "Dockerfile",

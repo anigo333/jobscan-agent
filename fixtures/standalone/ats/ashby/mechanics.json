@@ -1,0 +1,27 @@
+{
+  "detection": {
+    "url": "https://ashby.example.test/posting/ASH-101",
+    "dom": {
+      "frameUrls": [],
+      "markers": ["data-ats=ashby", "application-link"]
+    }
+  },
+  "applicationUrl": "https://ashby.example.test/posting/ASH-101/application",
+  "expected": {
+    "company": "Example Systems",
+    "title": "Synthetic Platform Lead",
+    "requisition": "ASH-101",
+    "canonicalUrl": "https://ashby.example.test/posting/ASH-101/application"
+  },
+  "control": {
+    "kind": "hidden",
+    "locator": { "strategy": "name", "value": "sms-consent" },
+    "label": "SMS updates: Yes or No",
+    "required": false,
+    "visible": false,
+    "disabled": false,
+    "groupName": "sms-consent",
+    "groupLabel": "SMS updates"
+  },
+  "expectedTier": "fixture-tested"
+}

@@ -1,0 +1,25 @@
+{
+  "detection": {
+    "url": "https://jobs.lever.example.test/example/LEV-202",
+    "dom": { "frameUrls": [], "markers": ["data-ats=lever", "lever-posting"] }
+  },
+  "applicationUrl": "https://jobs.lever.example.test/example/LEV-202/apply",
+  "expected": {
+    "company": "Example Systems",
+    "title": "Synthetic Platform Lead",
+    "requisition": "LEV-202",
+    "canonicalUrl": "https://jobs.lever.example.test/example/LEV-202/apply"
+  },
+  "control": {
+    "kind": "submit",
+    "locator": {
+      "strategy": "css",
+      "value": "button[type=submit].template-btn-submit"
+    },
+    "label": "Submit application",
+    "required": false,
+    "visible": true,
+    "disabled": false
+  },
+  "expectedTier": "fixture-tested"
+}

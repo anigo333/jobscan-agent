@@ -1,0 +1,14 @@
+synthetic: true
+facts:
+  - id: name
+    field: identity.name
+    value: Synthetic Candidate
+  - id: email
+    field: identity.email
+    value: candidate@example.test
+  - id: work
+    field: legal.work_authorized
+    value: true
+  - id: sponsor
+    field: legal.requires_sponsorship
+    value: false

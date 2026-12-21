@@ -1,0 +1,28 @@
+{
+  "detection": {
+    "url": "https://jobs.eightfold.example.test/careers/job/EIG-505",
+    "dom": {
+      "frameUrls": [],
+      "markers": ["data-ats=eightfold", "exact-apply-now"]
+    }
+  },
+  "applicationUrl": "https://jobs.eightfold.example.test/careers/job/EIG-505",
+  "expected": {
+    "company": "Example Streaming",
+    "title": "Synthetic Platform Lead",
+    "requisition": "EIG-505",
+    "canonicalUrl": "https://jobs.eightfold.example.test/careers/job/EIG-505"
+  },
+  "control": {
+    "kind": "select",
+    "locator": { "strategy": "aria", "value": "Demographic response" },
+    "label": "Demographic response",
+    "required": false,
+    "visible": true,
+    "disabled": false,
+    "widget": "react-select",
+    "groupName": "demographic",
+    "groupLabel": "Demographic response"
+  },
+  "expectedTier": "fixture-tested"
+}

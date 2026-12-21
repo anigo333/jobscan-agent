@@ -1,0 +1,28 @@
+{
+  "detection": {
+    "url": "https://jobs.smartrecruiters.example.test/Example/SMA-404",
+    "dom": {
+      "frameUrls": [
+        "https://jobs.smartrecruiters.example.test/Example/SMA-404/apply"
+      ],
+      "markers": ["data-ats=smartrecruiters", "smartrecruiters-application"]
+    }
+  },
+  "applicationUrl": "https://jobs.smartrecruiters.example.test/Example/SMA-404/apply",
+  "expected": {
+    "company": "Example Systems",
+    "title": "Synthetic Platform Lead",
+    "requisition": "SMA-404",
+    "canonicalUrl": "https://jobs.smartrecruiters.example.test/Example/SMA-404/apply"
+  },
+  "control": {
+    "kind": "select",
+    "locator": { "strategy": "aria", "value": "Country" },
+    "label": "Country",
+    "required": true,
+    "visible": true,
+    "disabled": false,
+    "widget": "react-select"
+  },
+  "expectedTier": "fixture-tested"
+}

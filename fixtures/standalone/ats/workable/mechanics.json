@@ -1,0 +1,26 @@
+{
+  "detection": {
+    "url": "https://apply.workable.example.test/example/j/WRK-303",
+    "dom": {
+      "frameUrls": [],
+      "markers": ["data-ats=workable", "workable-application"]
+    }
+  },
+  "applicationUrl": "https://apply.workable.example.test/example/j/WRK-303/apply",
+  "expected": {
+    "company": "Example Systems",
+    "title": "Synthetic Platform Lead",
+    "requisition": "WRK-303",
+    "canonicalUrl": "https://apply.workable.example.test/example/j/WRK-303/apply"
+  },
+  "control": {
+    "kind": "select",
+    "locator": { "strategy": "id", "value": "workable-location" },
+    "label": "Location",
+    "required": true,
+    "visible": true,
+    "disabled": false,
+    "widget": "react-select"
+  },
+  "expectedTier": "fixture-tested"
+}

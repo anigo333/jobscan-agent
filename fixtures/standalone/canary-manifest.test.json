@@ -1,0 +1,11 @@
+{
+  "employer": "Example Test Company",
+  "title": "Synthetic Platform Engineer",
+  "requisition": "SYN-CANARY-1",
+  "canonicalUrl": "https://canary.example.test/jobs/SYN-CANARY-1",
+  "profileVersion": 1,
+  "resumePath": "resume.test.txt",
+  "resumeSha256": "9c28a351cb11ef1da5f0c979c4560487948cc47dbd60a90c4de5f081aaa931bd",
+  "backend": "playwright",
+  "quota": 1
+}
