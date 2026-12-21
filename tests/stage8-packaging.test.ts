@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   mkdir,
   mkdtemp,
@@ -196,6 +197,76 @@ test("canary installer rejects independently authorized target mismatch before i
   assert.match(result.stderr, /authorization|target|digest/i);
   assert.deepEqual(await readdir(temp), []);
   await assert.rejects(() => stat(path.join(root, "home")));
+});
+
+test("canary authorization validates and persists only the manifest bytes whose digest was authorized", async () => {
+  const root = await temporaryHome("jobscan-stage8-canary-snapshot-");
+  const manifest = path.join(root, "manifest.json");
+  const replacement = path.join(root, "replacement.json");
+  const tarball = path.join(root, "package.tgz");
+  const home = path.join(root, "home");
+  const resume = "synthetic resume\n";
+  await writeFile(path.join(root, "resume.test.txt"), resume, { mode: 0o600 });
+  await writeFile(tarball, "invalid package stops after authorization\n", { mode: 0o600 });
+  const now = Date.now();
+  const target = {
+    employer: "Authorized Test Company",
+    title: "Synthetic Platform Engineer",
+    requisition: "SYN-1",
+    canonicalUrl: "https://canary.example.test/jobs/SYN-1",
+    profileVersion: 1,
+    resumePath: "resume.test.txt",
+    resumeSha256: createHash("sha256").update(resume).digest("hex"),
+    backend: "playwright",
+    quota: 1,
+    issuedAtUtc: new Date(now - 60_000).toISOString(),
+    expiresAtUtc: new Date(now + 5 * 60_000).toISOString(),
+  };
+  const authorizedBytes = JSON.stringify(target);
+  await writeFile(manifest, authorizedBytes, { mode: 0o600 });
+  await writeFile(
+    replacement,
+    JSON.stringify({ ...target, employer: "Substituted Test Company" }),
+    { mode: 0o600 },
+  );
+
+  const bin = path.join(root, "bin");
+  await mkdir(bin);
+  await writeFile(
+    path.join(bin, "node"),
+    '#!/bin/sh\nmv -- "$CANARY_REPLACEMENT" "$CANARY_MANIFEST"\nunset CANARY_REPLACEMENT CANARY_MANIFEST\nexec "$REAL_NODE" "$@"\n',
+    { mode: 0o700 },
+  );
+  const result = spawnSync(
+    "bash",
+    [
+      "scripts/package-canary.sh",
+      "--tarball",
+      tarball,
+      "--home",
+      home,
+      "--manifest",
+      manifest,
+      "--authorize-exact-target",
+      createHash("sha256").update(authorizedBytes).digest("hex"),
+    ],
+    {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        PATH: `${bin}:${process.env.PATH ?? ""}`,
+        REAL_NODE: process.execPath,
+        CANARY_REPLACEMENT: replacement,
+        CANARY_MANIFEST: manifest,
+      },
+    },
+  );
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /npm|package|tarball|archive/i);
+  const persisted = JSON.parse(
+    await readFile(path.join(home, "authorized-target.json"), "utf8"),
+  );
+  assert.equal(persisted.employer, target.employer);
 });
 
 test("canary installer rejects every exact-target field mutation through the independent authorization digest", async () => {

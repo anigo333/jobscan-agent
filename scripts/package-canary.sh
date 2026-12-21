@@ -28,15 +28,23 @@ manifest=$(realpath "$manifest")
 [[ -f "$manifest" ]] || { echo "exact target manifest is invalid" >&2; exit 66; }
 [[ ! -e "$home" ]] || { echo "JOBSCAN_HOME must be fresh and absent" >&2; exit 66; }
 home=$(realpath -m "$home")
-actual_manifest_digest=$(sha256sum "$manifest" | cut -d' ' -f1)
+manifest_dir=$(dirname "$manifest")
+snapshot_dir=$(mktemp -d "${TMPDIR:-/tmp}/jobscan-canary-manifest.XXXXXX")
+prefix=""
+cleanup() { rm -rf "$snapshot_dir"; [[ -z "$prefix" ]] || rm -rf "$prefix"; }
+trap cleanup EXIT INT TERM
+manifest_snapshot="$snapshot_dir/manifest.json"
+(umask 077; cat -- "$manifest" > "$manifest_snapshot")
+actual_manifest_digest=$(sha256sum "$manifest_snapshot" | cut -d' ' -f1)
 [[ "$actual_manifest_digest" == "$authorized_digest" ]] || { echo "exact-target authorization digest mismatch" >&2; exit 67; }
 
-validation=$(node - "$manifest" <<'NODE'
+validation=$(node - "$manifest_snapshot" "$manifest_dir" <<'NODE'
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const manifestPath = process.argv[2];
-const value = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+const manifestSnapshot = process.argv[2];
+const manifestDirectory = process.argv[3];
+const value = JSON.parse(fs.readFileSync(manifestSnapshot, 'utf8'));
 for (const key of ['employer','title','requisition','canonicalUrl','profileVersion','resumePath','resumeSha256','backend','quota','issuedAtUtc','expiresAtUtc']) {
   if (value[key] === undefined || value[key] === '') throw new Error(`manifest ${key} is required`);
 }
@@ -58,8 +66,8 @@ if (!Number.isInteger(value.profileVersion) || value.profileVersion < 1) throw n
 const url = new URL(value.canonicalUrl);
 if (url.protocol !== 'https:' && url.protocol !== 'http:') throw new Error('manifest canonicalUrl must be http(s)');
 if (!['playwright','camofox'].includes(value.backend)) throw new Error('manifest backend must be playwright or camofox');
-const resume = path.resolve(path.dirname(manifestPath), value.resumePath);
-const relative = path.relative(path.dirname(manifestPath), resume);
+const resume = path.resolve(manifestDirectory, value.resumePath);
+const relative = path.relative(manifestDirectory, resume);
 if (relative.startsWith('..') || path.isAbsolute(relative)) throw new Error('resume must remain under manifest directory');
 const actual = crypto.createHash('sha256').update(fs.readFileSync(resume)).digest('hex');
 if (actual !== value.resumeSha256) throw new Error('resume SHA-256 mismatch');
@@ -68,8 +76,6 @@ NODE
 ) || { echo "canary manifest validation failed" >&2; exit 67; }
 
 prefix=$(mktemp -d "${TMPDIR:-/tmp}/jobscan-canary-prefix.XXXXXX")
-cleanup() { rm -rf "$prefix"; }
-trap cleanup EXIT INT TERM
 mkdir -m 700 "$home"
 printf '%s\n' "$validation" > "$home/authorized-target.json"
 chmod 600 "$home/authorized-target.json"

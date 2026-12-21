@@ -58,6 +58,12 @@ const probes = [
     'true # mutation bypasses exact-target authorization digest',
   ],
   [
+    "canary-manifest-reread",
+    "scripts/package-canary.sh",
+    'validation=$(node - "$manifest_snapshot" "$manifest_dir" <<\'NODE\'',
+    'validation=$(node - "$manifest" "$manifest_dir" <<\'NODE\'',
+  ],
+  [
     "receipt-validation",
     "src/release/standalone-fixture-smoke.ts",
     "greenhouse: { receiptValidated: true, receiptHash },",
