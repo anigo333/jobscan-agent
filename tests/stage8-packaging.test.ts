@@ -7,6 +7,7 @@ import {
   readFile,
   readdir,
   stat,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -267,6 +268,57 @@ test("canary authorization validates and persists only the manifest bytes whose 
     await readFile(path.join(home, "authorized-target.json"), "utf8"),
   );
   assert.equal(persisted.employer, target.employer);
+});
+
+test("canary authorization rejects a resume symlink that escapes the manifest directory", async () => {
+  const root = await temporaryHome("jobscan-stage8-canary-resume-link-");
+  const manifestDirectory = path.join(root, "target");
+  const outsideResume = path.join(root, "outside-resume.test.txt");
+  const tarball = path.join(root, "package.tgz");
+  const manifest = path.join(manifestDirectory, "manifest.json");
+  const home = path.join(root, "home");
+  const resumeBytes = "synthetic outside resume\n";
+  await mkdir(manifestDirectory);
+  await writeFile(outsideResume, resumeBytes, { mode: 0o600 });
+  await symlink(outsideResume, path.join(manifestDirectory, "resume.test.txt"));
+  await writeFile(tarball, "invalid package must never be installed\n", {
+    mode: 0o600,
+  });
+  const now = Date.now();
+  const manifestBytes = JSON.stringify({
+    employer: "Example Test Company",
+    title: "Synthetic Platform Engineer",
+    requisition: "SYN-1",
+    canonicalUrl: "https://canary.example.test/jobs/SYN-1",
+    profileVersion: 1,
+    resumePath: "resume.test.txt",
+    resumeSha256: createHash("sha256").update(resumeBytes).digest("hex"),
+    backend: "playwright",
+    quota: 1,
+    issuedAtUtc: new Date(now - 60_000).toISOString(),
+    expiresAtUtc: new Date(now + 5 * 60_000).toISOString(),
+  });
+  await writeFile(manifest, manifestBytes, { mode: 0o600 });
+
+  const result = spawnSync(
+    "bash",
+    [
+      "scripts/package-canary.sh",
+      "--tarball",
+      tarball,
+      "--home",
+      home,
+      "--manifest",
+      manifest,
+      "--authorize-exact-target",
+      createHash("sha256").update(manifestBytes).digest("hex"),
+    ],
+    { encoding: "utf8" },
+  );
+
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /resume.*manifest directory/i);
+  await assert.rejects(() => stat(home));
 });
 
 test("canary installer rejects every exact-target field mutation through the independent authorization digest", async () => {

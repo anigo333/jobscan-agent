@@ -66,8 +66,10 @@ if (!Number.isInteger(value.profileVersion) || value.profileVersion < 1) throw n
 const url = new URL(value.canonicalUrl);
 if (url.protocol !== 'https:' && url.protocol !== 'http:') throw new Error('manifest canonicalUrl must be http(s)');
 if (!['playwright','camofox'].includes(value.backend)) throw new Error('manifest backend must be playwright or camofox');
-const resume = path.resolve(manifestDirectory, value.resumePath);
-const relative = path.relative(manifestDirectory, resume);
+const canonicalManifestDirectory = fs.realpathSync(manifestDirectory);
+const requestedResume = path.resolve(canonicalManifestDirectory, value.resumePath);
+const resume = fs.realpathSync(requestedResume);
+const relative = path.relative(canonicalManifestDirectory, resume);
 if (relative.startsWith('..') || path.isAbsolute(relative)) throw new Error('resume must remain under manifest directory');
 const actual = crypto.createHash('sha256').update(fs.readFileSync(resume)).digest('hex');
 if (actual !== value.resumeSha256) throw new Error('resume SHA-256 mismatch');
