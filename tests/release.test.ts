@@ -18,7 +18,6 @@ test("standalone release ships a non-root Compose control plane without Hermes",
     /playwright install --with-deps chromium\s*\\?\s*\n\s*&& chown -R jobscan:jobscan \/ms-playwright/,
     "the preinstalled browser cache must remain writable by the non-root first-run setup",
   );
-  assert.match(dockerfile, /libgtk-3-0/);
   assert.match(dockerfile, /browser install camofox/);
   assert.match(dockerfile, /FROM runtime AS release/);
   const packSmoke = await readFile("scripts/pack-smoke.sh", "utf8");
@@ -33,6 +32,15 @@ test("standalone release ships a non-root Compose control plane without Hermes",
   assert.match(readme, /not production-ready/i);
   assert.doesNotMatch(architecture, /→ Hermes runner|Hermes is launched/i);
   assert.match(architecture, /built-in agent\/browser runtime/i);
+});
+
+test("managed Camoufox image declares its GTK launch dependency", async () => {
+  const dockerfile = await readFile("Dockerfile", "utf8");
+  assert.match(
+    dockerfile,
+    /apt-get install[\s\S]*libgtk-3-0[\s\S]*browser install camofox/,
+    "the image must install GTK before provisioning probes the managed Camoufox runtime",
+  );
 });
 
 test(
