@@ -46,6 +46,7 @@
     "validate": "npm run typecheck && npm run lint && npm test && npm run build",
     "pack:smoke": "bash scripts/pack-smoke.sh",
     "privacy:scan": "bash scripts/privacy-scan.sh",
+    "security:mutations": "node scripts/stage9-mutation-probes.mjs",
     "compose:smoke": "bash scripts/compose-smoke.sh"
   },
   "engines": {

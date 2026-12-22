@@ -2,31 +2,27 @@
 set -euo pipefail
 root=$(pwd)
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"; rm -f "$root"/*.tgz' EXIT
+tarball=
+trap 'rm -rf "$tmp"; [[ -z "$tarball" ]] || rm -f "$root/$tarball"' EXIT
 
-patterns='(/home/[[:alnum:]_.-]+/|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{20,}|BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY)'
-markers=${JOBSCAN_PERSONAL_MARKERS:-}
-scan_text() {
-  local label=$1 file=$2
-  if grep -EIn "$patterns" "$file"; then
-    echo "privacy scan failed in $label" >&2
-    return 1
-  fi
-  if [ -n "$markers" ] && grep -Fin -f <(printf '%s' "$markers" | tr ',' '\n') "$file"; then
-    echo "personal marker scan failed in $label" >&2
-    return 1
-  fi
-}
-
-history="$tmp/history.txt"
-while read -r commit; do
-  git grep -Ih -e . "$commit" -- ':!package-lock.json' || true
-done < <(git rev-list --all) >"$history"
-scan_text "full Git history" "$history"
-
+node scripts/privacy-scan.mjs --surface working-release-inputs "$root"
+node scripts/privacy-scan.mjs --git-history
 tarball=$(npm pack --silent)
-mkdir "$tmp/package"
-tar -xzf "$tarball" -C "$tmp/package"
-find "$tmp/package" -type f -print0 | sort -z | xargs -0 grep -Ih -e . >"$tmp/tarball.txt" || true
-scan_text "npm tarball" "$tmp/tarball.txt"
-echo "privacy scan passed: $(git rev-list --count --all) commits and $tarball"
+node scripts/privacy-scan.mjs --archive npm-tarball "$root/$tarball"
+
+for surface in fixtures generated-logs logs; do
+  [[ ! -e "$root/$surface" ]] || node scripts/privacy-scan.mjs --surface "$surface" "$root/$surface"
+done
+
+if [[ -n "${JOBSCAN_IMAGE_ARCHIVE:-}" ]]; then
+  node scripts/privacy-scan.mjs --image-archive "$JOBSCAN_IMAGE_ARCHIVE"
+elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+  image=jobscan-privacy-scan:local
+  docker build --quiet --tag "$image" . >/dev/null
+  docker save --output "$tmp/image.tar" "$image"
+  node scripts/privacy-scan.mjs --image-archive "$tmp/image.tar"
+else
+  echo "privacy scan blocked: Docker unavailable and JOBSCAN_IMAGE_ARCHIVE not provided" >&2
+  exit 2
+fi
+echo "privacy scan passed: source, history, npm tarball, fixtures/logs, image archive"
