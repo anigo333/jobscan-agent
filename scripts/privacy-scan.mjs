@@ -1,7 +1,11 @@
 /* global console, process */
 import { execFileSync, spawnSync } from "node:child_process";
+import { Buffer } from "node:buffer";
 import {
+  closeSync,
   mkdtempSync,
+  openSync,
+  readSync,
   readFileSync,
   readdirSync,
   rmSync,
@@ -71,6 +75,17 @@ const narrowlyAllowed = (label, name, kind, match) =>
       ["cookie", "token", "captcha", "employer-receipt"].includes(kind)));
 
 let findings = 0;
+function isLikelyBinary(file) {
+  const descriptor = openSync(file, "r");
+  try {
+    const sample = Buffer.alloc(8192);
+    const bytesRead = readSync(descriptor, sample, 0, sample.length, 0);
+    return sample.subarray(0, bytesRead).includes(0);
+  } finally {
+    closeSync(descriptor);
+  }
+}
+
 function scanBytes(label, name, bytes) {
   if (bytes.length > textLimit || bytes.includes(0)) return;
   if (name.replaceAll("\\", "/").endsWith("scripts/privacy-scan.mjs")) return;
@@ -116,7 +131,11 @@ function walk(label, target, base = target) {
     }
     return;
   }
-  if (info.isFile())
+  if (info.isFile() && info.size > textLimit && !isLikelyBinary(target))
+    throw new Error(
+      `refusing to pass unscanned over-limit file [${label}] ${path.relative(base, target) || path.basename(target)}`,
+    );
+  if (info.isFile() && info.size <= textLimit)
     scanBytes(
       label,
       path.relative(base, target) || path.basename(target),
@@ -140,6 +159,15 @@ function scanArchive(label, archive) {
       throw new Error("archive contains an unsafe path");
     execFileSync("tar", ["-xf", archive, "-C", temporary], { stdio: "ignore" });
     walk(label, temporary);
+    if (label === "image-archive") {
+      for (const name of listed.filter((entry) =>
+        /(?:^|\/)layer\.tar$/.test(entry),
+      )) {
+        const layer = path.join(temporary, name);
+        if (statSync(layer, { throwIfNoEntry: false })?.isFile())
+          scanArchive(label, layer);
+      }
+    }
   } finally {
     rmSync(temporary, { recursive: true, force: true });
   }

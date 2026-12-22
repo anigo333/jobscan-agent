@@ -82,14 +82,34 @@ test("synthetic allowlist is fixture-scoped and cannot mask the same nonfixture 
   assert.notEqual(scan(["--surface", "logs", logs]).status, 0);
 });
 
+test("privacy scanner fails closed for an over-limit text artifact", async () => {
+  const directory = await mkdtemp(
+    path.join(tmpdir(), "jobscan-stage9-oversize-text-"),
+  );
+  const value = ["oversize", "private.invalid"].join("@");
+  await writeFile(
+    path.join(directory, "oversize.log"),
+    `${"x".repeat(20 * 1024 * 1024)}${value}`,
+  );
+  const result = scan(["--surface", "oversize-text", directory]);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /privacy scan (?:failed|input failure).*oversize/i);
+  assert.equal(result.stderr.includes(value), false);
+});
+
 test("privacy scanner inspects an auditable OCI or Docker image archive input", async () => {
   const directory = await mkdtemp(path.join(tmpdir(), "jobscan-stage9-image-"));
   const layer = path.join(directory, "layer");
   await mkdir(layer);
   const value = ["layer", "private.invalid"].join("@");
   await writeFile(path.join(layer, "generated.log"), value);
+  const layerArchive = path.join(directory, "layer.tar");
+  const layerPacked = spawnSync("tar", ["-cf", layerArchive, "-C", layer, "."], {
+    encoding: "utf8",
+  });
+  assert.equal(layerPacked.status, 0, layerPacked.stderr);
   const archive = path.join(directory, "image.tar");
-  const packed = spawnSync("tar", ["-cf", archive, "-C", layer, "."], {
+  const packed = spawnSync("tar", ["-cf", archive, "-C", directory, "layer.tar"], {
     encoding: "utf8",
   });
   assert.equal(packed.status, 0, packed.stderr);

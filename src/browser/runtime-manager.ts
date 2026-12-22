@@ -56,12 +56,25 @@ async function probePython(command: string) {
 
 async function run(command: string, args: string[]) {
   await new Promise<void>((resolve, reject) => {
-    const child = spawn(command, args, { shell: false, stdio: "ignore" });
+    const child = spawn(command, args, {
+      shell: false,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let diagnostic = "";
+    const capture = (chunk: Buffer | string) => {
+      diagnostic = `${diagnostic}${chunk.toString()}`.slice(-4096);
+    };
+    child.stdout.on("data", capture);
+    child.stderr.on("data", capture);
     child.once("error", reject);
     child.once("exit", (code) =>
       code === 0
         ? resolve()
-        : reject(new Error("managed Camoufox installation command failed")),
+        : reject(
+            new Error(
+              `managed Camoufox installation command failed (exit ${code ?? "unknown"})${diagnostic.trim() ? `: ${diagnostic.trim()}` : ""}`,
+            ),
+          ),
     );
   });
 }

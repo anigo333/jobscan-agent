@@ -86,6 +86,35 @@ test("managed Camoufox runtime cleans interrupted staging and never publishes a 
   });
 });
 
+test("managed Camoufox provisioning reports bounded subprocess diagnostics", async () => {
+  const home = await mkdtemp(path.join(tmpdir(), "jobscan-runtime-diagnostic-"));
+  const source = path.join(home, "synthetic-worker.py");
+  const python = path.join(home, "synthetic-python");
+  await writeFile(source, "print('synthetic')\n");
+  await writeFile(
+    python,
+    "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then exit 0; fi\nprintf 'synthetic install detail: disk exhausted\\n' >&2\nexit 23\n",
+    { mode: 0o700 },
+  );
+
+  await assert.rejects(
+    () =>
+      installCamofoxRuntime(home, {
+        version: "0.5.11",
+        sourceWorker: source,
+        python,
+        provision: true,
+      }),
+    (error: Error) => {
+      assert.match(error.message, /managed Camoufox installation command failed/i);
+      assert.match(error.message, /exit 23/i);
+      assert.match(error.message, /synthetic install detail: disk exhausted/i);
+      return true;
+    },
+  );
+  assert.equal(await missing(path.join(home, "runtime", "camofox")), true);
+});
+
 test("managed Camoufox provisioning verifies the installed worker can open a page", async (context) => {
   if (process.env.JOBSCAN_TEST_LIVE_CAMOUFOX !== "1") {
     context.skip(

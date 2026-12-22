@@ -5,12 +5,13 @@ RUN npm ci
 COPY src ./src
 RUN npm run build && npm prune --omit=dev
 
-FROM node:22-bookworm-slim
+FROM node:22-bookworm-slim AS runtime
 ENV NODE_ENV=production HOME=/opt/jobscan-runtime JOBSCAN_HOME=/data PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 RUN groupadd --system --gid 10001 jobscan && useradd --system --uid 10001 --gid jobscan --home /data jobscan \
   && apt-get update \
   && apt-get install -y --no-install-recommends \
        python3 python3-venv ca-certificates \
+       libgtk-3-0 \
        fonts-liberation fonts-noto-color-emoji fonts-noto-core \
   && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
@@ -23,9 +24,11 @@ COPY --chown=jobscan:jobscan deploy/container-entrypoint.sh /usr/local/bin/jobsc
 RUN chmod 0555 /usr/local/bin/jobscan-entrypoint \
   && mkdir /data /ms-playwright /opt/jobscan-runtime \
   && chown jobscan:jobscan /data /ms-playwright /opt/jobscan-runtime \
-  && npx playwright install --with-deps chromium
+  && npx playwright install --with-deps chromium \
+  && chown -R jobscan:jobscan /ms-playwright
 USER jobscan
 RUN node /app/dist/cli.js --home /opt/jobscan-runtime browser install camofox
+FROM runtime AS release
 EXPOSE 3210
 ENTRYPOINT ["jobscan-entrypoint"]
 CMD ["start", "--host", "0.0.0.0", "--port", "3210", "--allow-public-bind"]

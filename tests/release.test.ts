@@ -13,7 +13,14 @@ test("standalone release ships a non-root Compose control plane without Hermes",
   assert.match(compose, /PLAYWRIGHT_BROWSERS_PATH: \/ms-playwright/);
   assert.match(dockerfile, /USER jobscan/);
   assert.match(dockerfile, /playwright install --with-deps chromium/);
+  assert.match(
+    dockerfile,
+    /playwright install --with-deps chromium\s*\\?\s*\n\s*&& chown -R jobscan:jobscan \/ms-playwright/,
+    "the preinstalled browser cache must remain writable by the non-root first-run setup",
+  );
+  assert.match(dockerfile, /libgtk-3-0/);
   assert.match(dockerfile, /browser install camofox/);
+  assert.match(dockerfile, /FROM runtime AS release/);
   const packSmoke = await readFile("scripts/pack-smoke.sh", "utf8");
   const composeSmoke = await readFile("scripts/compose-smoke.sh", "utf8");
   assert.match(packSmoke, /browser install playwright/);
