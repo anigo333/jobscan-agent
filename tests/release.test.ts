@@ -11,6 +11,11 @@ test("standalone release ships a non-root Compose control plane without Hermes",
   assert.match(compose, /application.*enabled.*false/is);
   assert.match(compose, /healthcheck:/);
   assert.match(compose, /PLAYWRIGHT_BROWSERS_PATH: \/ms-playwright/);
+  assert.match(
+    compose,
+    /seccomp:deploy\/playwright-seccomp\.json/,
+    "Compose must permit Chromium to create its sandbox user namespace",
+  );
   assert.match(dockerfile, /USER jobscan/);
   assert.match(dockerfile, /playwright install --with-deps chromium/);
   assert.match(
@@ -32,6 +37,27 @@ test("standalone release ships a non-root Compose control plane without Hermes",
   assert.match(readme, /not production-ready/i);
   assert.doesNotMatch(architecture, /→ Hermes runner|Hermes is launched/i);
   assert.match(architecture, /built-in agent\/browser runtime/i);
+});
+
+test("Compose sandbox profile permits Chromium namespaces without broadening the runtime", async () => {
+  const profile = JSON.parse(
+    await readFile("deploy/playwright-seccomp.json", "utf8"),
+  ) as {
+    defaultAction: string;
+    syscalls: Array<{ action: string; names: string[] }>;
+  };
+  assert.equal(profile.defaultAction, "SCMP_ACT_ERRNO");
+  const namespaceRule = profile.syscalls.find(
+    ({ action, names }) =>
+      action === "SCMP_ACT_ALLOW" &&
+      ["clone", "setns", "unshare", "chroot"].every((name) =>
+        names.includes(name),
+      ),
+  );
+  assert.ok(
+    namespaceRule,
+    "Chromium user-namespace and sandbox chroot syscalls must be explicitly allowed",
+  );
 });
 
 test("managed Camoufox image declares its GTK launch dependency", async () => {

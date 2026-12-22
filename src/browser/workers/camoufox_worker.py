@@ -231,7 +231,7 @@ def main() -> int:
                 emit(request_id, True, result={"name": request["name"], "bytesBase64": base64.b64encode(data).decode("ascii")})
             elif op == "read_upload":
                 locator = request["locator"]
-                value = stable_locator(page, locator).evaluate("async el => { const f=el.files&&el.files[0]; if(!f)return null; const d=await crypto.subtle.digest('SHA-256',await f.arrayBuffer()); return {name:f.name,size:f.size,sha256:Array.from(new Uint8Array(d),b=>b.toString(16).padStart(2,'0')).join('')}; }")
+                value = stable_locator(page, locator).evaluate("async el => { const f=el.files&&el.files[0]; if(!f)return null; const d=await crypto.subtle.digest('SHA-256',await f.arrayBuffer()); return {name:f.name,size:f.size,sha256:Array.from({length:d.byteLength},(_,i)=>new DataView(d).getUint8(i).toString(16).padStart(2,'0')).join('')}; }")
                 emit(request_id, True, result={"file": value})
             elif op == "challenge_state":
                 visible = page.locator('iframe[src*="captcha"], [class*="captcha" i], [id*="captcha" i]').count() > 0

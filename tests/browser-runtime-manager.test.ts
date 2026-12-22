@@ -217,29 +217,35 @@ test("managed Camoufox provisioning verifies the installed worker can open a pag
     assert.equal(await first.read("#region"), "wa");
     assert.equal(await first.read("#consent"), "true");
     assert.equal(await first.read('input[name="mode"]'), "true");
+    const expectedUpload = {
+      name: "synthetic-resume.txt",
+      size: 16,
+      sha256:
+        "6a5c5b7838b3f7a7bf24b7e9ca49141f10ee68b2e14c9ee43eba3fdecf7173cc",
+    };
     assert.deepEqual(
       await first.readUploadedFile({ strategy: "test-id", value: "resume-test" }),
-      { name: "synthetic-resume.txt", size: 16 },
+      expectedUpload,
     );
     assert.deepEqual(
       await first.readUploadedFile({ strategy: "id", value: "resume" }),
-      { name: "synthetic-resume.txt", size: 16 },
+      expectedUpload,
     );
     assert.deepEqual(
       await first.readUploadedFile({ strategy: "name", value: "resume" }),
-      { name: "synthetic-resume.txt", size: 16 },
+      expectedUpload,
     );
     assert.deepEqual(
       await first.readUploadedFile({ strategy: "aria", value: "Resume" }),
-      { name: "synthetic-resume.txt", size: 16 },
+      expectedUpload,
     );
     assert.deepEqual(
       await first.readUploadedFile({ strategy: "role", value: "button:Resume" }),
-      { name: "synthetic-resume.txt", size: 16 },
+      expectedUpload,
     );
     assert.deepEqual(
       await first.readUploadedFile({ strategy: "css", value: "#resume" }),
-      { name: "synthetic-resume.txt", size: 16 },
+      expectedUpload,
     );
     const controls = await first.discoverControls();
     assert.ok(
