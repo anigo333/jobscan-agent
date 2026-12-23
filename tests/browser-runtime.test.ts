@@ -18,7 +18,6 @@ import {
   CamofoxBackend,
   PlaywrightBackend,
   diagnoseBrowserBackends,
-  selectBrowserBackend,
 } from "../src/browser/backends.js";
 import type { AttemptContext } from "../src/agent/runtime.js";
 
@@ -613,41 +612,6 @@ test("backend diagnostics and nested probe failures expose only stable redacted 
   const serialized = JSON.stringify(diagnostics);
   for (const privateValue of privateValues)
     assert.equal(serialized.includes(privateValue), false, privateValue);
-});
-
-test("Camofox is preferred and Playwright is selected only as a ready fallback", async () => {
-  const unavailableCamofox = new CamofoxBackend({
-    diagnostic: async () => ({ ready: false, detail: "fixture unavailable" }),
-    openTransport: async () => new FixtureTransport(),
-  });
-  const readyPlaywright = new PlaywrightBackend({
-    diagnostic: async () => ({ ready: true, detail: "fixture ready" }),
-    launch: async () => new FixtureTransport(),
-    headless: true,
-  });
-  assert.equal(
-    (await selectBrowserBackend(unavailableCamofox, readyPlaywright)).name,
-    "playwright",
-  );
-
-  const readyCamofox = new CamofoxBackend({
-    diagnostic: async () => ({ ready: true, detail: "fixture ready" }),
-    openTransport: async () => new FixtureTransport(),
-  });
-  assert.equal(
-    (await selectBrowserBackend(readyCamofox, readyPlaywright)).name,
-    "camofox",
-  );
-
-  const unavailablePlaywright = new PlaywrightBackend({
-    diagnostic: async () => ({ ready: false, detail: "fixture unavailable" }),
-    launch: async () => new FixtureTransport(),
-    headless: true,
-  });
-  await assert.rejects(
-    () => selectBrowserBackend(unavailableCamofox, unavailablePlaywright),
-    /no browser backend is ready.*camofox.*playwright/i,
-  );
 });
 
 test("backends reject a reused transport that could leak attempt state", async () => {

@@ -32,6 +32,7 @@ test("init creates private neutral configuration and resume scaffold", async () 
     0o600,
   );
   assert.equal((await loadConfig(root)).version, 2);
+  assert.equal((await loadConfig(root)).browser.backend, "camofox");
   assert.match(
     await readFile(path.join(root, "candidate.yaml"), "utf8"),
     /candidate@example\.com/,

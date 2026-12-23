@@ -25,6 +25,32 @@ const run = (root: string, ...args: string[]) =>
     { cwd: process.cwd(), encoding: "utf8" },
   );
 
+async function syntheticCamofoxPython(root: string) {
+  const python = path.join(root, "synthetic-camofox-python");
+  await writeFile(
+    python,
+    `#!/bin/sh
+if [ "$1" = "--version" ]; then exit 0; fi
+if [ "$1" = "-m" ] && [ "$2" = "venv" ]; then
+  mkdir -p "$3/bin"
+  cp "$0" "$3/bin/python"
+  exit 0
+fi
+if [ "$1" = "-m" ]; then exit 0; fi
+if [ "$1" = "-c" ]; then printf '0.5.11\\n'; exit 0; fi
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\\([^"]*\\)".*/\\1/p')
+  case "$line" in
+    *'"op":"open"'*) printf '{"id":"%s","ok":true,"result":{"available":true}}\\n' "$id" ;;
+    *'"op":"close"'*) printf '{"id":"%s","ok":true,"result":{}}\\n' "$id"; exit 0 ;;
+  esac
+done
+`,
+    { mode: 0o700 },
+  );
+  return python;
+}
+
 test("public root and application help is useful and does not initialize a home", async () => {
   for (const invocation of [
     { args: ["--help"], expected: /usage:.*jobscan/is },
@@ -42,9 +68,16 @@ test("public root and application help is useful and does not initialize a home"
   }
 });
 
-test("setup creates a standalone v2 config with applications and Hermes disabled", async () => {
+test("setup provisions the configured Camofox default with applications and Hermes disabled", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "jobscan-setup-"));
-  const result = run(root, "setup", "--non-interactive");
+  const python = await syntheticCamofoxPython(root);
+  const result = run(
+    root,
+    "setup",
+    "--non-interactive",
+    "--python",
+    python,
+  );
   assert.equal(result.status, 0, result.stderr);
   const config = YAML.parse(
     await readFile(path.join(root, "config.yaml"), "utf8"),
@@ -53,11 +86,29 @@ test("setup creates a standalone v2 config with applications and Hermes disabled
   assert.equal(config.application.enabled, false);
   assert.equal(config.integrations.hermes.enabled, false);
   assert.ok(config.ai);
-  assert.ok(config.browser);
+  assert.equal(config.browser.backend, "camofox");
+  assert.equal((await stat(path.join(root, "runtime", "camofox"))).isDirectory(), true);
+  assert.match(result.stdout, /"available": true/);
+  assert.doesNotMatch(result.stdout, /"backend": "playwright"/);
+});
+
+test("setup provisions Playwright only when explicitly selected", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "jobscan-setup-playwright-"));
+  const result = run(
+    root,
+    "setup",
+    "--non-interactive",
+    "--backend",
+    "playwright",
+  );
+  assert.equal(result.status, 0, result.stderr);
+  const config = YAML.parse(
+    await readFile(path.join(root, "config.yaml"), "utf8"),
+  );
+  assert.equal(config.browser.backend, "playwright");
   await assert.rejects(() => stat(path.join(root, "runtime", "camofox")));
   assert.match(result.stdout, /"backend": "playwright"/);
   assert.match(result.stdout, /"installed": true/);
-  assert.match(result.stdout, /optional Camoufox.*--with-camofox/i);
 });
 
 test("browser doctor independently reports Playwright and Camoufox", async () => {
@@ -137,7 +188,7 @@ test("CLI init, doctor and status work on a fresh home", async () => {
 
 test("start exposes a non-interactive runtime seam without spawning Hermes", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "jobscan-start-"));
-  assert.equal(run(root, "setup", "--non-interactive").status, 0);
+  assert.equal(run(root, "setup", "--non-interactive", "--backend", "playwright").status, 0);
   const result = run(root, "start", "--check");
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /"service": "jobscan"/);
@@ -182,7 +233,7 @@ test("backup captures committed rows while WAL connection remains open", async (
 
 test("full backup verifies hashes and restores durable identity into a fresh home", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "jobscan-full-backup-"));
-  assert.equal(run(root, "setup", "--non-interactive").status, 0);
+  assert.equal(run(root, "setup", "--non-interactive", "--backend", "playwright").status, 0);
   const db = new Store(path.join(root, "jobscan.db"));
   db.upsertJob({
     id: "fixture:release:1",
@@ -219,7 +270,7 @@ test("full backup verifies hashes and restores durable identity into a fresh hom
 
 test("backup create verify restore commands operate on a full home", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "jobscan-backup-cli-"));
-  assert.equal(run(root, "setup", "--non-interactive").status, 0);
+  assert.equal(run(root, "setup", "--non-interactive", "--backend", "playwright").status, 0);
   const archive = path.join(root, "backups", "release");
   const created = run(root, "backup", "create", archive);
   assert.equal(created.status, 0, created.stderr);
@@ -390,7 +441,7 @@ test("profile migrate-v0.1 uses setup paths and requires a non-placeholder resum
   const root = await mkdtemp(
     path.join(tmpdir(), "jobscan-profile-migrate-cli-"),
   );
-  assert.equal(run(root, "setup", "--non-interactive").status, 0);
+  assert.equal(run(root, "setup", "--non-interactive", "--backend", "playwright").status, 0);
   await writeFile(
     path.join(root, "candidate.yaml"),
     YAML.stringify({
@@ -437,7 +488,7 @@ test("profile migrate-v0.1 uses setup paths and requires a non-placeholder resum
 
 test("profile CLI exposes lifecycle, staging decisions, mutation, and readiness", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "jobscan-profile-cli-"));
-  assert.equal(run(root, "setup", "--non-interactive").status, 0);
+  assert.equal(run(root, "setup", "--non-interactive", "--backend", "playwright").status, 0);
   const created = run(
     root,
     "profile",
@@ -580,7 +631,7 @@ test("profile CLI exposes lifecycle, staging decisions, mutation, and readiness"
 
 test("profile readiness reports current authority, staged evidence, isolation, lifecycle, and application enablement", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "jobscan-readiness-cli-"));
-  assert.equal(run(root, "setup", "--non-interactive").status, 0);
+  assert.equal(run(root, "setup", "--non-interactive", "--backend", "playwright").status, 0);
   assert.equal(
     run(root, "profile", "create", "platform", "--target", "Platform Director")
       .status,

@@ -110,7 +110,7 @@ export type Candidate = z.infer<typeof candidateSchema>;
 const neutralConfig = {
   version: 2,
   ai: { provider: "unconfigured", model: "" },
-  browser: { backend: "unconfigured", headless: true },
+  browser: { backend: "camofox", headless: true },
   maxApplicationsPerDay: 5,
   sources: [],
   criteria: {
@@ -153,11 +153,21 @@ const neutralCandidate = {
   locations: { countries: ["US"], remote: true, relocation: false },
   approvedAnswers: {},
 };
-export async function initHome(root: string) {
+export async function initHome(
+  root: string,
+  options: Readonly<{ browserBackend?: "camofox" | "playwright" }> = {},
+) {
   await mkdir(root, { recursive: true, mode: 0o700 });
   await chmod(root, 0o700);
+  const initialConfig = {
+    ...neutralConfig,
+    browser: {
+      ...neutralConfig.browser,
+      backend: options.browserBackend ?? neutralConfig.browser.backend,
+    },
+  };
   const files: Array<[string, string]> = [
-    ["config.yaml", YAML.stringify(neutralConfig)],
+    ["config.yaml", YAML.stringify(initialConfig)],
     ["candidate.yaml", YAML.stringify(neutralCandidate)],
     [
       "resume.md",

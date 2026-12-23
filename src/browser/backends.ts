@@ -145,16 +145,3 @@ export async function diagnoseBrowserBackends(
   );
   return Object.fromEntries(diagnostics);
 }
-
-export async function selectBrowserBackend(
-  camofox: CamofoxBackend,
-  playwright: PlaywrightBackend,
-): Promise<BrowserBackend> {
-  const camofoxDiagnostic = await camofox.diagnose();
-  if (camofoxDiagnostic.ready) return camofox;
-  const playwrightDiagnostic = await playwright.diagnose();
-  if (playwrightDiagnostic.ready) return playwright;
-  throw new Error(
-    `No browser backend is ready: camofox (${camofoxDiagnostic.detail}); playwright (${playwrightDiagnostic.detail})`,
-  );
-}

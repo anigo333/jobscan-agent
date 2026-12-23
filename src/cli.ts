@@ -43,13 +43,16 @@ import {
 const ROOT_HELP = `Usage: jobscan <command> [options]
 
 Commands:
-  init | setup              Initialize a standalone Jobscan home
+  init | setup              Initialize a standalone Jobscan home (Camofox default)
   scan | run                Scan configured sources
   apply                     Inspect or execute the application queue
   canary submit             Run one private digest-bound exact-target canary
   applications              List, show, retry, or reconcile applications
   profile | resume          Manage candidate authority and resume artifacts
   browser | doctor | start  Diagnose or run local services
+
+Setup options:
+  --backend camofox|playwright  Provision Camofox (default) or explicitly opt into Playwright
 
 Run jobscan <command> --help for command details.`;
 const APPLY_HELP = `Usage: jobscan apply [--profile <slug>] [--dry-run]
@@ -146,22 +149,21 @@ async function main() {
   );
   const [command, ...rest] = filtered;
   if (command === "init" || command === "setup") {
-    await initHome(home);
+    const requestedBackend = option(rest, "--backend", "camofox");
+    if (requestedBackend !== "camofox" && requestedBackend !== "playwright")
+      throw new Error("setup backend must be camofox or playwright");
+    await initHome(home, { browserBackend: requestedBackend });
     const db = new Store(path.join(home, "jobscan.db"));
     db.close();
     console.log(
       `Jobscan ${command === "setup" ? "setup complete" : "initialized"} at ${home}`,
     );
     if (command === "setup") {
-      output(await installPlaywrightChromium());
-      if (rest.includes("--with-camofox"))
+      if (requestedBackend === "camofox")
         output(
           await provisionCamofox(home, option(rest, "--python", "python3")!),
         );
-      else
-        console.log(
-          "Optional Camoufox runtime was not installed; rerun setup --with-camofox to provision it.",
-        );
+      else output(await installPlaywrightChromium());
     }
     return;
   }

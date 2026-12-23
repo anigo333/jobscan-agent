@@ -30,15 +30,16 @@ unset HERMES_HOME HERMES_PROFILE HERMES_SESSION_ID HERMES_KANBAN_TASK HERMES_KAN
 export JOBSCAN_HOME="$home"
 mkdir -m 700 "$home"
 
-# setup invokes the installed package's browser install playwright path.
-node "$cli" setup --non-interactive > "$tmp/setup.out"
-# Doctor must run and honestly report unconfigured model/backend on a fresh install.
+# Keep the package smoke bounded to its existing Playwright fixture path; the CLI
+# integration suite exercises the managed Camofox default install.
+node "$cli" setup --non-interactive --backend playwright > "$tmp/setup.out"
+# Doctor must run and honestly report the unconfigured model on a fresh install.
 if node "$cli" doctor > "$tmp/doctor.json" 2>&1; then
   echo "fresh doctor unexpectedly reported fully ready" >&2
   exit 1
 fi
 grep 'model provider is not configured' "$tmp/doctor.json" >/dev/null
-grep 'browser backend is not configured' "$tmp/doctor.json" >/dev/null
+grep 'no diagnostic adapter is available for playwright' "$tmp/doctor.json" >/dev/null
 
 node "$cli" profile create synthetic --target "Synthetic Platform Engineer" >/dev/null
 import_id=$(node "$cli" profile import synthetic "$fixtures/profile-import.test.yaml" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).id))')

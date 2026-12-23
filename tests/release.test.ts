@@ -27,7 +27,7 @@ test("standalone release ships a non-root Compose control plane without Hermes",
   assert.match(dockerfile, /FROM runtime AS release/);
   const packSmoke = await readFile("scripts/pack-smoke.sh", "utf8");
   const composeSmoke = await readFile("scripts/compose-smoke.sh", "utf8");
-  assert.match(packSmoke, /browser install playwright/);
+  assert.match(packSmoke, /--backend playwright/);
   assert.match(packSmoke, /py_compile.*camoufox_worker\.py/);
   assert.match(composeSmoke, /browser doctor/);
   assert.doesNotMatch(dockerfile, /--no-sandbox/);

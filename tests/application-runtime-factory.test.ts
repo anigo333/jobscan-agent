@@ -58,9 +58,20 @@ test("configured browser factory constructs and selects only the explicitly allo
 });
 
 test("configured browser factory rejects unavailable, unsupported, ambiguous, and unready configurations", async () => {
+  let playwrightFactoryCalls = 0;
+  let playwrightLaunches = 0;
   const factories = {
     camofox: () => backend("camofox", false),
-    playwright: () => backend("playwright", true),
+    playwright: () => {
+      playwrightFactoryCalls += 1;
+      return {
+        ...backend("playwright", true),
+        async open() {
+          playwrightLaunches += 1;
+          throw new Error("synthetic Playwright launch must not be reached");
+        },
+      };
+    },
   };
 
   await assert.rejects(
@@ -72,6 +83,8 @@ test("configured browser factory rejects unavailable, unsupported, ambiguous, an
       ),
     /camofox backend is not ready.*diagnostic_redacted/i,
   );
+  assert.equal(playwrightFactoryCalls, 0);
+  assert.equal(playwrightLaunches, 0);
   for (const configured of ["unconfigured", "remote", "camofox,playwright"])
     await assert.rejects(
       () =>
