@@ -23,6 +23,21 @@ function normalizedPath(url: URL) {
   return url.pathname.replace(/\/$/, "");
 }
 
+function providerJobId(url: URL) {
+  return (
+    url.searchParams.get("job_id") ??
+    url.pathname.match(/\/jobs\/([^/?#]+)/)?.[1]
+  );
+}
+
+function confirmationText(signals: readonly string[]) {
+  return signals.find((signal) =>
+    /(?:thank you for applying|application (?:was )?submitted|application received)/i.test(
+      signal,
+    ),
+  );
+}
+
 export const greenhouseAdapter: AtsAdapter = {
   id: "greenhouse",
   readiness: {
@@ -104,17 +119,26 @@ export const greenhouseAdapter: AtsAdapter = {
       return { status: "mismatch", reason: "requisition identity mismatch" };
 
     let finalUrl: URL;
-    let canonicalUrl: URL;
+    let providerUrl: URL;
     try {
       finalUrl = new URL(observation.finalUrl);
-      canonicalUrl = new URL(expected.canonicalUrl);
+      providerUrl = new URL(expected.providerUrl ?? expected.canonicalUrl);
     } catch {
       return { status: "mismatch", reason: "canonical URL is invalid" };
     }
     if (!greenhouseHost(finalUrl.toString()))
       return { status: "mismatch", reason: "final origin is not Greenhouse" };
-    if (normalizedPath(finalUrl) !== normalizedPath(canonicalUrl))
+    if (normalizedPath(finalUrl) !== normalizedPath(providerUrl))
       return { status: "mismatch", reason: "canonical job path mismatch" };
+    const expectedProviderJobId =
+      expected.providerJobId ?? providerJobId(providerUrl);
+    if (
+      !expectedProviderJobId ||
+      providerJobId(finalUrl) !== expectedProviderJobId ||
+      (observation.providerJobId !== undefined &&
+        observation.providerJobId !== expectedProviderJobId)
+    )
+      return { status: "mismatch", reason: "provider job ID mismatch" };
     return {
       status: "verified",
       identity: expected,
@@ -165,13 +189,31 @@ export const greenhouseAdapter: AtsAdapter = {
   },
   async classifySubmission(observation) {
     if (!observation.submitClicked) return { kind: "not-submitted" };
+    if (
+      observation.submitActionObserved &&
+      !observation.formPresent &&
+      !observation.submitControlPresent &&
+      confirmationText(observation.textSignals)
+    )
+      return { kind: "receipt-candidate" };
     return {
       kind: "uncertain",
       reason: "authoritative receipt not yet validated",
     };
   },
-  async observeReceipt() {
-    return undefined;
+  async observeReceipt(observation) {
+    const confirmation = confirmationText(observation.textSignals);
+    if (
+      !confirmation ||
+      observation.formPresent ||
+      observation.submitControlPresent
+    )
+      return undefined;
+    return {
+      surface: "page",
+      confirmationText: confirmation,
+      receiptUrl: observation.url,
+    };
   },
   async reconcile() {
     return {

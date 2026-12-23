@@ -36,12 +36,17 @@ import {
   parseApplicationLimit,
   type StandaloneRuntimeOverrides,
 } from "./application/runtime-factory.js";
+import {
+  loadExactCanaryAuthorization,
+  submitExactCanary,
+} from "./application/canary.js";
 const ROOT_HELP = `Usage: jobscan <command> [options]
 
 Commands:
   init | setup              Initialize a standalone Jobscan home
   scan | run                Scan configured sources
   apply                     Inspect or execute the application queue
+  canary submit             Run one private digest-bound exact-target canary
   applications              List, show, retry, or reconcile applications
   profile | resume          Manage candidate authority and resume artifacts
   browser | doctor | start  Diagnose or run local services
@@ -63,7 +68,8 @@ function helpText(args: readonly string[]) {
     (value, index) => value !== "--home" && args[index - 1] !== "--home",
   );
   if (filtered[0] === "--help" || filtered[0] === "-h") return ROOT_HELP;
-  if (!filtered.includes("--help") && !filtered.includes("-h")) return undefined;
+  if (!filtered.includes("--help") && !filtered.includes("-h"))
+    return undefined;
   if (filtered[0] === "apply") return APPLY_HELP;
   if (filtered[0] === "applications") return APPLICATIONS_HELP;
   return ROOT_HELP;
@@ -222,6 +228,38 @@ async function main() {
       process.once("SIGINT", shutdown);
       process.once("SIGTERM", shutdown);
     });
+    return;
+  }
+  if (command === "canary") {
+    const [action] = rest;
+    if (action !== "submit")
+      throw new Error(
+        "Usage: jobscan canary submit --authorization-file <path> --authorize-exact-target <sha256>",
+      );
+    const authorizationFile = option(rest, "--authorization-file");
+    const authorizedDigest = option(rest, "--authorize-exact-target");
+    if (!authorizationFile || !authorizedDigest)
+      throw new Error(
+        "exact canary authorization file and digest are required",
+      );
+    const loaded = await loadExactCanaryAuthorization(
+      path.resolve(authorizationFile),
+      authorizedDigest,
+    );
+    const config = await loadConfig(home, { migrate: false });
+    const canaryStore = new Store(path.join(home, "jobscan.db"));
+    try {
+      output(
+        await submitExactCanary({
+          home,
+          config,
+          store: canaryStore,
+          loaded,
+        }),
+      );
+    } finally {
+      canaryStore.close();
+    }
     return;
   }
   if (command === "backup") {

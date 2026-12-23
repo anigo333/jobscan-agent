@@ -31,7 +31,10 @@ const uploadedFileSchema = z
   .object({
     name: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._ -]{0,254}$/),
     size: z.number().int().nonnegative(),
-    sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+    sha256: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .optional(),
   })
   .strict();
 
@@ -80,6 +83,10 @@ export const pageObservationSchema = z
     url: z.url().max(2048),
     title: z.string().max(512),
     redactedText: z.string().max(20_000),
+    confirmationSignals: z
+      .array(z.string().min(1).max(2000))
+      .max(20)
+      .optional(),
     formPresent: z.boolean(),
     submitControlPresent: z.boolean(),
     validationErrors: z.array(z.string().max(1000)).max(100),
@@ -99,6 +106,7 @@ export const pageObservationSchema = z
         company: z.string().min(1).max(512).nullable(),
         title: z.string().min(1).max(512).nullable(),
         requisition: z.string().min(1).max(256).nullable(),
+        providerJobId: z.string().min(1).max(256).nullable().optional(),
         active: z.boolean(),
         surfaceKind: z.enum(["direct", "embedded", "branded-wrapper"]),
       })

@@ -45,7 +45,7 @@ const crypto = require('node:crypto');
 const manifestSnapshot = process.argv[2];
 const manifestDirectory = process.argv[3];
 const value = JSON.parse(fs.readFileSync(manifestSnapshot, 'utf8'));
-for (const key of ['employer','title','requisition','canonicalUrl','profileVersion','resumePath','resumeSha256','backend','quota','issuedAtUtc','expiresAtUtc']) {
+for (const key of ['schemaVersion','authorized','adapterId','active','eligibility','employer','title','requisition','wrapperCanonicalUrl','providerUrl','providerJobId','profileId','profileSlug','profileVersion','resumePath','resumeSha256','backend','quota','issuedAtUtc','expiresAtUtc']) {
   if (value[key] === undefined || value[key] === '') throw new Error(`manifest ${key} is required`);
 }
 const now = Date.now();
@@ -61,10 +61,15 @@ if (!Number.isFinite(issued) || !Number.isFinite(expires) ||
 if (issued > now) throw new Error('manifest authorization is future-issued');
 if (expires <= now) throw new Error('manifest authorization is expired');
 if (expires <= issued || expires - issued > maximumLifetimeMs || now - issued > maximumLifetimeMs) throw new Error('manifest authorization is stale or exceeds the 15-minute maximum lifetime');
+if (value.schemaVersion !== 1 || value.authorized !== true || value.adapterId !== 'greenhouse' || value.active !== true || value.eligibility !== 'eligible') throw new Error('manifest exact canary authority is invalid');
 if (value.quota !== 1) throw new Error('manifest quota must equal 1');
 if (!Number.isInteger(value.profileVersion) || value.profileVersion < 1) throw new Error('manifest profileVersion must be positive');
-const url = new URL(value.canonicalUrl);
-if (url.protocol !== 'https:' && url.protocol !== 'http:') throw new Error('manifest canonicalUrl must be http(s)');
+const url = new URL(value.wrapperCanonicalUrl);
+if (url.protocol !== 'https:') throw new Error('manifest wrapperCanonicalUrl must be https');
+const providerUrl = new URL(value.providerUrl);
+if (providerUrl.protocol !== 'https:' || !providerUrl.hostname.endsWith('greenhouse.io')) throw new Error('manifest providerUrl must be Greenhouse https');
+const providerJobId = providerUrl.searchParams.get('job_id') || providerUrl.pathname.match(/\/jobs\/([^/?#]+)/)?.[1];
+if (providerJobId !== value.providerJobId) throw new Error('manifest provider job ID mismatch');
 if (!['playwright','camofox'].includes(value.backend)) throw new Error('manifest backend must be playwright or camofox');
 const canonicalManifestDirectory = fs.realpathSync(manifestDirectory);
 const requestedResume = path.resolve(canonicalManifestDirectory, value.resumePath);
@@ -89,9 +94,8 @@ node "$installed/dist/cli.js" --home "$home" init >/dev/null
 node "$installed/dist/cli.js" --home "$home" start --check > "$home/control-plane-check.json"
 chmod 600 "$home/control-plane-check.json"
 
-# Stage 8 installs and validates an exact isolated target. Actual submission remains
-# impossible unless a future canary-specific product command consumes the private
-# authorization record; the general application path stays disabled by default.
-printf '%s\n' '{"authorized":true,"submitted":false,"reason":"no canary submission command is shipped"}' > "$home/canary-result.json"
+(umask 077; node "$installed/dist/cli.js" --home "$home" canary submit \
+  --authorization-file "$home/authorized-target.json" \
+  --authorize-exact-target "$(sha256sum "$home/authorized-target.json" | cut -d' ' -f1)" > "$home/canary-result.json")
 chmod 600 "$home/canary-result.json"
-echo "canary package installed and exact target authorized; no submission performed"
+echo "canary package installed and exact target command completed"

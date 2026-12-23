@@ -219,8 +219,11 @@ export async function createPlaywrightTransport(
       const input = locatorFor(page, selector);
       const controls = await input.getAttribute("aria-controls");
       if (!controls) throw new Error("listbox control has no aria-controls");
-      const options = page.locator(attributeSelector("id", controls)).getByRole("option", { name: label, exact: true });
-      if (await options.count() !== 1) throw new Error("listbox option is missing or ambiguous");
+      const options = page
+        .locator(attributeSelector("id", controls))
+        .getByRole("option", { name: label, exact: true });
+      if ((await options.count()) !== 1)
+        throw new Error("listbox option is missing or ambiguous");
       await options.click();
     },
     async check(selector, checked) {
@@ -308,7 +311,8 @@ export async function createPlaywrightTransport(
               const id = element.id;
               const name = element.getAttribute("name");
               const aria = element.getAttribute("aria-label");
-              const placeholder = element.getAttribute("placeholder") ?? undefined;
+              const placeholder =
+                element.getAttribute("placeholder") ?? undefined;
               const associated = id
                 ? document.querySelector(`label[for=${JSON.stringify(id)}]`)
                 : undefined;
@@ -319,27 +323,32 @@ export async function createPlaywrightTransport(
                 placeholder ||
                 element.textContent?.trim() ||
                 null;
-              const label = aria ?? associated?.textContent?.trim() ?? fallbackLabel;
+              const label =
+                aria ?? associated?.textContent?.trim() ?? fallbackLabel;
               const fieldset = element.closest("fieldset");
-              const groupLabel = fieldset?.querySelector("legend")?.textContent?.trim();
+              const groupLabel = fieldset
+                ?.querySelector("legend")
+                ?.textContent?.trim();
               return {
                 kind,
                 locator:
-                  name && (type === "radio" || type === "checkbox") && input.value
+                  name &&
+                  (type === "radio" || type === "checkbox") &&
+                  input.value
                     ? {
                         strategy: "css",
                         value: `[name=${JSON.stringify(name)}][value=${JSON.stringify(input.value)}]`,
                       }
                     : id
                       ? { strategy: "id", value: id }
-                  : name
-                    ? { strategy: "name", value: name }
-                    : aria
-                      ? { strategy: "aria", value: aria }
-                      : {
-                          strategy: "css",
-                          value: `${element.tagName.toLowerCase()}:nth-of-type(${index + 1})`,
-                        },
+                      : name
+                        ? { strategy: "name", value: name }
+                        : aria
+                          ? { strategy: "aria", value: aria }
+                          : {
+                              strategy: "css",
+                              value: `${element.tagName.toLowerCase()}:nth-of-type(${index + 1})`,
+                            },
                 label,
                 required: Boolean(input.required),
                 visible: Boolean(element.getClientRects().length),
@@ -350,7 +359,9 @@ export async function createPlaywrightTransport(
                   : {}),
                 ...(groupLabel ? { groupLabel } : {}),
                 ...(placeholder ? { placeholder } : {}),
-                ...(element.closest('[data-widget="react-select"],.react-select')
+                ...(element.closest(
+                  '[data-widget="react-select"],.react-select',
+                )
                   ? { widget: "react-select" }
                   : { widget: "native" }),
                 ...(type === "radio" || type === "checkbox"
@@ -364,14 +375,23 @@ export async function createPlaywrightTransport(
                         selected: option.selected,
                       })),
                     }
-                  : element.closest('[data-widget="react-select"],.react-select') && input.getAttribute("aria-controls")
+                  : element.closest(
+                        '[data-widget="react-select"],.react-select',
+                      ) && input.getAttribute("aria-controls")
                     ? {
-                        options: [...(document.getElementById(input.getAttribute("aria-controls")!)?.querySelectorAll('[role="option"]') ?? [])]
+                        options: [
+                          ...(document
+                            .getElementById(
+                              input.getAttribute("aria-controls")!,
+                            )
+                            ?.querySelectorAll('[role="option"]') ?? []),
+                        ]
                           .slice(0, 200)
                           .map((option) => ({
                             id: option.textContent?.trim() || "",
                             label: option.textContent?.trim() || "",
-                            selected: option.getAttribute("aria-selected") === "true",
+                            selected:
+                              option.getAttribute("aria-selected") === "true",
                           }))
                           .filter((option) => option.id),
                       }
@@ -392,29 +412,107 @@ export async function createPlaywrightTransport(
     },
     async observePage(): Promise<PageObservation> {
       active();
-      const validationErrors = await page
-        .locator(':invalid,[role="alert"],[aria-live="assertive"],[data-validation-error]')
-        .evaluateAll((elements) =>
-          elements
-            .map((element) =>
-              (element as HTMLInputElement).validationMessage ||
-              element.textContent?.trim() ||
-              "",
+      const validationErrors: string[] = [];
+      const uploadedFiles: PageObservation["uploadedFiles"] = [];
+      const confirmationSignals: string[] = [];
+      let formPresent = false;
+      let submitControlPresent = false;
+      let target: PageObservation["target"];
+      for (const frame of page.frames()) {
+        validationErrors.push(
+          ...(await frame
+            .locator(
+              ':invalid,[role="alert"],[aria-live="assertive"],[data-validation-error]',
             )
-            .filter(Boolean),
+            .evaluateAll((elements) =>
+              elements
+                .map(
+                  (element) =>
+                    (element as HTMLInputElement).validationMessage ||
+                    element.textContent?.trim() ||
+                    "",
+                )
+                .filter(Boolean),
+            )),
         );
-      const uploadedFiles = await page
-        .locator('input[type="file"]')
-        .evaluateAll((elements) =>
-          elements.flatMap((element) => {
-            const input = element as HTMLInputElement;
-            return [...(input.files ?? [])].map((file) => ({
-              locatorId: input.id ? `id:${input.id}` : `name:${input.name}`,
-              name: file.name,
-              size: file.size,
-            }));
-          }),
+        uploadedFiles.push(
+          ...(await frame
+            .locator('input[type="file"]')
+            .evaluateAll((elements) =>
+              elements.flatMap((element) => {
+                const input = element as HTMLInputElement;
+                return [...(input.files ?? [])].map((file) => ({
+                  locatorId: input.id ? `id:${input.id}` : `name:${input.name}`,
+                  name: file.name,
+                  size: file.size,
+                }));
+              }),
+            )),
         );
+        formPresent ||= (await frame.locator("form").count()) > 0;
+        submitControlPresent ||=
+          (await frame
+            .locator('button[type="submit"],input[type="submit"]')
+            .count()) > 0;
+        const observed = await frame.evaluate(() => {
+          const text = document.body?.innerText.slice(0, 20_000) ?? "";
+          const requisition =
+            document.querySelector<HTMLElement>("[data-requisition-id]")
+              ?.dataset.requisitionId ??
+            document
+              .querySelector("[data-requisition],.requisition-id")
+              ?.textContent?.trim() ??
+            null;
+          const company =
+            document.querySelector<HTMLMetaElement>(
+              'meta[property="og:site_name"]',
+            )?.content ||
+            document
+              .querySelector("[data-company],.company-name")
+              ?.textContent?.trim() ||
+            null;
+          const title =
+            document.querySelector<HTMLMetaElement>('meta[property="og:title"]')
+              ?.content ||
+            document
+              .querySelector("h1,[data-job-title]")
+              ?.textContent?.trim() ||
+            null;
+          const url = new URL(location.href);
+          const providerJobId =
+            url.searchParams.get("job_id") ??
+            url.pathname.match(/\/jobs\/([^/?#]+)/)?.[1] ??
+            null;
+          const confirmation = text.match(
+            /(?:thank you for applying|application (?:was )?submitted|application received)[^\n]*/i,
+          )?.[0];
+          return {
+            confirmation,
+            target:
+              company && title && requisition
+                ? {
+                    company,
+                    title,
+                    requisition,
+                    providerJobId,
+                    active: !/closed|archived|no longer available/i.test(text),
+                  }
+                : undefined,
+          };
+        });
+        if (observed.confirmation)
+          confirmationSignals.push(observed.confirmation.slice(0, 2000));
+        if (observed.target && !target)
+          target = {
+            ...observed.target,
+            surfaceKind:
+              frame === page.mainFrame()
+                ? "direct"
+                : page.url() === frame.url()
+                  ? "embedded"
+                  : "branded-wrapper",
+          };
+      }
       const frameUrls = page
         .frames()
         .map((frame) => frame.url())
@@ -436,46 +534,13 @@ export async function createPlaywrightTransport(
           markers.push("dom:greenhouse");
         return markers;
       });
-      const target = await page.evaluate(() => {
-        const requisition =
-          document.querySelector<HTMLElement>("[data-requisition-id]")?.dataset
-            .requisitionId ??
-          document
-            .querySelector("[data-requisition],.requisition-id")
-            ?.textContent?.trim() ??
-          null;
-        const company =
-          document.querySelector<HTMLMetaElement>('meta[property="og:site_name"]')
-            ?.content ||
-          document
-            .querySelector("[data-company],.company-name")
-            ?.textContent?.trim() ||
-          null;
-        const title =
-          document.querySelector<HTMLMetaElement>('meta[property="og:title"]')
-            ?.content ||
-          document.querySelector("h1,[data-job-title]")?.textContent?.trim() ||
-          null;
-        if (!company || !title || !requisition) return undefined;
-        return {
-          company,
-          title,
-          requisition,
-          active: !/closed|archived|no longer available/i.test(
-            document.body?.innerText.slice(0, 20_000) ?? "",
-          ),
-          surfaceKind: "direct" as const,
-        };
-      });
       return {
         url: sanitizeDiagnosticUrl(page.url()),
         title: await page.title(),
         redactedText: "[REDACTED]",
-        formPresent: (await page.locator("form").count()) > 0,
-        submitControlPresent:
-          (await page
-            .locator('button[type="submit"],input[type="submit"]')
-            .count()) > 0,
+        confirmationSignals,
+        formPresent,
+        submitControlPresent,
         validationErrors,
         network: [...network],
         screenshots: [...screenshots],
@@ -502,11 +567,16 @@ export async function createPlaywrightTransport(
       return locatorFromStable(page, locator).evaluate(async (element) => {
         const selected = (element as HTMLInputElement).files?.[0];
         if (!selected) return null;
-        const digest = await crypto.subtle.digest("SHA-256", await selected.arrayBuffer());
+        const digest = await crypto.subtle.digest(
+          "SHA-256",
+          await selected.arrayBuffer(),
+        );
         return {
           name: selected.name,
           size: selected.size,
-          sha256: Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join(""),
+          sha256: Array.from(new Uint8Array(digest), (byte) =>
+            byte.toString(16).padStart(2, "0"),
+          ).join(""),
         };
       });
     },

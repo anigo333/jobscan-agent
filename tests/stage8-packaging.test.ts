@@ -162,10 +162,19 @@ test("canary installer rejects independently authorized target mismatch before i
   await writeFile(
     manifest,
     JSON.stringify({
+      schemaVersion: 1,
+      authorized: true,
+      adapterId: "greenhouse",
+      active: true,
+      eligibility: "eligible",
       employer: "Example Test Company",
       title: "Synthetic Platform Engineer",
       requisition: "SYN-1",
-      canonicalUrl: "https://canary.example.test/jobs/SYN-1",
+      wrapperCanonicalUrl: "https://canary.example.test/jobs/SYN-1",
+      providerUrl: "https://boards.greenhouse.io/example/jobs/SYN-1",
+      providerJobId: "SYN-1",
+      profileId: "synthetic-profile-id",
+      profileSlug: "synthetic",
       profileVersion: 1,
       resumePath: "resume.test.txt",
       resumeSha256: "0".repeat(64),
@@ -208,13 +217,24 @@ test("canary authorization validates and persists only the manifest bytes whose 
   const home = path.join(root, "home");
   const resume = "synthetic resume\n";
   await writeFile(path.join(root, "resume.test.txt"), resume, { mode: 0o600 });
-  await writeFile(tarball, "invalid package stops after authorization\n", { mode: 0o600 });
+  await writeFile(tarball, "invalid package stops after authorization\n", {
+    mode: 0o600,
+  });
   const now = Date.now();
   const target = {
+    schemaVersion: 1,
+    authorized: true,
+    adapterId: "greenhouse",
+    active: true,
+    eligibility: "eligible",
     employer: "Authorized Test Company",
     title: "Synthetic Platform Engineer",
     requisition: "SYN-1",
-    canonicalUrl: "https://canary.example.test/jobs/SYN-1",
+    wrapperCanonicalUrl: "https://canary.example.test/jobs/SYN-1",
+    providerUrl: "https://boards.greenhouse.io/example/jobs/SYN-1",
+    providerJobId: "SYN-1",
+    profileId: "synthetic-profile-id",
+    profileSlug: "synthetic",
     profileVersion: 1,
     resumePath: "resume.test.txt",
     resumeSha256: createHash("sha256").update(resume).digest("hex"),
@@ -286,10 +306,19 @@ test("canary authorization rejects a resume symlink that escapes the manifest di
   });
   const now = Date.now();
   const manifestBytes = JSON.stringify({
+    schemaVersion: 1,
+    authorized: true,
+    adapterId: "greenhouse",
+    active: true,
+    eligibility: "eligible",
     employer: "Example Test Company",
     title: "Synthetic Platform Engineer",
     requisition: "SYN-1",
-    canonicalUrl: "https://canary.example.test/jobs/SYN-1",
+    wrapperCanonicalUrl: "https://canary.example.test/jobs/SYN-1",
+    providerUrl: "https://boards.greenhouse.io/example/jobs/SYN-1",
+    providerJobId: "SYN-1",
+    profileId: "synthetic-profile-id",
+    profileSlug: "synthetic",
     profileVersion: 1,
     resumePath: "resume.test.txt",
     resumeSha256: createHash("sha256").update(resumeBytes).digest("hex"),
@@ -327,10 +356,19 @@ test("canary installer rejects every exact-target field mutation through the ind
     mode: 0o600,
   });
   const base = {
+    schemaVersion: 1,
+    authorized: true,
+    adapterId: "greenhouse",
+    active: true,
+    eligibility: "eligible",
     employer: "Example Test Company",
     title: "Synthetic Platform Engineer",
     requisition: "SYN-1",
-    canonicalUrl: "https://canary.example.test/jobs/SYN-1",
+    wrapperCanonicalUrl: "https://canary.example.test/jobs/SYN-1",
+    providerUrl: "https://boards.greenhouse.io/example/jobs/SYN-1",
+    providerJobId: "SYN-1",
+    profileId: "synthetic-profile-id",
+    profileSlug: "synthetic",
     profileVersion: 1,
     resumePath: "resume.test.txt",
     resumeSha256:
@@ -351,7 +389,11 @@ test("canary installer rejects every exact-target field mutation through the ind
     ["employer", "Other Test Company"],
     ["title", "Other Synthetic Role"],
     ["requisition", "SYN-2"],
-    ["canonicalUrl", "https://canary.example.test/jobs/SYN-2"],
+    ["wrapperCanonicalUrl", "https://canary.example.test/jobs/SYN-2"],
+    ["providerUrl", "https://boards.greenhouse.io/example/jobs/SYN-2"],
+    ["providerJobId", "SYN-2"],
+    ["profileId", "other-synthetic-profile-id"],
+    ["profileSlug", "other-synthetic"],
     ["profileVersion", 2],
     ["backend", "camofox"],
     ["quota", 2],
@@ -383,41 +425,163 @@ test("canary authorization rejects missing, malformed, future, expired, and stal
   const root = await temporaryHome("jobscan-stage8-canary-time-");
   const tarball = path.join(root, "package.tgz");
   const manifest = path.join(root, "manifest.json");
-  await writeFile(path.join(root, "resume.test.txt"), "synthetic resume\n", { mode: 0o600 });
-  await writeFile(tarball, "invalid package proves only validation reaches install\n", { mode: 0o600 });
+  await writeFile(path.join(root, "resume.test.txt"), "synthetic resume\n", {
+    mode: 0o600,
+  });
+  await writeFile(
+    tarball,
+    "invalid package proves only validation reaches install\n",
+    { mode: 0o600 },
+  );
   const now = Date.now();
   const base = {
-    employer: "Example Test Company", title: "Synthetic Platform Engineer", requisition: "SYN-1",
-    canonicalUrl: "https://canary.example.test/jobs/SYN-1", profileVersion: 1,
-    resumePath: "resume.test.txt", resumeSha256: "a64f7221d13d924fe589fd070e57a8c8df806d5ddb1e788170d5aed275a6a754",
-    backend: "playwright", quota: 1,
+    schemaVersion: 1,
+    authorized: true,
+    adapterId: "greenhouse",
+    active: true,
+    eligibility: "eligible",
+    employer: "Example Test Company",
+    title: "Synthetic Platform Engineer",
+    requisition: "SYN-1",
+    wrapperCanonicalUrl: "https://canary.example.test/jobs/SYN-1",
+    providerUrl: "https://boards.greenhouse.io/example/jobs/SYN-1",
+    providerJobId: "SYN-1",
+    profileId: "synthetic-profile-id",
+    profileSlug: "synthetic",
+    profileVersion: 1,
+    resumePath: "resume.test.txt",
+    resumeSha256:
+      "a64f7221d13d924fe589fd070e57a8c8df806d5ddb1e788170d5aed275a6a754",
+    backend: "playwright",
+    quota: 1,
   };
   const cases: ReadonlyArray<readonly [string, unknown, RegExp]> = [
     ["missing", base, /issuedAtUtc.*required|time bound/i],
-    ["malformed", { ...base, issuedAtUtc: "today", expiresAtUtc: "later" }, /timestamp|time bound/i],
-    ["impossible-calendar", { ...base, issuedAtUtc: "2026-02-30T00:00:00.000Z", expiresAtUtc: "2026-02-30T00:05:00.000Z" }, /canonical ISO-8601 UTC/i],
-    ["space-separated", { ...base, issuedAtUtc: new Date(now - 60_000).toISOString().replace("T", " "), expiresAtUtc: new Date(now + 5 * 60_000).toISOString().replace("T", " ") }, /canonical ISO-8601 UTC/i],
-    ["missing-milliseconds", { ...base, issuedAtUtc: new Date(now - 60_000).toISOString().replace(/\.\d{3}Z$/, "Z"), expiresAtUtc: new Date(now + 5 * 60_000).toISOString().replace(/\.\d{3}Z$/, "Z") }, /canonical ISO-8601 UTC/i],
-    ["future", { ...base, issuedAtUtc: new Date(now + 60_000).toISOString(), expiresAtUtc: new Date(now + 120_000).toISOString() }, /future/i],
-    ["expired", { ...base, issuedAtUtc: new Date(now - 120_000).toISOString(), expiresAtUtc: new Date(now - 60_000).toISOString() }, /expired/i],
-    ["stale", { ...base, issuedAtUtc: new Date(now - 16 * 60_000).toISOString(), expiresAtUtc: new Date(now + 60_000).toISOString() }, /stale|lifetime/i],
+    [
+      "malformed",
+      { ...base, issuedAtUtc: "today", expiresAtUtc: "later" },
+      /timestamp|time bound/i,
+    ],
+    [
+      "impossible-calendar",
+      {
+        ...base,
+        issuedAtUtc: "2026-02-30T00:00:00.000Z",
+        expiresAtUtc: "2026-02-30T00:05:00.000Z",
+      },
+      /canonical ISO-8601 UTC/i,
+    ],
+    [
+      "space-separated",
+      {
+        ...base,
+        issuedAtUtc: new Date(now - 60_000).toISOString().replace("T", " "),
+        expiresAtUtc: new Date(now + 5 * 60_000)
+          .toISOString()
+          .replace("T", " "),
+      },
+      /canonical ISO-8601 UTC/i,
+    ],
+    [
+      "missing-milliseconds",
+      {
+        ...base,
+        issuedAtUtc: new Date(now - 60_000)
+          .toISOString()
+          .replace(/\.\d{3}Z$/, "Z"),
+        expiresAtUtc: new Date(now + 5 * 60_000)
+          .toISOString()
+          .replace(/\.\d{3}Z$/, "Z"),
+      },
+      /canonical ISO-8601 UTC/i,
+    ],
+    [
+      "future",
+      {
+        ...base,
+        issuedAtUtc: new Date(now + 60_000).toISOString(),
+        expiresAtUtc: new Date(now + 120_000).toISOString(),
+      },
+      /future/i,
+    ],
+    [
+      "expired",
+      {
+        ...base,
+        issuedAtUtc: new Date(now - 120_000).toISOString(),
+        expiresAtUtc: new Date(now - 60_000).toISOString(),
+      },
+      /expired/i,
+    ],
+    [
+      "stale",
+      {
+        ...base,
+        issuedAtUtc: new Date(now - 16 * 60_000).toISOString(),
+        expiresAtUtc: new Date(now + 60_000).toISOString(),
+      },
+      /stale|lifetime/i,
+    ],
   ];
   for (const [name, value, message] of cases) {
     await writeFile(manifest, JSON.stringify(value), { mode: 0o600 });
-    const digest = spawnSync("sha256sum", [manifest], { encoding: "utf8" }).stdout.split(" ")[0]!;
+    const digest = spawnSync("sha256sum", [manifest], {
+      encoding: "utf8",
+    }).stdout.split(" ")[0]!;
     const home = path.join(root, `home-${name}`);
-    const result = spawnSync("bash", ["scripts/package-canary.sh", "--tarball", tarball, "--home", home, "--manifest", manifest, "--authorize-exact-target", digest], { encoding: "utf8" });
+    const result = spawnSync(
+      "bash",
+      [
+        "scripts/package-canary.sh",
+        "--tarball",
+        tarball,
+        "--home",
+        home,
+        "--manifest",
+        manifest,
+        "--authorize-exact-target",
+        digest,
+      ],
+      { encoding: "utf8" },
+    );
     assert.notEqual(result.status, 0, name);
     assert.match(result.stderr, message, name);
     await assert.rejects(() => stat(home), name);
   }
 
-  await writeFile(manifest, JSON.stringify({ ...base, issuedAtUtc: new Date(now - 60_000).toISOString(), expiresAtUtc: new Date(now + 5 * 60_000).toISOString() }), { mode: 0o600 });
-  const digest = spawnSync("sha256sum", [manifest], { encoding: "utf8" }).stdout.split(" ")[0]!;
+  await writeFile(
+    manifest,
+    JSON.stringify({
+      ...base,
+      issuedAtUtc: new Date(now - 60_000).toISOString(),
+      expiresAtUtc: new Date(now + 5 * 60_000).toISOString(),
+    }),
+    { mode: 0o600 },
+  );
+  const digest = spawnSync("sha256sum", [manifest], {
+    encoding: "utf8",
+  }).stdout.split(" ")[0]!;
   const validHome = path.join(root, "home-current");
-  const valid = spawnSync("bash", ["scripts/package-canary.sh", "--tarball", tarball, "--home", validHome, "--manifest", manifest, "--authorize-exact-target", digest], { encoding: "utf8" });
+  const valid = spawnSync(
+    "bash",
+    [
+      "scripts/package-canary.sh",
+      "--tarball",
+      tarball,
+      "--home",
+      validHome,
+      "--manifest",
+      manifest,
+      "--authorize-exact-target",
+      digest,
+    ],
+    { encoding: "utf8" },
+  );
   assert.notEqual(valid.status, 0);
-  assert.doesNotMatch(valid.stderr, /authorization|manifest validation|time bound/i);
+  assert.doesNotMatch(
+    valid.stderr,
+    /authorization|manifest validation|time bound/i,
+  );
   assert.match(valid.stderr, /npm|package|tarball|archive/i);
   assert.equal((await stat(validHome)).isDirectory(), true);
 });

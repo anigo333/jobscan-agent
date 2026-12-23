@@ -66,6 +66,11 @@ import {
   ProductionApplicationWorkflow,
 } from "./engine.js";
 import { ApplicationCoordinator } from "./workflow.js";
+import {
+  exactCanaryAdmission,
+  type ExactCanaryAuthorization,
+  type LoadedExactCanaryAuthorization,
+} from "./canary.js";
 
 export type QueueInspectionResult = Readonly<{
   applicationId: number;
@@ -107,6 +112,10 @@ export type StandaloneRuntimeOverrides = Readonly<{
   adapters?: readonly AtsAdapter[];
   backend?: BrowserBackend;
   executionTimeoutMs?: number;
+}>;
+
+export type ExactCanaryRuntimeCapability = Readonly<{
+  loaded: LoadedExactCanaryAuthorization;
 }>;
 
 export function parseApplicationLimit(raw: string | undefined): number {
@@ -518,6 +527,11 @@ export async function createStandaloneApplicationOperations(
     resumePath: string;
     auditPath: string;
     backend: BrowserBackend;
+    exactTarget?: Readonly<{
+      wrapperCanonicalUrl: string;
+      providerUrl: string;
+      providerJobId: string;
+    }>;
     closeAuthority?: () => void;
   }>,
 ): Promise<ApplicationEngineOperations> {
@@ -604,6 +618,7 @@ export async function createStandaloneApplicationOperations(
     title: context.job.title,
     requisition: context.job.requisition ?? "",
     canonicalUrl: context.job.canonicalUrl,
+    ...(input.exactTarget ?? {}),
   });
   const observeTarget = async () => {
     const page = await browser.observePage();
@@ -656,7 +671,7 @@ export async function createStandaloneApplicationOperations(
     const page = await browser.observePage();
     return {
       url: page.url,
-      textSignals: [page.title],
+      textSignals: [page.title, ...(page.confirmationSignals ?? [])],
       formPresent: page.formPresent,
       submitControlPresent: page.submitControlPresent,
       validationErrors: page.validationErrors,
@@ -1062,6 +1077,7 @@ export async function assembleStandaloneAuthority(
     allowUncertain?: boolean;
     executionTimeoutMs?: number;
     shutdownSignal?: AbortSignal;
+    exactCanary?: ExactCanaryRuntimeCapability;
   }>,
 ): Promise<StandaloneApplicationAuthority> {
   if (!input.config.application.enabled)
@@ -1130,7 +1146,7 @@ export async function assembleStandaloneAuthority(
     if (!adapter) throw new Error(`unsupported ATS adapter: ${job.provider}`);
     if (!input.config.application.allowedAdapters.includes(adapter.id))
       throw new Error(`ATS adapter is not allowlisted: ${adapter.id}`);
-    if (adapter.readiness.tier !== "production-ready")
+    if (adapter.readiness.tier !== "production-ready" && !input.exactCanary)
       throw new Error(
         `${adapter.id} is not production-ready: ${adapter.readiness.missingGates.join(",")}`,
       );
@@ -1161,6 +1177,37 @@ export async function assembleStandaloneAuthority(
     const backend =
       input.backend ??
       (await selectConfiguredBrowserBackend(input.home, input.config));
+    if (input.exactCanary) {
+      const authorization: ExactCanaryAuthorization =
+        input.exactCanary.loaded.authorization;
+      const capability = exactCanaryAdmission(input.exactCanary.loaded);
+      if (
+        profile.profileId !== authorization.profileId ||
+        input.profileSlug !== authorization.profileSlug ||
+        profile.version !== authorization.profileVersion ||
+        path.resolve(paths.pdfPath) !==
+          path.resolve(authorization.resumePath) ||
+        manifest.files["resume.pdf"] !== authorization.resumeSha256 ||
+        backend.name !== authorization.backend ||
+        !capability.permits({
+          manifestDigest: input.exactCanary.loaded.manifestDigest,
+          adapterId: adapter.id,
+          company: job.company,
+          title: job.title,
+          requisition: job.requisition ?? "",
+          wrapperCanonicalUrl: job.canonicalUrl,
+          providerUrl: authorization.providerUrl,
+          providerJobId: authorization.providerJobId,
+          profileId: profile.profileId,
+          profileVersion: profile.version,
+          resumeSha256: manifest.files["resume.pdf"] ?? "",
+          backend: backend.name,
+        })
+      )
+        throw new Error(
+          "exact canary capability does not match runtime authority",
+        );
+    }
     const runtimeProfiles = new ProfileStore(input.home);
     const operations = await createStandaloneApplicationOperations({
       home: input.home,
@@ -1173,6 +1220,14 @@ export async function assembleStandaloneAuthority(
       resumePath: paths.pdfPath,
       auditPath: paths.claimAuditPath,
       backend,
+      exactTarget: input.exactCanary
+        ? {
+            wrapperCanonicalUrl:
+              input.exactCanary.loaded.authorization.wrapperCanonicalUrl,
+            providerUrl: input.exactCanary.loaded.authorization.providerUrl,
+            providerJobId: input.exactCanary.loaded.authorization.providerJobId,
+          }
+        : undefined,
       closeAuthority: () => runtimeProfiles.close(),
     });
     const registry = new AtsAdapterRegistry([adapter]);

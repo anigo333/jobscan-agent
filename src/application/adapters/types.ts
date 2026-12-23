@@ -79,6 +79,9 @@ export type JobIdentity = Readonly<{
   title: string;
   requisition: string;
   canonicalUrl: string;
+  wrapperCanonicalUrl?: string;
+  providerUrl?: string;
+  providerJobId?: string;
 }>;
 
 export type TargetObservation = Readonly<{
@@ -86,6 +89,7 @@ export type TargetObservation = Readonly<{
   company: string | null;
   title: string | null;
   requisition: string | null;
+  providerJobId?: string | null;
   active: boolean;
   formPresent: boolean;
   applyControlPresent: boolean;
