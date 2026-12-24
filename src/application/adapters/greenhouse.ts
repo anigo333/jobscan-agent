@@ -32,7 +32,7 @@ function providerJobId(url: URL) {
 
 function confirmationText(signals: readonly string[]) {
   return signals.find((signal) =>
-    /(?:thank you for applying|application (?:was )?submitted|application received)/i.test(
+    /(?:thank you for applying|thanks for taking the time to apply to|application (?:was )?submitted|application received)/i.test(
       signal,
     ),
   );

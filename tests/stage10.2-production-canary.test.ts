@@ -195,33 +195,45 @@ test("Greenhouse keeps wrapper and provider identities separate for a branded wr
 });
 
 test("Greenhouse receipt candidate requires employer confirmation plus no form and no submit", async () => {
-  const confirmation = {
+  const baseConfirmation = {
     url: "https://job-boards.greenhouse.io/example/jobs/8431398/confirmation",
-    textSignals: [
-      "Thank you for applying to Synthetic Data Systems",
-      "Application submitted",
-    ],
     formPresent: false,
     submitControlPresent: false,
   };
-  assert.equal(
-    (
-      await greenhouseAdapter.classifySubmission({
-        ...confirmation,
-        submitClicked: true,
-        submitActionObserved: true,
-        responseStatus: 200,
-      })
-    ).kind,
-    "receipt-candidate",
-  );
-  assert.ok(await greenhouseAdapter.observeReceipt(confirmation));
+
+  for (const signal of [
+    "Thank you for applying to Synthetic Data Systems",
+    "Application was submitted to Synthetic Data Systems",
+    "Application received by Synthetic Data Systems",
+  ]) {
+    const confirmation = { ...baseConfirmation, textSignals: [signal] };
+    assert.equal(
+      (
+        await greenhouseAdapter.classifySubmission({
+          ...confirmation,
+          submitClicked: true,
+          submitActionObserved: true,
+          responseStatus: 200,
+        })
+      ).kind,
+      "receipt-candidate",
+      signal,
+    );
+    assert.ok(await greenhouseAdapter.observeReceipt(confirmation), signal);
+  }
+
+  const takingTheTimeConfirmation = {
+    ...baseConfirmation,
+    textSignals: [
+      "Thanks for taking the time to apply to Synthetic Example Labs",
+    ],
+  };
   for (const changed of [
     { textSignals: ["Welcome"] },
     { formPresent: true },
     { submitControlPresent: true },
   ]) {
-    const observed = { ...confirmation, ...changed };
+    const observed = { ...takingTheTimeConfirmation, ...changed };
     assert.equal(
       (
         await greenhouseAdapter.classifySubmission({
@@ -235,6 +247,30 @@ test("Greenhouse receipt candidate requires employer confirmation plus no form a
     );
     assert.equal(await greenhouseAdapter.observeReceipt(observed), undefined);
   }
+});
+
+test("Greenhouse recognizes taking-the-time confirmation copy", async () => {
+  const confirmation = {
+    url: "https://job-boards.greenhouse.io/example/jobs/8431398/confirmation",
+    textSignals: [
+      "Thanks for taking the time to apply to Synthetic Example Labs",
+    ],
+    formPresent: false,
+    submitControlPresent: false,
+  };
+
+  assert.equal(
+    (
+      await greenhouseAdapter.classifySubmission({
+        ...confirmation,
+        submitClicked: true,
+        submitActionObserved: true,
+        responseStatus: 200,
+      })
+    ).kind,
+    "receipt-candidate",
+  );
+  assert.ok(await greenhouseAdapter.observeReceipt(confirmation));
 });
 
 test("exact canary preserves policy eligibility instead of manufacturing an eligible evaluation", async () => {
