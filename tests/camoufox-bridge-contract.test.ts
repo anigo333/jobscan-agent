@@ -1,11 +1,5 @@
 import assert from "node:assert/strict";
-import {
-  chmod,
-  copyFile,
-  mkdir,
-  mkdtemp,
-  writeFile,
-} from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import test from "node:test";
@@ -155,17 +149,50 @@ test("Camoufox bridge fails closed on malformed output, process exit, timeout, c
   });
 });
 
-test("packaged Camoufox worker reports unavailable explicitly through the TypeScript bridge", async () => {
+test("packaged Camoufox worker reports unavailable when the ambient Python can import camoufox", async () => {
+  const root = await mkdtemp(
+    path.join(tmpdir(), "jobscan-camofox-unavailable-"),
+  );
+  const packageRoot = path.join(root, "camoufox");
+  await mkdir(packageRoot);
+  await writeFile(path.join(packageRoot, "__init__.py"), "");
+  await writeFile(
+    path.join(packageRoot, "sync_api.py"),
+    `class Camoufox:
+    def __init__(self, **kwargs):
+        raise RuntimeError("ambient camoufox must be isolated")
+`,
+  );
+  const launcher = path.join(root, "worker.py");
+  await writeFile(
+    launcher,
+    `import importlib.abc, runpy, sys
+class BlockCamoufox(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path, target=None):
+        if fullname == "camoufox" or fullname.startswith("camoufox."):
+            raise ModuleNotFoundError("camoufox blocked by unavailable-path fixture")
+        return None
+sys.meta_path.insert(0, BlockCamoufox())
+runpy.run_path(${JSON.stringify(packagedWorker)}, run_name="__main__")
+`,
+  );
+  const priorPythonPath = process.env.PYTHONPATH;
+  process.env.PYTHONPATH = [root, priorPythonPath]
+    .filter(Boolean)
+    .join(path.delimiter);
   let error: unknown;
   try {
     await CamofoxBridgeTransport.open({
       command: "python3",
-      workerPath: packagedWorker,
+      workerPath: launcher,
       attemptId: "synthetic-unavailable",
       timeoutMs: 2_000,
     });
   } catch (caught) {
     error = caught;
+  } finally {
+    if (priorPythonPath === undefined) delete process.env.PYTHONPATH;
+    else process.env.PYTHONPATH = priorPythonPath;
   }
   assert.ok(error instanceof CamofoxBridgeError);
   assert.match(error.message, /camoufox.*unavailable/i);
