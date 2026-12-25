@@ -94,8 +94,10 @@ test("Playwright transport drives isolated real-browser controls, frames, artifa
   const root = await mkdtemp(path.join(tmpdir(), "jobscan-playwright-"));
   const upload = path.join(root, "synthetic-resume.txt");
   await writeFile(upload, "synthetic resume");
+  let first: Awaited<ReturnType<typeof createPlaywrightTransport>> | undefined;
+  let second: Awaited<ReturnType<typeof createPlaywrightTransport>> | undefined;
   try {
-    const first = await createPlaywrightTransport({ headless: true });
+    first = await createPlaywrightTransport({ headless: true });
     await first.navigate(`${fixture.origin}/apply`);
     await first.waitFor("#late-control");
     await first.fill("#name", "Example Candidate");
@@ -152,7 +154,7 @@ test("Playwright transport drives isolated real-browser controls, frames, artifa
     await first.close();
     await assert.rejects(() => first.snapshot(), /closed/i);
 
-    const second = await createPlaywrightTransport({ headless: true });
+    second = await createPlaywrightTransport({ headless: true });
     await second.navigate(`${fixture.origin}/storage`);
     assert.equal(await second.read("#cookie"), "");
     assert.equal(await second.read("#storage"), "");
@@ -162,6 +164,8 @@ test("Playwright transport drives isolated real-browser controls, frames, artifa
     await assert.rejects(() => pending, /abort/i);
     await assert.rejects(() => second.snapshot(), /closed/i);
   } finally {
+    await second?.close().catch(() => undefined);
+    await first?.close().catch(() => undefined);
     await closeServer(fixture.server);
     await rm(root, { recursive: true, force: true });
   }
@@ -178,8 +182,9 @@ test("Playwright diagnostic reports an exact missing executable gate", async () 
 
 test("Playwright target, form, submit, and confirmation observations include stable frames", async () => {
   const fixture = await fixtureServer();
-  const transport = await createPlaywrightTransport({ headless: true });
+  let transport: Awaited<ReturnType<typeof createPlaywrightTransport>> | undefined;
   try {
+    transport = await createPlaywrightTransport({ headless: true });
     await transport.navigate(`${fixture.origin}/framed`);
     await transport.waitFor("iframe#details >> form#application");
     const application = await transport.observePage();
@@ -205,7 +210,7 @@ test("Playwright target, form, submit, and confirmation observations include sta
       ) ?? false,
     );
   } finally {
-    await transport.close();
+    await transport?.close().catch(() => undefined);
     await closeServer(fixture.server);
   }
 });
