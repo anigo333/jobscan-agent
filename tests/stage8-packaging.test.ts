@@ -55,6 +55,14 @@ test("installed-artifact fixture smoke exercises every registered adapter and re
     report.restart.applicationsAfter,
   );
   assert.equal(report.restart.receiptsBefore, report.restart.receiptsAfter);
+  assert.deepEqual(report.restart.tablesBefore, report.restart.tablesAfter);
+  assert.ok(Object.keys(report.restart.tablesBefore).length >= 10);
+  assert.equal(
+    Object.values(report.restart.tablesBefore).every(
+      ({ rows, sha256 }) => rows >= 0 && /^[a-f0-9]{64}$/.test(sha256),
+    ),
+    true,
+  );
   assert.equal(report.permissions.private, true);
 });
 
@@ -110,6 +118,7 @@ test("Stage 8 scripts retain standalone, sandboxed, persistent, fail-closed cont
   );
   assert.match(composeSmoke, /restart/);
   assert.match(composeSmoke, /receipts.*Before/s);
+  assert.match(composeSmoke, /tablesBefore/);
   assert.match(dockerfile, /USER jobscan/);
   assert.match(dockerfile, /playwright install --with-deps chromium/);
   assert.match(dockerfile, /fonts-/);

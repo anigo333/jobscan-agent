@@ -58,6 +58,8 @@ if (JSON.stringify(ids) !== JSON.stringify(expected)) throw new Error('registere
 if (!report.adapters.every((item) => item.sharedEngine && item.tier !== 'production-ready')) throw new Error('adapter execution/readiness report mismatch');
 if (!report.greenhouse.receiptValidated || !/^[a-f0-9]{64}$/.test(report.greenhouse.receiptHash)) throw new Error('Greenhouse receipt/hash missing');
 for (const key of ['jobs','applications','receipts']) if (report.restart[`${key}Before`] !== report.restart[`${key}After`]) throw new Error(`restart dedupe failed for ${key}`);
+if (JSON.stringify(report.restart.tablesBefore) !== JSON.stringify(report.restart.tablesAfter)) throw new Error('restart/rescan changed durable tables');
+if (Object.keys(report.restart.tablesBefore).length < 10) throw new Error('durable table coverage is incomplete');
 if (!report.permissions.private) throw new Error('private permissions failed');
 NODE
 
@@ -66,4 +68,4 @@ grep '"dryRun": true' "$tmp/dry-run.json" >/dev/null
 [[ -f "$installed/src/browser/workers/camoufox_worker.py" ]]
 python3 -m py_compile "$installed/src/browser/workers/camoufox_worker.py"
 
-echo "pack smoke passed: installed package only, Hermes absent, 7 adapters, receipt/hash/private permissions/restart dedupe verified"
+echo "pack smoke passed: installed package only, Hermes absent, 7 adapters, receipt/hash/private permissions/all-table restart-rescan dedupe verified"

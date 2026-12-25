@@ -182,6 +182,7 @@ function scanGitHistory() {
     .split("\n")
     .filter(Boolean);
   let blobs = 0;
+  let bytes = 0;
   for (const commit of commits) {
     const names = execFileSync(
       "git",
@@ -199,11 +200,12 @@ function scanGitHistory() {
       if (read.status === 0 && read.stdout) {
         scanBytes("full-git-history", name, read.stdout);
         blobs += 1;
+        bytes += read.stdout.length;
       }
     }
   }
   console.log(
-    `privacy history coverage: commits=${commits.length} blobs=${blobs}`,
+    `privacy history coverage: commits=${commits.length} blobs=${blobs} bytes=${bytes}`,
   );
 }
 

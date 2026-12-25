@@ -49,8 +49,15 @@ The intended loop is autonomous after setup: the scanner finds eligible jobs, th
 
 ## Install
 
+The package is not published to npm yet. For this release candidate, install from a
+checked-out source tree or the generated tarball:
+
 ```bash
-npm install -g jobscan-agent
+git clone https://github.com/anigo333/jobscan-agent.git
+cd jobscan-agent
+npm ci
+npm run validate
+npm install -g .
 jobscan setup --non-interactive
 # Replace the neutral files in ~/.jobscan with your private facts and resume.
 jobscan doctor
@@ -102,3 +109,5 @@ A live canary is intentionally opt-in: configure real public source URLs, then r
 - Resume tailoring must be truthful and exact-role-bound.
 
 See [architecture](docs/ARCHITECTURE.md), [privacy](docs/PRIVACY.md), [source adapters and readiness](docs/SOURCE-ADAPTERS.md), and [application adapters](docs/APPLICATION-ADAPTERS.md).
+
+See also [contributing](CONTRIBUTING.md), [security and private vulnerability reporting](SECURITY.md), and the [changelog](CHANGELOG.md). Public support is provided through the repository issue tracker; do not include candidate data, credentials, receipts, or private logs in an issue.

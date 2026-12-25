@@ -1,0 +1,46 @@
+version: 2
+activeProfile: synthetic-example
+ai:
+  provider: openai-compatible
+  model: replace-with-model-name
+  baseUrl: https://provider.example/v1
+  apiKey: env:JOBSCAN_AI_API_KEY
+browser:
+  backend: camofox
+  headless: true
+maxApplicationsPerDay: 5
+sources: []
+criteria:
+  includeTitles: [Engineering]
+  excludeTitles: []
+  countries: [US]
+  remote: true
+  relocation: false
+  currency: USD
+  postedWithinDays: 30
+  excludedCompanies: []
+  requiredKeywords: []
+  excludedKeywords: []
+  requireWorkAuthorizationMatch: true
+application:
+  enabled: false
+  mode: autonomous
+  maxApplicationsPerDay: 5
+  maxConcurrent: 1
+  allowedAdapters: [greenhouse]
+  receiptRequired: true
+  captcha:
+    mode: autonomous
+    maxAttempts: 3
+    onFailure: automation_blocked
+  unknownRequiredAnswer:
+    action: blocked_missing_fact
+  authentication:
+    action: automation_blocked
+  legalControl:
+    action: blocked_missing_fact
+  resumeSource: ./resume.md
+  candidateProfile: ./candidate.yaml
+integrations:
+  hermes:
+    enabled: false

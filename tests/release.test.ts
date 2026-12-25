@@ -39,6 +39,23 @@ test("standalone release ships a non-root Compose control plane without Hermes",
   assert.match(architecture, /built-in agent\/browser runtime/i);
 });
 
+test("third-party release includes support, security, contribution, change, and example guidance", async () => {
+  const [contributing, security, changelog, example] = await Promise.all([
+    readFile("CONTRIBUTING.md", "utf8"),
+    readFile("SECURITY.md", "utf8"),
+    readFile("CHANGELOG.md", "utf8"),
+    readFile("examples/config.example.yaml", "utf8"),
+  ]);
+  assert.match(contributing, /npm run validate/);
+  assert.match(contributing, /security/i);
+  assert.match(security, /privately/i);
+  assert.match(security, /supported versions/i);
+  assert.match(changelog, /0\.1\.0/);
+  assert.match(changelog, /not production-ready/i);
+  assert.match(example, /enabled: false/);
+  assert.match(example, /env:[A-Z][A-Z0-9_]+/);
+});
+
 test("Compose sandbox profile permits Chromium namespaces without broadening the runtime", async () => {
   const profile = JSON.parse(
     await readFile("deploy/playwright-seccomp.json", "utf8"),

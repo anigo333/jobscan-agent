@@ -39,6 +39,7 @@ const report = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 if (report.adapters.length !== 7 || !report.adapters.every((item) => item.sharedEngine && item.tier !== 'production-ready')) throw new Error('adapter readiness/shared-engine diagnostics failed');
 if (!report.greenhouse.receiptValidated || !report.permissions.private) throw new Error('receipt/private-permission smoke failed');
 for (const key of ['jobs','applications','receipts']) if (report.restart[`${key}Before`] !== report.restart[`${key}After`]) throw new Error(`initial dedupe failed: ${key}`);
+if (JSON.stringify(report.restart.tablesBefore) !== JSON.stringify(report.restart.tablesAfter)) throw new Error('restart/rescan changed durable tables');
 NODE
 
 before=$(docker compose exec -T jobscan node /app/dist/cli.js --home /data status)

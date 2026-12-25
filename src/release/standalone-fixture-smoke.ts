@@ -30,6 +30,10 @@ import { initHome } from "../config.js";
 import { jobContentHash } from "../scanner.js";
 import { Store } from "../store.js";
 
+type DurableTableSnapshot = Readonly<
+  Record<string, Readonly<{ rows: number; sha256: string }>>
+>;
+
 export type StandaloneFixtureReport = Readonly<{
   adapters: readonly Readonly<{
     id: string;
@@ -46,6 +50,8 @@ export type StandaloneFixtureReport = Readonly<{
     applicationsAfter: number;
     receiptsBefore: number;
     receiptsAfter: number;
+    tablesBefore: DurableTableSnapshot;
+    tablesAfter: DurableTableSnapshot;
   }>;
   permissions: Readonly<{ private: boolean }>;
 }>;
@@ -152,6 +158,34 @@ function counts(store: Store) {
     ).n,
   );
   return { jobs, applications, receipts };
+}
+
+function durableTables(store: Store): DurableTableSnapshot {
+  const database = store.raw();
+  const tables = (
+    database
+      .prepare(
+        "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+      )
+      .all() as Array<{ name: string }>
+  ).map(({ name }) => name);
+  return Object.fromEntries(
+    tables.map((name) => {
+      const escaped = name.replaceAll('"', '""');
+      const rows = database.prepare(`SELECT * FROM "${escaped}"`).all();
+      const canonical = rows
+        .map((row) => JSON.stringify(row))
+        .sort()
+        .join("\n");
+      return [
+        name,
+        {
+          rows: rows.length,
+          sha256: createHash("sha256").update(canonical).digest("hex"),
+        },
+      ];
+    }),
+  );
 }
 
 export async function runStandaloneFixtureSmoke(
@@ -371,9 +405,36 @@ export async function runStandaloneFixtureSmoke(
 
   const restarted = new Store(path.join(home, "jobscan.db"));
   const before = counts(restarted);
+  const tablesBefore = durableTables(restarted);
   restarted.close();
   const duplicate = new Store(path.join(home, "jobscan.db"));
+  for (const adapter of inventoriedAdapters) {
+    const fixture = sourceFixtures.get(adapter.id)!;
+    const job = {
+      id: `standalone:${adapter.id}:1`,
+      provider: adapter.id,
+      sourceKey: "standalone-fixture",
+      title: fixture.expected.title,
+      company: fixture.expected.company,
+      canonicalUrl: fixture.expected.canonicalUrl,
+      requisition: fixture.expected.requisition,
+      description: "Synthetic standalone fixture.",
+      locations: [] as never[],
+    };
+    duplicate.upsertJob(job);
+    const evaluation = duplicate.recordEvaluation({
+      job,
+      profileId: "standalone-synthetic",
+      profileVersion: 1,
+      criteriaVersion: "standalone-v1",
+      jobContentHash: jobContentHash(job),
+      decision: "eligible",
+      reasons: [],
+    });
+    duplicate.queueEvaluation(evaluation.id);
+  }
   const after = counts(duplicate);
+  const tablesAfter = durableTables(duplicate);
   duplicate.close();
   return {
     adapters,
@@ -385,6 +446,8 @@ export async function runStandaloneFixtureSmoke(
       applicationsAfter: after.applications,
       receiptsBefore: before.receipts,
       receiptsAfter: after.receipts,
+      tablesBefore,
+      tablesAfter,
     },
     permissions: { private: await privateTree(home) },
   };

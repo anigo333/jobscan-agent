@@ -93,7 +93,10 @@ test("privacy scanner fails closed for an over-limit text artifact", async () =>
   );
   const result = scan(["--surface", "oversize-text", directory]);
   assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /privacy scan (?:failed|input failure).*oversize/i);
+  assert.match(
+    result.stderr,
+    /privacy scan (?:failed|input failure).*oversize/i,
+  );
   assert.equal(result.stderr.includes(value), false);
 });
 
@@ -104,19 +107,38 @@ test("privacy scanner inspects an auditable OCI or Docker image archive input", 
   const value = ["layer", "private.invalid"].join("@");
   await writeFile(path.join(layer, "generated.log"), value);
   const layerArchive = path.join(directory, "layer.tar");
-  const layerPacked = spawnSync("tar", ["-cf", layerArchive, "-C", layer, "."], {
-    encoding: "utf8",
-  });
+  const layerPacked = spawnSync(
+    "tar",
+    ["-cf", layerArchive, "-C", layer, "."],
+    {
+      encoding: "utf8",
+    },
+  );
   assert.equal(layerPacked.status, 0, layerPacked.stderr);
   const archive = path.join(directory, "image.tar");
-  const packed = spawnSync("tar", ["-cf", archive, "-C", directory, "layer.tar"], {
-    encoding: "utf8",
-  });
+  const packed = spawnSync(
+    "tar",
+    ["-cf", archive, "-C", directory, "layer.tar"],
+    {
+      encoding: "utf8",
+    },
+  );
   assert.equal(packed.status, 0, packed.stderr);
   const result = scan(["--image-archive", archive]);
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /image-archive/i);
   assert.equal(result.stderr.includes(value), false);
+});
+
+test("full-history privacy coverage proves non-zero commits, blobs, and bytes", () => {
+  const result = scan(["--git-history"]);
+  assert.equal(result.status, 0, result.stderr);
+  const coverage = result.stdout.match(
+    /privacy history coverage: commits=(\d+) blobs=(\d+) bytes=(\d+)/,
+  );
+  assert.ok(coverage, result.stdout);
+  for (const value of coverage.slice(1))
+    assert.ok(Number(value) > 0, result.stdout);
 });
 
 test("Stage 9 mutation harness declares all twelve named production mutations", async () => {
