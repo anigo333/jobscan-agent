@@ -33,13 +33,13 @@ mkdir -m 700 "$home"
 # Keep the package smoke bounded to its existing Playwright fixture path; the CLI
 # integration suite exercises the managed Camofox default install.
 node "$cli" setup --non-interactive --backend playwright > "$tmp/setup.out"
-# Doctor must run and honestly report the unconfigured model on a fresh install.
-if node "$cli" doctor > "$tmp/doctor.json" 2>&1; then
-  echo "fresh doctor unexpectedly reported fully ready" >&2
-  exit 1
-fi
-grep 'model provider is not configured' "$tmp/doctor.json" >/dev/null
-grep 'no diagnostic adapter is available for playwright' "$tmp/doctor.json" >/dev/null
+# The public first-run evaluation verifies the installed browser while keeping
+# strict identity/model readiness gated for configured use.
+node "$cli" doctor --evaluation > "$tmp/doctor.json"
+grep '"ok": true' "$tmp/doctor.json" >/dev/null
+grep 'placeholder identity' "$tmp/doctor.json" >/dev/null
+grep 'model provider is not required for application-disabled evaluation' "$tmp/doctor.json" >/dev/null
+grep 'Playwright Chromium launched with sandbox enabled' "$tmp/doctor.json" >/dev/null
 
 node "$cli" profile create synthetic --target "Synthetic Platform Engineer" >/dev/null
 import_id=$(node "$cli" profile import synthetic "$fixtures/profile-import.test.yaml" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).id))')

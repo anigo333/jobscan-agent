@@ -59,13 +59,13 @@ npm ci
 npm run validate
 npm install -g .
 jobscan setup --non-interactive
-# Replace the neutral files in ~/.jobscan with your private facts and resume.
-jobscan doctor
+jobscan doctor --evaluation
 jobscan scan
-jobscan apply --profile <id> --dry-run
+jobscan apply --dry-run
 ```
 
 Node.js 22+ is required for npm installs. **Hermes is not required** for setup, scanning, the UI, backup/restore, or application runtime contracts.
+This first-run evaluation uses the generated neutral placeholder profile, performs no network scan because no sources are configured, and leaves applications disabled. `doctor --evaluation` verifies the installed local runtime only while sources remain unconfigured and applications remain disabled; it reports placeholder identity as a warning and requires neither private candidate facts nor a model provider. Before configuring sources or applying, replace the neutral files in `~/.jobscan` with private facts and a truthful resume, configure a model provider, and run strict `jobscan doctor`.
 
 ### Docker Compose
 

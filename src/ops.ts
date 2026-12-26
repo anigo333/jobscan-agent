@@ -251,6 +251,7 @@ const defaultProbes: DiagnosticProbes = {
 export async function doctor(
   root: string,
   probes: DiagnosticProbes = defaultProbes,
+  options: Readonly<{ evaluation?: boolean }> = {},
 ) {
   const errors: string[] = [];
   const warnings: string[] = [];
@@ -267,14 +268,23 @@ export async function doctor(
     return { ok: false, errors, warnings, checks };
   }
   checks.hermes.enabled = config.integrations.hermes.enabled;
+  if (options.evaluation) {
+    if (config.application.enabled)
+      errors.push("evaluation doctor requires applications to remain disabled");
+    if (config.sources.length)
+      errors.push("evaluation doctor requires sources to remain unconfigured");
+  }
   let candidate;
   try {
     candidate = await loadCandidate(root, config.application.candidateProfile);
   } catch (e) {
     errors.push(`candidate: ${e instanceof Error ? e.message : e}`);
   }
-  if (candidate?.identity.email === "candidate@example.com")
-    errors.push("candidate profile still contains the placeholder identity");
+  if (candidate?.identity.email === "candidate@example.com") {
+    const message = "candidate profile still contains the placeholder identity";
+    if (options.evaluation) warnings.push(message);
+    else errors.push(message);
+  }
   try {
     await access(path.resolve(root, config.application.resumeSource));
   } catch {

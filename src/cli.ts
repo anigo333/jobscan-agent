@@ -59,6 +59,11 @@ const APPLY_HELP = `Usage: jobscan apply [--profile <slug>] [--dry-run]
        jobscan apply --profile <slug> --mode autonomous [--limit <count>]
 
 Execution is disabled by default and requires an active apply-ready profile.`;
+const DOCTOR_HELP = `Usage: jobscan doctor [--evaluation]
+
+--evaluation verifies a first-run installation with sources unconfigured and
+applications disabled, without private candidate facts or a model provider.
+Strict doctor remains required before configuring sources or applications.`;
 const APPLICATIONS_HELP = `Usage: jobscan applications <command>
 
 Commands:
@@ -74,6 +79,7 @@ function helpText(args: readonly string[]) {
   if (!filtered.includes("--help") && !filtered.includes("-h"))
     return undefined;
   if (filtered[0] === "apply") return APPLY_HELP;
+  if (filtered[0] === "doctor") return DOCTOR_HELP;
   if (filtered[0] === "applications") return APPLICATIONS_HELP;
   return ROOT_HELP;
 }
@@ -168,7 +174,30 @@ async function main() {
     return;
   }
   if (command === "doctor") {
-    const result = await doctor(home);
+    const evaluation = rest.includes("--evaluation");
+    const result = evaluation
+      ? await doctor(
+          home,
+          {
+            model: async () => ({
+              ready: true,
+              detail: "model provider is not required for application-disabled evaluation",
+            }),
+            browser: async (config) => {
+              if (config.browser.backend === "playwright")
+                return diagnosePlaywright();
+              const diagnostic = await camofoxRuntimeDoctor(home);
+              return {
+                ready: diagnostic.available,
+                detail: diagnostic.available
+                  ? "managed Camoufox runtime launch verified"
+                  : diagnostic.detail,
+              };
+            },
+          },
+          { evaluation: true },
+        )
+      : await doctor(home);
     output(result);
     if (!result.ok) process.exitCode = 1;
     return;
