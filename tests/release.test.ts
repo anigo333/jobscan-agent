@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { parse } from "yaml";
 
 test("hosted CI provisions sandbox-capable Playwright before validation", async () => {
   const workflow = await readFile(".github/workflows/ci.yml", "utf8");
@@ -14,6 +15,37 @@ test("hosted CI provisions sandbox-capable Playwright before validation", async 
   assert.ok(install >= 0, "CI must install the lockfile-matched Chromium and OS dependencies");
   assert.ok(install < validate, "Chromium must be provisioned before validation");
   assert.doesNotMatch(workflow, /--no-sandbox|chromiumSandbox:\s*false/);
+});
+
+test("hosted CI gives only Compose config a synthetic authentication token", async () => {
+  const workflow = parse(
+    await readFile(".github/workflows/ci.yml", "utf8"),
+  ) as {
+    jobs: {
+      validate: {
+        env?: Record<string, string>;
+        steps: Array<{
+          run?: string;
+          env?: Record<string, string>;
+        }>;
+      };
+    };
+  };
+  const validate = workflow.jobs.validate;
+  assert.equal(validate.env, undefined, "the token must not be job-scoped");
+  const composeStep = validate.steps.find(
+    ({ run }) => run === "docker compose config --quiet",
+  );
+  assert.ok(composeStep, "CI must validate the Compose configuration");
+  assert.deepEqual(composeStep.env, {
+    JOBSCAN_AUTH_TOKEN: "compose-config-ci-synthetic-token",
+  });
+  assert.equal(
+    validate.steps.filter(({ env }) => env?.JOBSCAN_AUTH_TOKEN !== undefined)
+      .length,
+    1,
+    "only Compose config validation may receive the synthetic token",
+  );
 });
 
 test("standalone release ships a non-root Compose control plane without Hermes", async () => {

@@ -19,6 +19,8 @@ jobs:
       - run: npm run pack:smoke
       - run: npm run privacy:scan
       - run: docker compose config --quiet
+        env:
+          JOBSCAN_AUTH_TOKEN: compose-config-ci-synthetic-token
   secrets:
     runs-on: ubuntu-latest
     steps:
