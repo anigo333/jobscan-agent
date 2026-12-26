@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { link, lstat, mkdir, mkdtemp, readFile, unlink, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, mkdtemp, open, readFile, rename, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import test from "node:test";
@@ -266,6 +266,27 @@ async function artifactMetadata(file: string): Promise<ReceiptArtifact> {
   };
 }
 
+async function replaceWithDistinctFileIdentity(file: string): Promise<void> {
+  const original = await open(file, "r");
+  try {
+    const bytes = await original.readFile();
+    const before = await original.stat({ bigint: true });
+    const replacement = `${file}.replacement`;
+    await writeFile(replacement, bytes, { mode: 0o600, flag: "wx" });
+    const distinct = await lstat(replacement, { bigint: true });
+    assert.notDeepEqual(
+      [distinct.dev, distinct.ino],
+      [before.dev, before.ino],
+      "replacement fixture must have a distinct filesystem identity",
+    );
+    await rename(replacement, file);
+    const current = await lstat(file, { bigint: true });
+    assert.deepEqual([current.dev, current.ino], [distinct.dev, distinct.ino]);
+  } finally {
+    await original.close();
+  }
+}
+
 async function receiptFixture() {
   const root = await mkdtemp(path.join(tmpdir(), "jobscan-stage6a-receipt-"));
   const attemptDirectory = path.join(root, "applications", "synthetic-job", authority.attemptId);
@@ -511,18 +532,29 @@ test("receipt authority rejects supporting evidence, unresolved gates, identity 
   }
 });
 
-test("missing, replaced, and hash-mismatched screenshot/review/audit/resume artifacts fail closed", async () => {
+test("unchanged artifacts validate while missing, replaced, hash-mismatched, symlinked, and path-swapped roles fail closed", async () => {
+  assert.equal((await validateFixture(await receiptFixture())).status, "validated");
   for (const role of ["screenshot", "review", "audit", "resume"] as const) {
-    for (const mutation of ["missing", "replaced", "hash"] as const) {
+    for (const mutation of ["missing", "replaced", "hash", "symlink", "path-swap"] as const) {
       const fixture = await receiptFixture();
       const selected = fixture.artifacts[role];
       if (mutation === "missing") await unlink(selected.path);
-      if (mutation === "replaced") {
-        const bytes = await readFile(selected.path);
-        await unlink(selected.path);
-        await writeFile(selected.path, bytes, { mode: 0o600 });
-      }
+      if (mutation === "replaced")
+        await replaceWithDistinctFileIdentity(selected.path);
       if (mutation === "hash") await writeFile(selected.path, "changed");
+      if (mutation === "symlink") {
+        const target = `${selected.path}.target`;
+        await writeFile(target, await readFile(selected.path), { mode: 0o600 });
+        await unlink(selected.path);
+        await symlink(target, selected.path);
+      }
+      if (mutation === "path-swap") {
+        const other = fixture.artifacts[role === "review" ? "audit" : "review"];
+        const temporary = `${selected.path}.swap`;
+        await rename(selected.path, temporary);
+        await rename(other.path, selected.path);
+        await rename(temporary, other.path);
+      }
       const result = await validateFixture(fixture);
       assert.equal(result.status, "rejected", `${role}-${mutation}`);
     }
