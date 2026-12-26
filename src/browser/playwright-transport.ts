@@ -29,6 +29,10 @@ export type PlaywrightTransport = Omit<BrowserTransport, "waitFor"> &
   }>;
 
 type Options = Readonly<{ headless: boolean; executablePath?: string }>;
+type InstallOptions = Readonly<{
+  install?: () => Promise<void>;
+  diagnose?: () => Promise<BrowserDiagnostic>;
+}>;
 
 function safeError(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
@@ -37,23 +41,26 @@ function safeError(error: unknown): string {
   return "Playwright Chromium launch failed";
 }
 
-export async function installPlaywrightChromium() {
+export async function installPlaywrightChromium(options: InstallOptions = {}) {
   const packageRoot = dirname(fileURLToPath(import.meta.resolve("playwright")));
-  await new Promise<void>((resolve, reject) => {
-    const child = spawn(
-      process.execPath,
-      [join(packageRoot, "cli.js"), "install", "chromium"],
-      { shell: false, stdio: "inherit" },
-    );
-    child.once("error", reject);
-    child.once("exit", (code) =>
-      code === 0
-        ? resolve()
-        : reject(new Error("Playwright Chromium installation failed")),
-    );
-  });
-  const diagnostic = await diagnosePlaywright();
-  if (!diagnostic.ready) throw new Error(diagnostic.detail);
+  const install =
+    options.install ??
+    (() =>
+      new Promise<void>((resolve, reject) => {
+        const child = spawn(
+          process.execPath,
+          [join(packageRoot, "cli.js"), "install", "chromium"],
+          { shell: false, stdio: "inherit" },
+        );
+        child.once("error", reject);
+        child.once("exit", (code) =>
+          code === 0
+            ? resolve()
+            : reject(new Error("Playwright Chromium installation failed")),
+        );
+      }));
+  await install();
+  const diagnostic = await (options.diagnose ?? diagnosePlaywright)();
   return {
     installed: true as const,
     backend: "playwright" as const,

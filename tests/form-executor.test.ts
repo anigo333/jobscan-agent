@@ -359,8 +359,9 @@ async function reactFixture(): Promise<{ server: Server; origin: string }> {
 
 test("production Playwright grounds and commits React listbox options", async () => {
   const fixture = await reactFixture();
-  const transport = await createPlaywrightTransport({ headless: true });
+  let transport: Awaited<ReturnType<typeof createPlaywrightTransport>> | undefined;
   try {
+    transport = await createPlaywrightTransport({ headless: true });
     await transport.navigate(fixture.origin);
     const [control] = await discoverNormalizedControls(transport, providerNeutralAdapter);
     assert.ok(control);
@@ -384,7 +385,7 @@ test("production Playwright grounds and commits React listbox options", async ()
     assert.equal(ambiguous.status, "blocked", JSON.stringify(ambiguous));
     if (ambiguous.status === "blocked") assert.equal(ambiguous.code, "ungrounded_option");
   } finally {
-    await transport.close();
+    await transport?.close().catch(() => undefined);
     await new Promise<void>((resolve, reject) => fixture.server.close((error) => error ? reject(error) : resolve()));
   }
 });

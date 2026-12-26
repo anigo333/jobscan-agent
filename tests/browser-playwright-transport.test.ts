@@ -7,6 +7,7 @@ import test from "node:test";
 import {
   createPlaywrightTransport,
   diagnosePlaywright,
+  installPlaywrightChromium,
 } from "../src/browser/playwright-transport.js";
 
 async function fixtureServer(): Promise<{ server: Server; origin: string }> {
@@ -180,9 +181,25 @@ test("Playwright diagnostic reports an exact missing executable gate", async () 
   assert.equal(result.detail.includes(tmpdir()), false);
 });
 
+test("Playwright installation reports a failed sandbox diagnostic without misreporting installation failure", async () => {
+  const result = await installPlaywrightChromium({
+    install: async () => undefined,
+    diagnose: async () => ({
+      ready: false,
+      detail: "Playwright Chromium launch failed",
+    }),
+  });
+  assert.equal(result.installed, true);
+  assert.deepEqual(result.diagnostic, {
+    ready: false,
+    detail: "Playwright Chromium launch failed",
+  });
+});
+
 test("Playwright target, form, submit, and confirmation observations include stable frames", async () => {
   const fixture = await fixtureServer();
-  let transport: Awaited<ReturnType<typeof createPlaywrightTransport>> | undefined;
+  let transport:
+    Awaited<ReturnType<typeof createPlaywrightTransport>> | undefined;
   try {
     transport = await createPlaywrightTransport({ headless: true });
     await transport.navigate(`${fixture.origin}/framed`);

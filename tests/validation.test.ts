@@ -682,8 +682,10 @@ async function validationFixture(): Promise<{
 
 test("production Playwright exposes native and custom React validation errors and reset state", async () => {
   const fixture = await validationFixture();
-  const transport = await createPlaywrightTransport({ headless: true });
+  let transport:
+    Awaited<ReturnType<typeof createPlaywrightTransport>> | undefined;
   try {
+    transport = await createPlaywrightTransport({ headless: true });
     await transport.navigate(fixture.origin);
     let observation = await transport.observePage!();
     assert.ok(
@@ -696,7 +698,7 @@ test("production Playwright exposes native and custom React validation errors an
     );
     assert.equal(await transport.read('[id="name"]'), "");
   } finally {
-    await transport.close();
+    await transport?.close().catch(() => undefined);
     await new Promise<void>((resolve, reject) =>
       fixture.server.close((error) => (error ? reject(error) : resolve())),
     );
