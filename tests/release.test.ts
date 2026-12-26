@@ -2,6 +2,20 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 
+test("hosted CI provisions sandbox-capable Playwright before validation", async () => {
+  const workflow = await readFile(".github/workflows/ci.yml", "utf8");
+  assert.match(
+    workflow,
+    /validate:[\s\S]*?runs-on: ubuntu-22\.04\s*\n\s+steps:/,
+    "Ubuntu 22.04 must be explicit so downloaded Chromium can use user namespaces without Ubuntu 24.04 AppArmor restrictions",
+  );
+  const install = workflow.indexOf("npx playwright install --with-deps chromium");
+  const validate = workflow.indexOf("npm run validate");
+  assert.ok(install >= 0, "CI must install the lockfile-matched Chromium and OS dependencies");
+  assert.ok(install < validate, "Chromium must be provisioned before validation");
+  assert.doesNotMatch(workflow, /--no-sandbox|chromiumSandbox:\s*false/);
+});
+
 test("standalone release ships a non-root Compose control plane without Hermes", async () => {
   const compose = await readFile("compose.yaml", "utf8");
   const dockerfile = await readFile("Dockerfile", "utf8");
