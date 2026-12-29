@@ -12,6 +12,7 @@ import {
 import * as path from "node:path";
 import { createHash } from "node:crypto";
 import { loadCandidate, loadConfig } from "./config.js";
+import { resolveModelApiKey } from "./secret-reference.js";
 export async function backupDatabase(source: string, destination: string) {
   await access(source);
   await mkdir(path.dirname(destination), { recursive: true, mode: 0o700 });
@@ -232,25 +233,29 @@ type DiagnosticProbes = {
     config: Awaited<ReturnType<typeof loadConfig>>,
   ) => Promise<Diagnostic>;
 };
-const defaultProbes: DiagnosticProbes = {
-  model: async (config) => ({
-    ready: false,
-    detail:
-      config.ai.provider === "unconfigured"
-        ? "model provider is not configured"
-        : `no diagnostic adapter is available for ${config.ai.provider}`,
-  }),
-  browser: async (config) => ({
-    ready: false,
-    detail:
-      config.browser.backend === "unconfigured"
-        ? "browser backend is not configured"
-        : `no diagnostic adapter is available for ${config.browser.backend}`,
-  }),
-};
+function defaultProbes(root: string): DiagnosticProbes {
+  return {
+    model: async (config) => {
+      if (config.ai.provider === "unconfigured")
+        return { ready: false, detail: "model provider is not configured" };
+      await resolveModelApiKey(root, config.ai.apiKey);
+      return {
+        ready: true,
+        detail: `model provider ${config.ai.provider} credential reference resolved`,
+      };
+    },
+    browser: async (config) => ({
+      ready: false,
+      detail:
+        config.browser.backend === "unconfigured"
+          ? "browser backend is not configured"
+          : `no diagnostic adapter is available for ${config.browser.backend}`,
+    }),
+  };
+}
 export async function doctor(
   root: string,
-  probes: DiagnosticProbes = defaultProbes,
+  probes: DiagnosticProbes = defaultProbes(root),
   options: Readonly<{ evaluation?: boolean }> = {},
 ) {
   const errors: string[] = [];

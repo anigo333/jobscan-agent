@@ -62,10 +62,14 @@ printf '%s\n' \
   'platform-director' 'Platform Director' \
   'Synthetic Candidate' "candidate$(printf @)example.test" 'Seattle, WA' yes no \
   'Remote' yes no "$fixtures/resume.test.txt" yes yes \
+  'openai-compatible' 'synthetic-model' 'https://models.example.test/v1' \
+  'synthetic-package-key' yes \
   | JOBSCAN_HOME="$guided_home" node "$cli" setup --python "$tmp/fake-python" > "$tmp/guided.out"
 grep 'Profile platform-director created and activated' "$tmp/guided.out" >/dev/null
 grep 'profile validate platform-director --for resume' "$tmp/guided.out" >/dev/null
 grep 'Profile readiness does not imply source, model, or application readiness' "$tmp/guided.out" >/dev/null
+grep 'API key <configured, hidden>' "$tmp/guided.out" >/dev/null
+! grep 'synthetic-package-key' "$tmp/guided.out" "$guided_home/config.yaml"
 JOBSCAN_HOME="$guided_home" node "$cli" apply --dry-run > "$tmp/guided-dry-run.json"
 grep '"dryRun": true' "$tmp/guided-dry-run.json" >/dev/null
 [[ "$(stat -c '%a' "$guided_home")" = 700 ]]
@@ -74,7 +78,7 @@ grep '"runtime": "camofox"' "$guided_home/runtime/camofox/manifest.json" >/dev/n
 for file in config.yaml candidate.yaml resume.md jobscan.db; do
   [[ "$(stat -c '%a' "$guided_home/$file")" = 600 ]]
 done
-! grep -Ei 'source URL|model provider|API key|browser backend|notifications|enable autonomous|application policy' "$tmp/guided.out"
+! grep -Ei 'Source URL:|Browser backend:|Notifications:|Enable autonomous|Application policy:' "$tmp/guided.out"
 
 node "$cli" profile create synthetic --target "Synthetic Platform Engineer" >/dev/null
 import_id=$(node "$cli" profile import synthetic "$fixtures/profile-import.test.yaml" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).id))')
