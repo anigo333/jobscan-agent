@@ -45,7 +45,7 @@ A profile is a reusable, private evidence set for a target role or career direct
 
 The intended loop is autonomous after setup: the scanner finds eligible jobs, the built-in agent generates an exact-role resume from the selected profile, completes the form through the configured Camofox or Playwright browser backend, submits it, and records the receipt. **Hermes is not required**; it may be added later only as an optional thin integration over Jobscan's public CLI/API. Public installs keep applications disabled until the owner explicitly enables them. Missing facts or unsupported application flows remain visible terminal states; the agent never invents candidate history or records a submission without evidence.
 
-> **Current v0.1 scope:** standalone onboarding, evidence-bound resumes, deterministic scanning, the authenticated local UI, browser/model contracts, lease-bound application workflows, and receipt gates are fixture-tested. Autonomous employer submission is disabled by default. Application adapters, including Greenhouse, are **not production-ready** without a separately authorized authoritative live-receipt canary.
+> **Current v0.2 scope:** standalone guided profile onboarding, evidence-bound resumes, deterministic scanning, the authenticated local UI, browser/model contracts, lease-bound application workflows, and receipt gates are fixture-tested. Autonomous employer submission is disabled by default. Application adapters, including Greenhouse, are **not production-ready** without a separately authorized authoritative live-receipt canary.
 
 ## Install
 
