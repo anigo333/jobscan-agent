@@ -67,6 +67,27 @@ jobscan apply --dry-run
 Node.js 22+ is required for npm installs. **Hermes is not required** for setup, scanning, the UI, backup/restore, or application runtime contracts.
 This first-run evaluation uses the generated neutral placeholder profile, performs no network scan because no sources are configured, and leaves applications disabled. `doctor --evaluation` verifies the installed local runtime only while sources remain unconfigured and applications remain disabled; it reports placeholder identity as a warning and requires neither private candidate facts nor a model provider. Before configuring sources or applying, replace the neutral files in `~/.jobscan` with private facts and a truthful resume, configure a model provider, and run strict `jobscan doctor`.
 
+### Five-minute guided setup
+
+For a personalized private home, run `jobscan setup` in a terminal. The guided flow
+customizes profile management only: it creates or selects a profile, records
+owner-confirmed identity, authorization, sponsorship, role, location, remote, and
+relocation facts, and copies a truthful resume into that profile's private source
+documents. Type `cancel` before confirmation to leave a new home unpublished.
+
+The wizard reuses the existing setup defaults; it does not ask about sources, model
+providers, credentials, browsers, notifications, deployment, or application policy.
+Applications therefore remain disabled by default and setup never submits. An existing
+`JOBSCAN_HOME` keeps its global configuration and enters profile management instead of
+being overwritten or rejected. The final report prints exact profile review,
+correction, activation, archive, and readiness commands without claiming source,
+model, or application readiness. Use
+`jobscan setup --non-interactive` for the backward-compatible neutral evaluation home.
+
+Current limitations: source, model, browser, and application configuration remain
+separate from profile onboarding; no application adapter is production-ready without
+its separately authorized live receipt canary.
+
 ### Docker Compose
 
 ```bash

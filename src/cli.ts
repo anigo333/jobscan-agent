@@ -40,10 +40,11 @@ import {
   loadExactCanaryAuthorization,
   submitExactCanary,
 } from "./application/canary.js";
+import { runSetupWizard } from "./setup-wizard.js";
 const ROOT_HELP = `Usage: jobscan <command> [options]
 
 Commands:
-  init | setup              Initialize a standalone Jobscan home (Camofox default)
+  init | setup              Guided private setup (or neutral --non-interactive setup)
   scan | run                Scan configured sources
   apply                     Inspect or execute the application queue
   canary submit             Run one private digest-bound exact-target canary
@@ -52,6 +53,7 @@ Commands:
   browser | doctor | start  Diagnose or run local services
 
 Setup options:
+  --non-interactive             Preserve the neutral backward-compatible evaluation setup
   --backend camofox|playwright  Provision Camofox (default) or explicitly opt into Playwright
 
 Run jobscan <command> --help for command details.`;
@@ -155,6 +157,12 @@ async function main() {
   );
   const [command, ...rest] = filtered;
   if (command === "init" || command === "setup") {
+    if (command === "setup" && !rest.includes("--non-interactive")) {
+      await runSetupWizard(home, undefined, () =>
+        provisionCamofox(home, option(rest, "--python", "python3")!),
+      );
+      return;
+    }
     const requestedBackend = option(rest, "--backend", "camofox");
     if (requestedBackend !== "camofox" && requestedBackend !== "playwright")
       throw new Error("setup backend must be camofox or playwright");

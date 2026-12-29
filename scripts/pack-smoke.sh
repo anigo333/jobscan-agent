@@ -11,6 +11,7 @@ trap cleanup EXIT INT TERM
 pkg=$(npm pack --silent)
 prefix="$tmp/prefix"
 home="$tmp/home"
+guided_home="$tmp/guided-home"
 fixture_home="$tmp/fixture-home"
 mkdir -m 700 "$prefix"
 npm install --ignore-scripts --prefix "$prefix" "$root/$pkg" >/dev/null
@@ -21,7 +22,7 @@ fixtures="$installed/fixtures/standalone"
 [[ -x "$installed/scripts/package-canary.sh" ]]
 
 mkdir -m 700 "$tmp/no-hermes-bin"
-for cmd in node npm grep rm mkdir chmod python3 env; do
+for cmd in node npm grep rm mkdir chmod python3 env stat cat cp sed; do
   command -v "$cmd" >/dev/null && ln -s "$(command -v "$cmd")" "$tmp/no-hermes-bin/$cmd"
 done
 [[ ! -e "$tmp/no-hermes-bin/hermes" ]]
@@ -29,6 +30,22 @@ export PATH="$tmp/no-hermes-bin"
 unset HERMES_HOME HERMES_PROFILE HERMES_SESSION_ID HERMES_KANBAN_TASK HERMES_KANBAN_WORKSPACE || true
 export JOBSCAN_HOME="$home"
 mkdir -m 700 "$home"
+
+cat > "$tmp/fake-python" <<'PYTHON'
+#!/bin/sh
+if [ "$1" = "--version" ]; then exit 0; fi
+if [ "$1" = "-m" ] && [ "$2" = "venv" ]; then mkdir -p "$3/bin"; cp "$0" "$3/bin/python"; exit 0; fi
+if [ "$1" = "-m" ]; then exit 0; fi
+if [ "$1" = "-c" ]; then printf '0.5.11\n'; exit 0; fi
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"op":"open"'*) printf '{"id":"%s","ok":true,"result":{"available":true}}\n' "$id" ;;
+    *'"op":"close"'*) printf '{"id":"%s","ok":true,"result":{}}\n' "$id"; exit 0 ;;
+  esac
+done
+PYTHON
+chmod 700 "$tmp/fake-python"
 
 # Keep the package smoke bounded to its existing Playwright fixture path; the CLI
 # integration suite exercises the managed Camofox default install.
@@ -40,6 +57,24 @@ grep '"ok": true' "$tmp/doctor.json" >/dev/null
 grep 'placeholder identity' "$tmp/doctor.json" >/dev/null
 grep 'model provider is not required for application-disabled evaluation' "$tmp/doctor.json" >/dev/null
 grep 'Playwright Chromium launched with sandbox enabled' "$tmp/doctor.json" >/dev/null
+
+printf '%s\n' \
+  'platform-director' 'Platform Director' \
+  'Synthetic Candidate' "candidate$(printf @)example.test" 'Seattle, WA' yes no \
+  'Remote' yes no "$fixtures/resume.test.txt" yes yes \
+  | JOBSCAN_HOME="$guided_home" node "$cli" setup --python "$tmp/fake-python" > "$tmp/guided.out"
+grep 'Profile platform-director created and activated' "$tmp/guided.out" >/dev/null
+grep 'profile validate platform-director --for resume' "$tmp/guided.out" >/dev/null
+grep 'Profile readiness does not imply source, model, or application readiness' "$tmp/guided.out" >/dev/null
+JOBSCAN_HOME="$guided_home" node "$cli" apply --dry-run > "$tmp/guided-dry-run.json"
+grep '"dryRun": true' "$tmp/guided-dry-run.json" >/dev/null
+[[ "$(stat -c '%a' "$guided_home")" = 700 ]]
+[[ -f "$guided_home/runtime/camofox/manifest.json" ]]
+grep '"runtime": "camofox"' "$guided_home/runtime/camofox/manifest.json" >/dev/null
+for file in config.yaml candidate.yaml resume.md jobscan.db; do
+  [[ "$(stat -c '%a' "$guided_home/$file")" = 600 ]]
+done
+! grep -Ei 'source URL|model provider|API key|browser backend|notifications|enable autonomous|application policy' "$tmp/guided.out"
 
 node "$cli" profile create synthetic --target "Synthetic Platform Engineer" >/dev/null
 import_id=$(node "$cli" profile import synthetic "$fixtures/profile-import.test.yaml" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).id))')

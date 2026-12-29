@@ -108,6 +108,9 @@ test("Stage 8 scripts retain standalone, sandboxed, persistent, fail-closed cont
   assert.match(pack, /package-canary\.sh/);
   assert.match(pack, /cli="\$installed\/dist\/cli\.js"/);
   assert.match(pack, /no-hermes-bin/);
+  assert.match(pack, /guided-home/);
+  assert.match(pack, /profile validate platform-director --for resume/);
+  assert.match(pack, /apply --dry-run/);
   assert.match(pack, /\[\[ ! -e "\$tmp\/no-hermes-bin\/hermes" \]\]/);
   assert.match(pack, /unset HERMES_HOME HERMES_PROFILE HERMES_SESSION_ID/);
   assert.doesNotMatch(pack, /\$root\/src\/|\$root\/tests\/|\btests\//);

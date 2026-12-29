@@ -229,3 +229,21 @@ export async function loadCandidate(root: string, file?: string) {
     YAML.parse(await readFile(path.resolve(root, p), "utf8")),
   );
 }
+
+export async function writePrivateYaml(file: string, value: unknown) {
+  await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+  const temporary = `${file}.tmp-${process.pid}-${Date.now()}`;
+  try {
+    await writeFile(temporary, YAML.stringify(value), { mode: 0o600 });
+    await rename(temporary, file);
+    await chmod(file, 0o600);
+  } finally {
+    await rm(temporary, { force: true });
+  }
+}
+
+export async function writeConfig(root: string, value: unknown) {
+  const parsed = configSchema.parse(value);
+  await writePrivateYaml(path.join(root, "config.yaml"), parsed);
+  return parsed;
+}
